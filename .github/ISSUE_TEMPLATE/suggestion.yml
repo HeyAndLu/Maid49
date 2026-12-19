@@ -1,0 +1,27 @@
+name: 功能建议
+description: 说说你希望阿芙帮你处理的场景
+title: "建议 · "
+body:
+  - type: markdown
+    attributes:
+      value: "这是一条公开反馈。请勿填写 UID、登录信息、联系方式，也不要上传未经遮挡的截图和日志。"
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 哪一步最费时间？
+      description: 说说你遇到的场景和现在的做法。
+      placeholder: 例如，我给不同任务留的精力不一样，每次都要重新算一遍。
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 你希望助手怎么做？
+      placeholder: 例如，保留上次的预算，在开始前让我核对一次。
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: 哪些情况必须停下来等你确认？
+      placeholder: 例如，奖励没显示、数量看不清或需要消耗额外资源。

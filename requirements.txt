@@ -1,0 +1,17 @@
+# 记录本次实测的现有 Windows 环境，Python 3.14.7 提供 tkinter。
+numpy==2.5.2
+opencv-python==5.0.0.93
+Pillow==12.3.0
+# 可选的前台客户区快速截图。本机已安装，缺少该库时可回退到 Pillow。
+mss==10.2.0
+pywin32==312
+rapidocr-onnxruntime==1.2.3
+onnxruntime==1.28.0
+# 便携运行环境同时锁定下列传递依赖。直接使用便携版无需安装。
+pyclipper==1.4.0
+shapely==2.1.2
+PyYAML==6.0.3
+six==1.17.0
+packaging==26.3
+flatbuffers==25.12.19
+protobuf==7.35.1

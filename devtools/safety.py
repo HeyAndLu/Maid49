@@ -1,0 +1,330 @@
+"""全程序共用的输入授权、游戏版本核实和离线诊断。此模块不会主动启动、聚焦或截图。"""
+from collections import Counter
+import ctypes as ct
+from dataclasses import asdict,dataclass,fields,replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+
+from devtools import state_paths,version_info
+
+
+# 与发布标签一致。设置与旧游戏记录分开，只在用户明确保存时追加到独立的选项文件。
+VERSION=version_info.WINDOWS
+FILE=state_paths.preference_path(state_paths.SAFETY_FILE)
+LIMIT=512*1024  # 每行最多 512 字节，至少可保留 1024 次设置变更。
+DIGEST=re.compile(r"[a-f0-9]{64}")
+
+
+@dataclass(frozen=True)
+class Preferences:
+    """每次任务取不可变快照。approved 是本人确认的客户端文件摘要，其他字段只能是布尔值。"""
+    read_only:bool=False
+    # 新配置按用户逐次确认的副本预算执行。已手动打开的总保护仍按存档生效。
+    # 此默认值不包含任何可复用的消费授权，也不会跳过账号、价格或扣减核对。
+    block_costs:bool=False
+    save_events:bool=True
+    save_runs:bool=True
+    save_vine:bool=False
+    show_progress:bool=True
+    approved:str|None=None
+    # 截图需要玩家主动选择。单独保存，便于旧版继续读取原有的安全设置。
+    save_feedback_image:bool=False
+
+    def __post_init__(self):
+        """拒绝把字符串、数字和空摘要当作开关或许可，避免错误配置静默放宽权限。"""
+        if any(type(value) is not bool for key,value in vars(self).items() if key!="approved"):
+            raise ValueError("安全开关类型不符，未启用操作")
+        if self.approved is not None and (type(self.approved) is not str or not DIGEST.fullmatch(self.approved)):
+            raise ValueError("游戏版本记录损坏，未启用操作")
+
+    def require(self,paid):
+        """按是否涉及消费检查本次输入许可。只读模式、未确认的版本与资源保护均不能被单项参数绕过。"""
+        if self.read_only:
+            raise RuntimeError("已启用只读模式，请在「安全与隐私」检查设置")
+        if not self.approved:
+            raise RuntimeError("尚未确认游戏版本，请在「安全与隐私」核对当前客户端")
+        if type(paid) is not bool or paid and self.block_costs:
+            raise RuntimeError("资源保护已开启，不会消耗精力或空闲行程")
+
+
+def encode(prefs):
+    """只序列化本模块声明的字段，一条声明对应一整行 ASCII 字节。"""
+    if type(prefs) is not Preferences:
+        raise ValueError("不是有效的设置")
+    base=asdict(prefs)
+    base.pop("save_feedback_image")
+    return (json.dumps(base,separators=(",",":"))+"\n").encode("ascii")
+
+
+def _unique(pairs):
+    """保留原始键值对直到检查结束，拒绝同名开关被后出现的字段覆盖。"""
+    obj=dict(pairs)
+    if len(obj)!=len(pairs) or set(obj)!={field.name for field in fields(Preferences) if field.name!="save_feedback_image"}:
+        raise ValueError("设置字段有重复、缺失或未知项")
+    return obj
+
+
+def decode(data):
+    """校验全部历史行并返回最新快照。不能回退到一条更宽松的旧许可。"""
+    if type(data) is not bytes or not data.endswith(b"\n") or len(data)>LIMIT:
+        raise ValueError("设置写入不完整或超出容量")
+    current=None
+    try:
+        for line in data[:-1].split(b"\n"):
+            if not 2<=len(line)<=512:
+                raise ValueError("设置行长度异常")
+            row=json.loads(line.decode("ascii"),object_pairs_hook=_unique)
+            if type(row) is not dict:
+                raise ValueError("设置格式错误")
+            current=Preferences(**row)
+    except (TypeError,UnicodeError,RecursionError,ValueError) as exc:
+        raise ValueError("安全设置格式异常，已禁用输入") from exc
+    return current
+
+
+def _images():
+    """只读取本机单独记录的截图许可。缺失时关，格式或位置异常时拒绝启用。"""
+    path=state_paths.ROOT/"反馈偏好.jsonl"
+    state_paths.prepare(path,write=False)
+    try:
+        info=path.stat()
+    except FileNotFoundError:
+        return False
+    with path.open("rb") as src:
+        if not os.path.samestat(info,os.fstat(src.fileno())) or info.st_size>LIMIT:
+            raise OSError("反馈偏好文件有变化")
+        raw=src.read(LIMIT+1)
+    if not raw.endswith(b"\n") or len(raw)>LIMIT or any(line not in (b"true",b"false") for line in raw[:-1].split(b"\n")):
+        raise ValueError("反馈偏好无效，未允许保存截图")
+    return raw.endswith(b"true\n")
+
+
+def load():
+    """只读本机设置，首次使用默认版本未确认。访问出错或中途消失时不接受旧许可。"""
+    state_paths.prepare(FILE,write=False)
+    try:
+        info=FILE.stat()
+    except FileNotFoundError:
+        return Preferences(save_feedback_image=_images())
+    if info.st_size>LIMIT:
+        raise ValueError("安全设置超过容量，已禁用输入")
+    with FILE.open("rb") as src:
+        if not os.path.samestat(info,os.fstat(src.fileno())):
+            raise OSError("设置文件已发生变化")
+        return replace(decode(src.read(LIMIT+1)),save_feedback_image=_images())
+
+
+def save(prefs,previous):
+    """在桌面互斥范围内保存本人确认的变化，拒绝旧窗口覆盖后来保存的限制。返回核实后的快照。"""
+    import desktop
+    with desktop.exclusive():
+        if load()!=previous:
+            raise RuntimeError("安全设置已由其他窗口修改，请重新读取")
+        # 屏蔽截图优先写入，开启须等原有安全偏好写入成功。两种变更都由同一互斥锁保护。
+        path=state_paths.ROOT/"反馈偏好.jsonl"
+        if previous.save_feedback_image and not prefs.save_feedback_image:
+            state_paths.append(path,b"false\n",LIMIT)
+        if encode(prefs)!=encode(previous):
+            state_paths.append(FILE,encode(prefs),LIMIT)
+        if prefs.save_feedback_image and not previous.save_feedback_image:
+            state_paths.append(path,b"true\n",LIMIT)
+        if load()!=prefs:
+            raise RuntimeError("安全设置保存后核对失败")
+    return prefs
+
+
+@dataclass(frozen=True)
+class Client:
+    """identity 只在内存存在，区分进程、文件身份及内容元数据。digest 仅用于首次绑定与比较。"""
+    identity:tuple
+    digest:str|None
+
+
+def _metadata(info):
+    """返回固定盘文件的身份、长度及最后写入时刻，忽略因读取而变化的访问时间。"""
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+
+
+def client(game,*,hash_file=True):
+    """只使用进程有限查询权限定位游戏文件，禁止读取进程内存。可选地对同一文件句柄计算摘要。"""
+    import desktop
+    game.verify(False)
+    proc=desktop.win32api.OpenProcess(desktop.wc.PROCESS_QUERY_LIMITED_INFORMATION,False,game.pid)
+    try:
+        # Windows 映像路径最大长度为 32767 个宽字符，进程创建时间能区分复用相同 PID 的不同进程。
+        handle=ct.c_void_p(int(proc))
+        name=ct.create_unicode_buffer(32768)
+        length=ct.c_ulong(len(name))
+        from devtools import session_guard
+        created=session_guard.creation_time(proc)
+        kernel=ct.windll.kernel32
+        if not kernel.QueryFullProcessImageNameW(handle,0,name,ct.byref(length)):
+            raise RuntimeError("无法核实客户端文件或进程身份")
+        path=Path(name.value)
+        if (path.name.casefold()!=desktop.PROCESS or not path.is_absolute() or str(path).startswith("\\\\")
+                or not path.drive or kernel.GetDriveTypeW(path.anchor)!=3 or path.is_symlink()
+                or path.is_junction() or not path.is_file() or path.resolve()!=path):
+            raise RuntimeError("游戏程序位置无法核实，未启用操作")
+        meta=_metadata(path.stat())
+        if not all(meta[1:]):
+            raise RuntimeError("客户端文件信息不完整")
+        digest=None
+        if hash_file:
+            with path.open("rb") as src:
+                if _metadata(os.fstat(src.fileno()))!=meta:
+                    raise RuntimeError("客户端文件正在变化")
+                digest=hashlib.file_digest(src,"sha256").hexdigest()
+                if _metadata(os.fstat(src.fileno()))!=meta or _metadata(path.stat())!=meta:
+                    raise RuntimeError("核对期间客户端已变化")
+        game.verify(False)
+        return Client((game.pid,game.hwnd,created,*meta),digest)
+    finally:
+        proc.Close()
+
+
+class Seal:
+    """输入会话开始时对照用户核准的文件，每个动作再核对运行实例及文件是否变化。"""
+
+    def __init__(self,game,prefs):
+        """仅在游戏窗口已经唯一绑定后计算一次摘要，不自动接受新版本。"""
+        prefs.require(False)
+        found=client(game)
+        if found.digest!=prefs.approved:
+            raise RuntimeError("客户端版本与上次确认不符，请检查游戏更新后再确认")
+        self.identity=found.identity
+
+    def verify(self,game):
+        """每次发送输入之前重查实例及文件身份，不复用上个窗口的许可。"""
+        if client(game,hash_file=False).identity!=self.identity:
+            raise RuntimeError("客户端或文件已变化，已停止操作")
+
+
+def error_text(exc):
+    """把外部异常收敛到固定提示。内部的简短中文错误也不能包含路径、账号、链接或未过滤原文。"""
+    if isinstance(exc,OSError):
+        return "系统或本机记录无法访问，操作已停止"
+    msg=str(exc)
+    # 禁止直接复印原始异常。对常用故障只映射到明确的本地说明，保留用户可自行处理的原因。
+    groups=(
+        # 更新或退出不授权重启。先匹配可执行的处理建议，再处理普通页面、版本或停止原因。
+        (("请先手动打开游戏","请手动启动游戏","请先打开游戏","未找到游戏窗口","没有可见的游戏窗口"),"请先手动打开游戏，回到城市后再开始任务。"),
+        (("仍有领奖或消费记录待核对","本号体力尚未核清"),"账目待核对，已保留原游戏进程。请先查看「安全与隐私」。"),
+        (("等待桌面空闲超时","无法核实桌面空闲或已锁屏，未启动游戏"),"桌面仍在使用或已锁定，尚未启动游戏。"),
+        (("启动交接时游戏实例或客户区已变化","无法确认启动交接时的桌面状态"),"启动期间窗口或桌面状态有变化，请检查游戏后继续。"),
+        (("桌面仍在使用","无法核实桌面空闲"),"桌面仍有人使用或已锁定，保留了原游戏进程。"),
+        (("游戏关窗两分钟","未能结束原游戏","尚未核实原进程退出"),"游戏仍在后台。请先确认原进程退出，再重新运行。"),
+        (("游戏窗口仍在","游戏又出现窗口","原进程出现新窗口"),"游戏仍有窗口，请检查退出提示。没有强制结束游戏。"),
+        (("启动器未显示","启动器按钮","无法正常启动或核实","启动游戏超时"),"请检查官方启动器的网络、登录和更新提示。没有重复启动。"),
+        (("出现更新或身份验证页面","出现验证、更新"),"请本人处理登录、更新或验证。处理后再核对游戏版本。"),
+        (("游戏停在开始页",),"开始提示一直没出现。请检查连接，看到开始提示后可继续。"),
+        (("资源完整性检查长时间",),"游戏资源检查已停滞，请查看客户端是否有提示。"),
+        (("游戏超出屏幕","工作区放不下","游戏窗口位置未稳定"),"请把游戏窗口完整放在屏幕内，再开始任务。"),
+        (("多个游戏窗口","多个游戏进程"),"检测到多个游戏窗口或进程。请只保留本次要操作的游戏，再重新开始。"),
+        (("游戏更新需手动处理",),"游戏更新需手动处理。更新后请核对游戏版本和上次操作，再重新开始。"),
+        (("游戏已退出，请手动重开",),"游戏已退出，请手动重开并核对上次操作结果。"),
+        (("月卡偏好",),"月卡偏好无法核实，本次未代领。请检查本机记录后重开助手。"),
+        (("热键","注册 F9"),"急停键不可用，已禁止输入。请检查 F9 占用情况"),
+        (("F9",),"已按 F9 停止"),
+        (("月卡已领取，返回后账号未核实",),"月卡已领取，返回后未能核实账号。请核对游戏中的账号，不要重复领取。"),
+        (("已显示月卡奖励回执",),"已看到月卡奖励。请关闭游戏中的回执后再继续，如有待核记录请先核实。"),
+        (("月卡领取结果待核对","月卡回执","当日月卡奖励"),"月卡领取结果待核对，请先查看游戏和「安全与隐私」，不要重复领取。"),
+        (("月卡领取页","月卡领取窗口","月卡领取状态","月卡自动领取未启用"),"月卡自动领取未启用或画面未核实。请查看游戏，或在「今日计划」开启后更新精力。"),
+        (("落点仍有上一场奖励",),"上次的奖励仍在，已保留。待沙漏重新出现后再挑战。"),
+        (("地图只有前往和追踪",),"当前副本地图只有前往和追踪。请先在游戏里开通快速移动，未进入副本。"),
+        # 同一设备的不同账号可能只显示一个周本，不能把同价重案替换为玩家没选的目标。
+        (("未读清重案回顾中的告别与焚毁",),"这个号没找到「告别与焚毁」。请在重案回顾确认已开放的周本。"),
+        (("未读清重案回顾中的永恒与瞬息",),"这个号没找到「永恒与瞬息」。请在重案回顾确认已开放的周本。"),
+        (("周次数已用完",),"本周可收取次数为零或精力不足 60 点，未进入周本。"),
+        (("待核对","领取核对","消费记录","核账"),"上次操作仍需核实，请到「安全与隐私」查看待核对项目"),
+        (("版本","客户端文件"),"请在「安全与隐私」核对游戏版本，当前未继续操作"),
+        (("只读模式",),"当前为只读模式，未发送游戏输入"),
+        (("资源保护",),"资源保护已开启，未消耗精力或空闲行程"),
+        (("保存更改","安全设置","安全与隐私"),"请先到「安全与隐私」保存更改或重新读取设置"),
+        (("失去焦点","前台","遮挡","最小化"),"游戏不在前台或被遮挡，已停止"),
+        (("锁屏","休眠","监视","释放","松键"),"桌面状态或输入保护已变化，请检查安全记录"),
+        (("权限","提权"),"无法确认双方权限匹配，仅可识别"),
+        (("两处账号记录",),"软件目录和本机数据目录都有记录，请核对原数据目录。两处记录均已保留"),
+        (("搭档","编队","配队轮切","主C"),"未读清搭档或职责，请查看配队页显示的四个位置"),
+        (("自动切人","自动大招","轮切开关"),"未核实简化模式的自动切人和大招，未继续进本"),
+        (("稳定剂",),"稳定剂或补充结果尚未核实，未自动再用一瓶"),
+        (("账号","匿名","UID"),"账号识别或归属核对失败，未继续操作"),
+        (("未读清历练页右上角",),"已到历练页，右上角精力数字未读清。可在本页再次更新"),
+        (("精力读数冲突","整行与裁剪读数冲突"),"当前精力读数不一致，未沿用旧值。请在历练页重新核对"),
+        (("未确认城中漫游","待办页面发生变化","未确认历练页"),"待办页签未确认，未重复点击。可从城中漫游或历练页重试"),
+        (("消耗","余额","精力","行程"),"未核实余额或本次用量，已停下"),
+        (("未选","找不到","识别","页面","画面","按钮","未知","弹窗"),"画面或目标未能核实，已停止输入"),
+        (("停止","取消"),"任务已停止"),
+    )
+    return next((hint for words,hint in groups if any(w in msg for w in words)),"任务未完成，请查看运行阶段及异常摘要")
+
+
+def diagnostic(prefs,rows,tokens,runs=()):
+    """返回仅含固定选项、异常类别和数量的离线文本。绝不回显时间、参数、原始文字或匿名编号。"""
+    from devtools import receipts,recovery,run_history
+    counts=Counter()
+    for row in rows or ():
+        if type(row) is dict and type(row.get("event")) is str and row["event"] in recovery.EVENTS:
+            counts[row["event"]]+=1
+    pending=Counter()
+    for token in tokens or ():
+        if isinstance(token,receipts.Ticket):
+            pending["精力" if token.group=="energy" else "空闲行程" if token.group=="itinerary" else "免费领取"]+=1
+    lines=[f"49号女仆 {VERSION}  本机脱敏诊断","仅汇总类别和数量，未联网"]
+    for label,value in (("只读模式",prefs.read_only),("资源保护",prefs.block_costs),("已确认客户端",bool(prefs.approved)),
+                        ("异常摘要",prefs.save_events),("运行记录",prefs.save_runs),("牌局进度",prefs.save_vine),
+                        ("窗外进度",prefs.show_progress)):
+        lines.append(f"{label}  {'是' if value else '否'}")
+    if tokens is None:
+        lines.append("消费及领取记录无法核实，请保留原文件，暂停领取和开局")
+    else:
+        lines.extend(f"待核对 · {name}  {pending[name]}" for name in ("精力","空闲行程","免费领取"))
+    # 运行明细可能包含本机时间和单轮耗时。这里只汇总最近窗口内的最终回执，绝不回显原值。
+    results=Counter(row["result"] for row in (runs or ()) if type(row) is dict and type(row.get("result")) is str
+                    and row["result"] in run_history.TERMINAL)
+    lines.append("近期任务结果（最近 60 条日志中的结束记录）")
+    lines.extend(f"{hint}  {results[key]}" for key,hint in run_history.RESULTS.items() if results[key])
+    if runs is None:
+        lines.append("运行日志无法核实")
+    elif not results:
+        lines.append("没有可用记录" if prefs.save_runs else "未读取，已关闭运行日志")
+    lines.append("近期异常摘要")
+    lines.extend(f"{hint}  {counts[key]}" for key,hint in recovery.EVENTS.items() if counts[key])
+    if rows is None:
+        lines.append("异常摘要无法核实")
+    elif not counts:
+        lines.append("没有可用记录" if prefs.save_events else "未读取，已关闭异常摘要")
+    return "\n".join(lines)+"\n"
+
+
+def local_report():
+    """在用户请求时读取有限的本地记录。无法完整读取就提示，不能把错误当作零笔。"""
+    from devtools import recovery,receipts,run_history
+    def inspect(read):
+        """只读报告按来源独立容错。None 特指无法核实，既不输出异常原文，也不降级为零条。"""
+        try:
+            return read()
+        except (OSError,RuntimeError,ValueError):
+            return None
+    prefs=inspect(load)
+    if prefs is None:
+        # 隐私开关失效时不能按首次使用处理。此处不触及任何账本，也不会恢复任务权限。
+        return (f"49号女仆 {VERSION}  本机脱敏诊断\n安全设置无法核实，未读取账本或其他记录。"
+                "请保留原文件，在安全与隐私中重新读取。\n")
+    tokens=inspect(receipts.Ledger().pending)
+    return diagnostic(prefs,inspect(recovery.recent) if prefs.save_events else (),tokens,
+                      inspect(run_history.recent) if prefs.save_runs else ())
+
+
+def export(target,report):
+    """只在用户选定的本机普通目录中新建一份 UTF-8 文本，拒绝设备名、网络共享、重定向和覆盖。"""
+    path=Path(target)
+    if (not path.is_absolute() or path.suffix.lower()!=".txt" or str(path).startswith("\\\\")
+            or os.path.isreserved(path) or ct.windll.kernel32.GetDriveTypeW(path.anchor)!=3
+            or not path.parent.is_dir() or path.parent.resolve()!=path.parent or path.parent.is_junction()
+            or path.is_symlink() or path.resolve()!=path):
+        raise ValueError("请选择本地新建的文本文件")
+    with path.open("x",encoding="utf-8-sig") as dest:
+        dest.write(report)

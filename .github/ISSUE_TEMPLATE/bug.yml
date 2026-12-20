@@ -1,0 +1,26 @@
+name: 反馈问题
+description: 告诉我阿芙在哪一步停住了
+title: "反馈 · "
+body:
+  - type: markdown
+    attributes:
+      value: "这里的内容会公开。涉及消耗或领奖时请先核对游戏里的结果，不用重复操作。请勿提交 UID、昵称、联系方式、账本、原始日志、私聊、个人路径或未脱敏录屏。"
+  - type: input
+    id: environment
+    attributes:
+      label: 助手版本和游戏客户区分辨率
+      placeholder: 例如 v0.8.0-beta.5，1920 × 1080
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 从哪里开始，在哪一步停住了？
+      description: 请写明选了哪些任务、想看到什么、实际停在哪一步。看到「待核对」时请先按 F9 停止，保留原记录。
+    validations:
+      required: true
+  - type: textarea
+    id: detail
+    attributes:
+      label: 相关步骤或故障分类（选填）
+      description: 在「安全与隐私」里预览一轮反馈记录，摘录有用的几行即可。局部图默认关闭。分享任何文字或图片前，请再次确认已脱敏。

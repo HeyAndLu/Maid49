@@ -1,0 +1,696 @@
+"""串联城中漫游与雀鸟邮政。只领取已完成任务的足迹和已启用的邮箱附件。"""
+from dataclasses import dataclass
+import time
+
+import numpy as np
+
+import routine
+import vision
+from devtools import field,footprints as rewards,receipts
+
+
+@dataclass(frozen=True)
+class _View:
+    """绑定同一帧的像素和文字，只保留在当前日常任务中，不记录邮件正文。"""
+    frame: np.ndarray
+    page: vision.Page
+
+
+# 日常任务页面有加载和扫光动画。每 25 毫秒允许下一次等候，抓图时间另算。
+# 时间和帧数双重限界，低帧率时最多 12 秒，恒定画面最多 48 帧。
+POLL = .025
+TIMEOUT = 12.
+FRAMES = 48
+
+
+class _Fading(RuntimeError):
+    """仅用于日常按钮处于淡入淡出时通知上层再看一帧，不能用来吞掉失焦或风险提示。"""
+
+
+def enabled(frame, button):
+    """检查文字周围是否同时存在亮底与暗笔画，排除灰色、空白和加载中的按钮。"""
+    x, y = button.x, button.y
+    if button.text == "领取全部":
+        return mail_state(frame) == "active"
+    # 国服漫游两行“领取”实测白底占比约 55% 和 62%，未完成的“前往”均为 0。
+    tile = frame[y-16:y+17, x-41:x+42].mean(axis=2)
+    return (tile.shape == (33, 83) and (tile > 185).mean() >= .38 and
+            .025 <= (tile < 110).mean() <= .40 and tile.std() >= 35)
+
+
+def mail_state(frame):
+    """读实机第二个按钮的金底黑字、黑底灰字或黑底亮字，不读信件内容。"""
+    # 灰色领取全部实测背景 34、文字峰值 119，已启用的相邻黑底按钮文字峰值为 245。
+    # 相邻的删除按钮只用于标定，任何执行目标都必须是领取全部。
+    tile = frame[968:1001, 331:430].mean(axis=2)
+    if tile.shape != (33, 99):
+        return "unknown"
+    # 有新附件时，实机亮底约占 70%、暗字约占 16%。与右侧单封邮件的操作无关。
+    if (tile>165).mean()>.48 and .04<(tile<110).mean()<.36 and tile.std()>32:
+        return "active"
+    if tile.max() <= 145 and .035 < (tile > 85).mean() < .35 and (tile < 65).mean() > .60:
+        return "disabled"
+    if .045 < (tile > 165).mean() < .35 and (tile < 65).mean() > .55:
+        return "active"
+    return "unknown"
+
+
+def mail_page(frame,page):
+    """只读收件箱的操作区。信件列表可能有兑换等字样，不属于当前弹窗，不参与操作。"""
+    if not page.local_mail():
+        return page
+    return vision.Page(tuple(t for t in page.labels if t.y<125 or t.y>930 or 505<=t.x<=1415))
+
+
+def _safe(page):
+    """过滤通用资源对话框和页面背后透出的旧领取按钮，不点击其他确认。"""
+    if (page.safe().has("确认", "取消", "放弃", "是否", "点击空白区域关闭", "已获得",
+                        "重新挑战", "进入历练", "领取奖励需要", "领取奖励后","选择奖励")
+            or page.blocking_notice()
+            or any("删除" in t.text and not (page.local_mail() and t.y > 950
+                   and t.text in ("删除", "删除已读")) for t in page.labels)):
+        raise RuntimeError("存在未处理的日常提示，已停止")
+    return page
+
+
+# 1080p 漫游任务前三行的领取中心，第四行在底栏后面，不向看不见的位置点击。
+DAILY_ROWS=(366,534,702)
+DAILY_BOXES=((95,30,207,64),(103,63,232,103),(329,777,421,851),
+             *((1490,y-25,1598,y+25) for y in DAILY_ROWS))
+# 邮箱淡入时先出现信件列表，页眉和领取全部随后才完整。此处只确认三个位置已出现，不授予领取权限。
+MAIL_HEADER=((103,47,171,85),(1507,40,1734,86),(325,959,440,1008),(96,960,212,1009))
+# 沿用 _name 与 _row 的标题、进度区域。小框只作显示补读，不能给领取按钮提供依据。
+USAGE_BOXES=tuple(box for y in DAILY_ROWS for box in ((492,y-59,965,y-5),(492,y+15,965,y+67)))
+
+
+def _sync_daily(ctx,view,meter,*,stable=False):
+    """提交本帧已读的活跃和任务行。meter 为空只更新独立的精力进度，不能再读已被否决的末帧。"""
+    session=vars(ctx).get("energy_session")
+    if session is None or not view.page.daily():
+        return
+    progress=routine.energy_progress(view.page)
+    if progress is None:
+        extra=vision.fixed_page(view.frame,USAGE_BOXES)
+        # 同一行仅保留一组识别结果，避免重复标题被误认为两项不同的任务。
+        base=tuple(t for t in view.page.labels if not (480<=t.x<=980 and 295<=t.y<=900))
+        progress=routine.energy_progress(vision.Page(base+extra.labels))
+    if meter is not None or progress is not None:
+        # 同一漫游页只验一次号、提交一次。只有总分和档位做过连续帧复核，精力任务仍为单次观察。
+        session.activity(ctx,meter,progress,confirmed=stable and meter is not None,source=view.frame)
+
+
+def gift_title(frame,page):
+    """共用奖励回执。页面已有标题和关闭提示，不重复读第二遍标题。"""
+    return page
+
+
+def _read(frame,*,agenda=False):
+    """读同一帧的菜单。仅在前往漫游时沿用待办导航的旅馆卡片判定，返回已排除风险的页面。"""
+    page=vision.recognized(frame)
+    if agenda:
+        from devtools import energy
+        # F2 可能恢复上次的旅馆页。只过滤待办标题、房名和两个页签齐全时卡片上的固定积分说明。
+        page=energy.navigation(page)
+    return mail_page(frame,page).safe()
+
+
+def _state(frame, kind, page=None):
+    """按所在页面与固定按钮决定领取。只读任务文字，不以任务名、进度数字或旁边的图案为门槛。"""
+    page=_safe(_read(frame) if page is None else page)
+    if kind not in ("daily","mail"):
+        raise ValueError("未知领取任务")
+    if kind=="daily":
+        if not page.daily():
+            raise _Fading("漫游列表加载中")
+        # 单独核对每行，避免下一行亮着时把上一行的漏字当成已领取。按钮框沿用 DAILY_BOXES。
+        names=("领取","领取足迹","可领取")
+        other=("已领取","前往","进行中","已完成")
+        rows=[]
+        for y in DAILY_ROWS:
+            labels=[t for t in page.labels if abs(t.x-1544)<=58 and abs(t.y-y)<38 and t.text in names+other]
+            if len(labels)>1:
+                raise _Fading("漫游任务行重叠，等待列表停稳")
+            if labels and labels[0].text in other:
+                continue
+            # 实机领取按钮是亮底暗字。文字先于按钮淡入时暂缓，不能依据列中的单个字或底色点击。
+            if not enabled(frame,vision.Label("领取",1544,y)):
+                if labels:
+                    raise _Fading("漫游领取按钮尚未亮起")
+                continue
+            if not labels or labels[0].confidence<.65:
+                # 沿用 Page.only 的按钮置信度下限。亮底却看不清原文时继续观察，不能算空行。
+                words=vision.words_at(frame,(1490,y-25,1598,y+25))
+                if len(words)!=1 or words[0][0] not in names or words[0][1]<.65:
+                    raise _Fading("漫游亮色按钮文字暂未读清")
+            rows.append(y)
+        if not rows:
+            return "当前可见行没有领取按钮",None
+        # 行号只用于定位。是否换项由刚点击的任务及发奖结果判定，不能拿相邻行作回执。
+        return tuple(rows),vision.Label("领取",1544,rows[0])
+    elif page.local_mail():
+        button = vision.Label("领取全部",380,984)
+        state = mail_state(frame)
+        if state == "disabled":
+            return "领取全部为灰色", None
+        if state == "unknown":
+            raise _Fading("收件箱领取按钮暂时不清晰")
+        if page.has("暂无邮件", "暂无可领取"):
+            raise RuntimeError("收件箱为空但领取状态冲突，未点击")
+        identity = "邮件附件"
+    else:
+        if not page.mail():
+            raise RuntimeError("未确认雀鸟邮政的收件箱")
+        buttons = page.buttons(routine.BULK, routine.FOOTER)
+        if page.has("暂无邮件", "暂无可领取") and not buttons:
+            return "暂无附件", None
+        if len(buttons)>1 or page.has("暂无邮件", "暂无可领取"):
+            raise RuntimeError("未确认唯一的附件领取按钮")
+        if not buttons or not page.has("附件"):
+            # 邮箱标题可能先于附件栏淡入。只允许等待原处出字，多个按钮和矛盾的空箱提示仍直接拒绝。
+            raise _Fading("等待收件箱附件栏和领取按钮")
+        identity, button = "邮件附件", buttons[0]
+    if not enabled(frame, button):
+        raise _Fading("领取按钮为灰色或状态不清，未点击")
+    return identity, button
+
+
+def _observe(ctx):
+    """读未缓存的新画面。漫游只认两个页名、总分和按钮列，动画与装饰变化不影响判断。"""
+    frame=ctx.frame()
+    if ctx.phase=="mail_open":
+        # 已经点了信封，只等待邮箱。标题、容量或领取全部缺一时不解析邮件正文为资源提示。
+        # 遇到身份或交易弹窗仍要停下。处于等待中的空页面无法触发任何输入。
+        local=vision.fixed_page(frame,MAIL_HEADER)
+        if not local.local_mail():
+            overlay=vision.sections(frame,((537,317,1377,782),))
+            overlay.check_update()
+            if overlay.dialog() or overlay.blocking_notice():
+                raise RuntimeError("邮箱打开时出现其他提示，未操作")
+            return _View(frame,vision.Page(()))
+    if ctx.phase=="postal":
+        # 菜单图标会受背景和红点影响。只补读主菜单四个锚点及信封局部，不扫描邮件正文。
+        from devtools import panels
+        page=panels.fixed(frame,"agenda")
+        if page and page.main_menu():
+            vision.check_timed_panel(frame)
+            return _View(frame,page)
+    if ctx.phase in ("daily","daily_claim","roam","todo","agenda","dismiss"):
+        page=vision.fixed_page(frame,DAILY_BOXES)
+        if (page.daily() and any(t.text in ("前往","进行中","领取","领取足迹","可领取","已完成")
+                                 and abs(t.x-1544)<50 for t in page.labels)):
+            # 新弹窗不使用下面列表的旧按钮。只有这个页面会用小框结果，不改变其他模块的全页缓存。
+            try:
+                vision.check_timed_panel(frame)
+            except vision.ResourcePrompt:
+                pass
+            else:
+                ctx._daily_panel=(frame,page)
+                return _View(frame,page)
+    page=_read(frame,agenda=ctx.phase in ("daily","todo","agenda","roam"))
+    ctx.check()
+    return _View(frame,page)
+
+
+def _poll(ctx, description, *, initial=None, report_gaps=False):
+    """有限次返回可用观察。需要连续证据时通过 report_gaps 把黑帧作为空值交给调用者断开计数。"""
+    deadline = time.monotonic() + TIMEOUT
+    epoch=ctx.focus_epoch
+    for index in range(FRAMES):
+        ctx.check()
+        if time.monotonic() > deadline:
+            break
+        if index:
+            ctx.wait(POLL)
+        if not index and initial is not None:
+            current = initial
+        else:
+            try:
+                current = _observe(ctx)
+            except RuntimeError as exc:
+                # 转场黑帧没有输入目标。仅此类可见性问题允许轮询，失焦、急停和错误提示直接中止。
+                if not vision.dark_frame(exc):
+                    raise
+                ctx.check()
+                if report_gaps:
+                    yield None
+                continue
+        ctx.check()
+        if time.monotonic() > deadline:
+            break
+        # 读字途中可能已切回原窗口。废弃跨焦点的候选和连续计数，保留上次已发动作及其待核记录。
+        if epoch!=ctx.focus_epoch or ctx.frame_epoch!=ctx.focus_epoch or current.frame is not ctx._frame:
+            epoch=ctx.focus_epoch
+            if report_gaps:
+                yield None
+            continue
+        yield current
+    raise RuntimeError(f"未确认{description}，停止在当前画面，没有重复操作")
+
+
+def _until(ctx, predicate, description):
+    """等待导航后的首次正确页面。成功帧交给下一步，避免再扫相同的整页。"""
+    for view in _poll(ctx, description):
+        if predicate(_safe(view.page)):
+            return view
+
+
+def _start_view(ctx,kind):
+    """等到所选任务的有效起点。漏字允许重读，确认框或身份提示立即拒绝。"""
+    from devtools import energy
+    agenda=kind in ("daily","chores")
+    for frame in vision.samples(ctx,attempts=6,notify_after=2):
+        if frame is None:
+            continue
+        page=_safe(_read(frame,agenda=agenda))
+        ctx.check()
+        if page.blocking_notice():
+            raise RuntimeError("日常入口有其他提示，未操作")
+        # 不把普通正文当作页面。空闲城市、菜单可导航，已到达的任务页直接把同一帧交下游。
+        # 仅领邮件也可以从上次日常的漫游页接着开始。回到菜单后才允许定位邮箱。
+        if kind=="mail" and page.only(("待办事项",),(65,20,245,65)):
+            from devtools import lineup,panels
+            page,frame=lineup.leave_agenda(ctx,page,frame)
+            ctx.phase=kind
+            if page.world():
+                page,frame=panels.start(ctx)
+        if (page.world() or page.main_menu() or kind=="mail" and page.mail()
+                or agenda and (page.daily() or field.target(page,"roam") or energy.agenda_title(page))):
+            return _View(frame,page)
+    raise RuntimeError("请从空闲城市、主菜单或对应日常页开始")
+
+
+def _target(view, action, *, allow_missing=False):
+    """按已知页面和作用范围获取唯一目标。发奖框必须有完整标题、关闭指引且无其他选择。"""
+    page = view.page
+    if action == "dismiss":
+        if (not page.obtained() or page.has("删除", "放弃", "是否", "进入历练","选择奖励","重新挑战")
+                or sum(t.text=="已获得" for t in page.labels)!=1):
+            raise RuntimeError("未确认唯一的日常发奖弹窗，不代选其他操作")
+    else:
+        _safe(page)
+        if action == "menu" and page.has("领取奖励", "暂停中", "击败所有敌人", "对话"):
+            raise RuntimeError("当前还有副本、战斗或对话，未打开日常入口")
+    target = field.target(page, action, view.frame)
+    if not target and not allow_missing:
+        raise RuntimeError("日常导航未确认目标，未操作")
+    return target
+
+
+def _navigate(ctx,view,action):
+    """已到达的页签直接放行，其他操作只取一次有效特征，淡入漏帧时只看下一帧。"""
+    ctx.phase=action
+    for other in _poll(ctx,"日常入口",initial=view):
+        if action=="roam" and other.page.daily():
+            return
+        target=_target(other,action,allow_missing=True)
+        if target:
+            break
+    # 菜单和返回走已绑定的快捷键，成功时直接使用识别帧；按下前的局部校验由控制器统一完成。
+    if action in ("menu","daily_back"):
+        ctx.key("esc",.075)
+    else:
+        ctx.click(target.x,target.y)
+
+
+def _receipt(ctx,view,previous,dismissed):
+    """日常、阶段、足迹和附件共用一次性回执。返回是否已关闭，空值表示这一帧不含发奖提示。"""
+    page=view.page
+    if page.safe().blocking_notice():
+        raise RuntimeError("日常回执中出现其他提示，未继续操作")
+    if page.obtained():
+        if previous is None:
+            raise RuntimeError("本次日常尚未领取，不关闭已有奖励提示")
+        if not dismissed:
+            _navigate(ctx,view,"dismiss")
+        return True
+    # 页中标题沿用 Page.obtained 的位置。低分文字只能否决当前帧，不能授权关闭或结清。
+    if previous is not None and any(
+            t.text=="已获得" and abs(t.x-960)<50 and abs(t.y-236)<35
+            or t.text=="点击空白区域关闭" and 700<=t.x<=1220 and 930<=t.y<=1040 for t in page.labels):
+        if page.has("删除","放弃","是否","确认","取消","进入历练","重新挑战","选择奖励"):
+            raise RuntimeError("日常回执中出现了其他选择，已停止")
+        return dismissed
+    return None
+
+
+def _name(view,y):
+    """只在同一行出现另一条领取时读任务标题。文字不进日志，不参与首次按钮定位。"""
+    titles=[item.text for item in view.page.labels if 480<=item.x<1110
+            and -56<=item.y-y<=-9 and item.confidence>=.55]
+    if len(titles)==1:
+        return titles[0]
+    # 固定版面快速路径只含按钮列。出现同位换行时才补读左侧任务标题。
+    words=vision.words_at(view.frame,(492,y-59,1060,y-5))
+    return words[0][0] if words and words[0][1]>=.65 else ""
+
+
+def _changed_row(before,after,y,dismissed):
+    """判断原位的标题是否已换项。分数增长或发奖窗口只能佐证，不能代替实际换行。"""
+    old,new=_name(before,y),_name(after,y)
+    if old and new:
+        # 同名始终不重领。部分缺字造成的名称截断也不视为新条目。
+        if old in new or new in old:
+            return False
+        if dismissed:
+            return True
+    # 没有发奖弹窗时，只对标题确有变化且进度增加的同位条目继续。只比较任务名，不看背景。
+    left,right=rewards._numbers(before.frame,before.page),rewards._numbers(after.frame,after.page)
+    box=(497,y-55,965,y-7)
+    return bool(left is not None and right is not None and right>left
+                and after.frame[y-55:y-7,497:965].std()>8
+                and not vision.same_feature(before.frame,after.frame,box))
+
+
+def _stable(ctx,kind,*,initial=None,previous=None):
+    """等待本页按钮或本次领取的回执。连续两帧结论相同时才跳过空页或结束旧凭据。"""
+    dismissed=False
+    last=None
+    for view in _poll(ctx,"漫游或邮箱回执",initial=initial,report_gaps=True):
+        if view is None:
+            last=None
+            continue
+        page=view.page
+        receipt=_receipt(ctx,view,previous,dismissed)
+        if receipt is not None:
+            dismissed=receipt
+            last=None
+            continue
+        if not (page.daily() if kind=="daily" else page.mail()):
+            last=None
+            continue
+        try:
+            identity,button=_state(view.frame,kind,page)
+        except _Fading:
+            last=None
+            continue
+        if previous is None and button is not None:
+            return view,identity,button
+        if kind=="mail" and button is not None:
+            # 已经发出一键领取，仍是可用状态就只等。灰色按钮或明确空箱也需要两次相同结果。
+            last=None
+            continue
+        evidence=identity
+        if previous is not None and kind=="daily":
+            before,old=previous
+            y=old[0]
+            if button is not None and y in identity:
+                # 同一位置出现新的领取项，需两次确认原条目已换掉。绝不只凭列表仍有可领项就补点。
+                if not _changed_row(before,view,y,dismissed):
+                    last=None
+                    continue
+                evidence=(identity,"换项",_name(view,y))
+            else:
+                changed=tuple(t.text for t in page.labels if abs(t.x-1544)<=58 and abs(t.y-y)<38
+                              and t.text in ("已领取","前往","进行中","已完成"))
+                if len(changed)==1:
+                    evidence=(identity,changed[0])
+                elif not changed:
+                    # 列表滚动可能暂时把整行遮住。单靠两次缺字不能结清，必须见到本次发奖或积分增加。
+                    left=rewards._numbers(before.frame,before.page)
+                    right=rewards._numbers(view.frame,page)
+                    if not dismissed and (left is None or right is None or right<=left):
+                        last=None
+                        continue
+                    evidence=(identity,"已发奖" if dismissed else "积分增加",right)
+                else:
+                    raise RuntimeError("漫游原任务行出现多个状态，未继续领取")
+        ctx.check()
+        if last==evidence:
+            return view,identity,button
+        last=evidence
+
+
+def _collect_views(ctx, kind, *, initial=None):
+    """逐项领取，返回已核实的次数与最后一帧。任一次结果不明都不切到下一任务。"""
+    count=0
+    previous = None
+    token = None
+    # 漫游至多十条，邮件整批一次。最后一次只核对结果，不能再次领取。
+    limit = 10 if kind == "daily" else 1
+    for _ in range(limit+1):
+        view, identity, button = _stable(ctx, kind, initial=initial, previous=previous)
+        # 只有可领按钮已变化，或附件按钮置灰才关闭本次领取记录。
+        if token is not None:
+            receipts.finish(ctx,token)
+            token=None
+        # 在首次读页和每笔任务分回执后更新显示，不等所有奖励领完。邮箱不读漫游数据。
+        if kind=="daily" and vars(ctx).get("energy_session") is not None:
+            _sync_daily(ctx,view,rewards.read(view.frame,view.page))
+        if button is None:
+            ctx.log(("城中漫游" if kind == "daily" else "雀鸟邮政") + " · " + identity)
+            return count,view
+        if count>=limit:
+            raise RuntimeError("已达到本轮领取上限，没有重复点击")
+        ctx.check()
+        ctx.phase = "daily_claim" if kind == "daily" else "mail_claim"
+        token=receipts.begin(ctx,kind)
+        # 先锁住恢复重放，哪怕按键过程发生错误也不能替用户点第二次。
+        ctx.claim_attempted = True
+        ctx.click(button.x, button.y)
+        count+=1
+        previous=(view,identity)
+        initial = None
+    raise RuntimeError("日常领取超过次数上限")
+
+
+def _main(ctx, view):
+    """仅从空闲城市或已打开的主菜单导航。保留成功帧供入口复核。"""
+    if view.page.world():
+        _navigate(ctx, view, "menu")
+        view = _until(ctx, lambda page: page.main_menu(), "主菜单")
+    if not _safe(view.page).main_menu():
+        raise RuntimeError("请从空闲城市或主菜单启动日常任务")
+    return view
+
+
+def _meter(ctx,initial,previous):
+    """核实两帧相同的足迹状态。领取后只关闭本次触发的单一发奖提示，并等待新对勾。"""
+    last=None
+    dismissed=False
+    for view in _poll(ctx,"足迹进度和五档图标",initial=initial,report_gaps=True):
+        if view is None:
+            last=None
+            continue
+        page=view.page
+        receipt=_receipt(ctx,view,previous,dismissed)
+        if receipt is not None:
+            dismissed=receipt
+            last=None
+            continue
+        _safe(page)
+        if page.mail() or page.world() or page.main_menu():
+            raise RuntimeError("足迹页面已变化，没有继续领取")
+        current=rewards.read(view.frame,page)
+        ctx.check()
+        if current is None:
+            last=None
+            continue
+        if previous is not None:
+            if current.score!=previous.score or not set(previous.opened)<=set(current.opened):
+                # 弹窗落下时总分或某个旧勾可能只漏一帧。仅观察原页，连续矛盾就保留凭据并停止。
+                # 纠正后也必须重新得到两帧有效读数，不能让冲突帧参与结清或下一档点击。
+                if current==last:
+                    raise RuntimeError("足迹总分或已领记录发生变化，未继续")
+                last=current
+                continue
+            if previous.ready[0] not in current.opened:
+                last=None
+                continue
+        if current==last:
+            return view,current
+        last=current
+
+
+def _footprints(ctx,initial):
+    """领取本次明确勾选的免费档位，返回新增对勾数和原页。首击可能由游戏一次发放多档。"""
+    view,current=_meter(ctx,initial,None)
+    _sync_daily(ctx,view,current,stable=True)
+    before=len(current.opened)
+    for _ in rewards.LEVELS:
+        button=current.button()
+        if not button:
+            break
+        # 只检查静态页名、分数及全部红点状态。图标本身有流动高光，不能简单比较整个图标亮度。
+        if rewards._light(view.frame,button.y)!="ready":
+            raise RuntimeError("足迹分数或图标已改变，未点击")
+        ctx.check()
+        ctx.log(f"漫游 {current.score} 分，核实第 {current.ready[0]} 分档亮灯")
+        ctx.phase="daily_claim"
+        token=receipts.begin(ctx,"footprints")
+        ctx.claim_attempted=True
+        ctx.click(button.x,button.y)
+        # 一旦按下就只读回执，在本段时限内补读缺帧，不能再点击原档位。
+        view,current=_meter(ctx,None,current)
+        receipts.finish(ctx,token)
+        _sync_daily(ctx,view,current,stable=True)
+    # 复用最后两帧已核对的画面。积分不足时也保留准确进度，不能凭没有红点报全部完成。
+    return len(current.opened)-before,view,current
+
+
+def _shortcut(ctx):
+    """只发送一次已核实的 F2。返回打开的待办，或者两次确认仍停留的原页，绝不重复按键。"""
+    from devtools import energy,repeat
+    field.step(ctx,"todo")
+    ctx.wait(.24)
+    previous=None
+    for candidate in _poll(ctx,"待办事项",report_gaps=True):
+        if candidate is None:
+            previous=None
+            continue
+        page=_safe(candidate.page)
+        # F2 展开时三个页签会先于左上标题出现。不能把过渡中的页签当成需要再次切页的证据。
+        if energy.agenda_title(page) or page.daily():
+            return candidate
+        origin=repeat._shortcut_origin(page)
+        if origin and origin==previous:
+            ctx.log("待办快捷键未打开页面，已核实原页")
+            return candidate
+        previous=origin
+
+
+def prepare_account_page(ctx,page):
+    """消费计划在开局空闲城市先打开固定色底的待办，其他起点原位核对。此处不创建消费凭据。"""
+    if not page.world() or page.indoors():
+        return
+    # 二阶领奖退出后仍站在沙漏旁，「开启历练」只是 F 键提示。此处只允许 F2，不会触发该交互。
+    if (_safe(page).blocking_notice() or page.has("领取奖励","对话","击败所有敌人","挑战中")
+            or vars(ctx).get("_payment") is not None or vars(ctx).get("cost_token") is not None):
+        raise RuntimeError("开局存在其他交互，未打开待办")
+    # 画面持续有光影会让账号数字与背景粘连。复用之后本来就要打开的页面，无需打开再退出。
+    _shortcut(ctx)
+    ctx.check()
+
+
+def _activity_page(ctx,view):
+    """从当前安全页进入城中漫游，返回首个可读页面，不触碰任务行或礼物。"""
+    from devtools import energy
+    if vars(ctx).get("task_id")=="daily_plan" and view.page.world() and not view.page.indoors():
+        view=_shortcut(ctx)
+    # F2 后当前标题有时早于页签和列表。只在仍处于城市或主菜单时走菜单，不重复打开待办。
+    if not view.page.daily() and not field.target(view.page,"roam") and not energy.agenda_title(view.page):
+        view = _main(ctx, view)
+        _navigate(ctx, view, "agenda")
+        view = _until(ctx, lambda p: p.daily() or field.target(p,"roam") or energy.agenda_title(p), "待办事项")
+    if not view.page.daily() and not field.target(view.page,"roam") and energy.agenda_title(view.page)!="城中漫游":
+        # 另一个待办页已打开，此时再按 Esc 会退回城市。仅等原位页签出现，后续仍由导航层核对落点。
+        ctx.phase="roam"
+        view=_until(ctx,lambda p:p.daily() or field.target(p,"roam") or energy.agenda_title(p)=="城中漫游","漫游页签")
+    if not view.page.daily() and energy.agenda_title(view.page)=="城中漫游":
+        return _until(ctx,lambda p:p.daily(),"城中漫游内容")
+    if not view.page.daily():
+        _navigate(ctx, view, "roam")
+        view = _until(ctx, lambda p: p.daily(), "城中漫游")
+    return view
+
+
+def inspect_activity(ctx):
+    """从当前任务 ctx 打开漫游，只返回连续两帧确认的开局读数，缺失时仍由收尾核实。"""
+    view=_activity_page(ctx,_start_view(ctx,"daily"))
+    return _overview_meter(ctx,view.frame,first_page=_safe(view.page))
+
+
+def sync_overview(ctx,frame,page,title):
+    """单独更新时只浏览漫游。已在历练则须先确认漫游页签，无法定位时保留原精力读取流程。"""
+    from devtools import energy
+    if title!="城中漫游":
+        # 首帧往往只有标题。限用原导航的三次观察，只在同一待办子页找到漫游页签才切换一次。
+        for sample in vision.samples(ctx,initial=frame):
+            if sample is None or ctx.frame_epoch!=ctx.focus_epoch or sample is not ctx._frame:
+                continue
+            current=page if sample is frame and page is not None else vision.recognized(sample)
+            current=_safe(energy.navigation(current))
+            heading=energy.agenda_title(current)
+            if heading=="城中漫游":
+                frame=sample
+                break
+            if heading==title and field.target(current,"roam"):
+                _navigate(ctx,_View(sample,current),"roam")
+                frame=None
+                break
+        else:
+            ctx.log("未读清城中漫游页签，本次只更新精力")
+            # 已换帧时让上层重新取得当前历练标题，不能凭最早那张图宣布已到达。
+            return frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch
+    ctx.phase="roam"
+    meter=_overview_meter(ctx,frame)
+    ctx.log("更新漫游 · "+meter.describe() if meter is not None else "未读清本次活跃和足迹，保留已有记录")
+    return True
+
+
+def _overview_meter(ctx,frame,*,first_page=None):
+    """在任务 ctx 内复核漫游首帧 frame 和可选的开局页 first_page，返回稳定的活跃与五档读数或空值。"""
+    from devtools import energy
+    def current(sample):
+        """检查样本 sample 是否仍是本轮前台区间的最新画面，切窗或换帧时返回假。"""
+        return (sample is not None and sample is ctx._frame and epoch==ctx.focus_epoch==ctx.frame_epoch
+                and not ctx.focus_pending.is_set())
+
+    # 沿用主动更新的五帧上限和 100 毫秒间隔，先留两帧核实，第三帧仍不稳定再提示。
+    last=previous=None
+    epoch=ctx.focus_epoch
+    for sample in vision.samples(ctx,initial=frame,attempts=5,pause=.1,notify_after=2):
+        if not current(sample):
+            # 黑帧、失焦和切回均隔断计数，不能用切窗前的进度补齐新画面。
+            epoch=ctx.focus_epoch
+            last=previous=None
+            continue
+        vision.check_timed_panel(sample)
+        local=first_page if sample is frame and first_page is not None else vision.fixed_page(sample,DAILY_BOXES)
+        if first_page is None and not local.daily():
+            # 主动更新可能还在旅馆页。开局已到达漫游，此时只补读标题、分数和按钮小块。
+            local=energy.navigation(vision.recognized(sample))
+        if energy.agenda_title(_safe(local))!="城中漫游" or not local.daily():
+            last=previous=None
+            continue
+        meter=rewards.read(sample,local)
+        ctx.check()
+        # 读字期间也可能切回游戏。第二帧必须仍是当前前台的新画面，不能将同一张图计两次。
+        if not current(sample) or last is not None and sample is last.frame:
+            epoch=ctx.focus_epoch
+            last=previous=None
+            continue
+        last=_View(sample,local)
+        if meter is not None and meter==previous:
+            _sync_daily(ctx,last,meter,stable=True)
+            return meter if current(sample) else None
+        previous=meter
+    # 分数或档位不稳时只同步能独立读清的任务行，不能把最后一张单帧当成收尾的比较基准。
+    if last is not None and current(last.frame):
+        _sync_daily(ctx,last,None)
+    return None
+
+
+def run(ctx, kind, *, footprints=False):
+    """按用户选择领取漫游、邮件或两者。完成漫游回读后才允许进入邮箱。"""
+    if (kind not in ("chores", "daily", "mail") or type(footprints) is not bool
+            or footprints and kind=="mail"):
+        raise ValueError("未知日常任务")
+    view = _start_view(ctx,kind)
+    summary = []
+    if kind in ("chores", "daily"):
+        # 每轮从空回执开始。未勾选、停止或读数不明时不能沿用上轮的五勾。
+        ctx.activity_result=None
+        view=_activity_page(ctx,view)
+        count, view = _collect_views(ctx, "daily", initial=view)
+        summary.append(f"漫游 {count} 次")
+        ctx.log(f"文字任务领取 {count} 次，一次可能同时完成多项")
+        if footprints:
+            added,view,current=_footprints(ctx,view)
+            ctx.activity_result=current
+            summary.append(f"足迹 {added} 档")
+            summary.append(current.describe())
+            ctx.log(f"新增 {added} 档对勾 · "+current.describe())
+        else:
+            ctx.log("未勾选足迹档位，不点左侧礼物")
+        if kind == "chores":
+            _navigate(ctx, view, "daily_back")
+            view = _until(ctx, lambda p: p.main_menu() or p.world(), "退出待办事项")
+    if kind in ("chores", "mail"):
+        if not view.page.mail():
+            view = _main(ctx, view)
+            _navigate(ctx, view, "postal")
+            ctx.phase="mail_open"
+            view = _until(ctx, lambda p: p.mail(), "雀鸟邮政")
+        count, view = _collect_views(ctx, "mail", initial=view)
+        summary.append(f"邮件 {count} 次")
+    return " · ".join(summary) + "，未操作副本与精力"

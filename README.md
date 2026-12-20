@@ -1,6 +1,6 @@
 <div align="center">
 
-![49号女仆　阿芙不是啥子](.github/maid49-header.svg)
+![49号女仆 · 女仆协会四十九号女仆阿芙为您服务](.github/maid49-header.svg?v=silver-city)
 
 **《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
 

@@ -39,6 +39,7 @@ DETAILS={"standby_close":"结束本轮游戏","standby_open":"重新打开游戏
          "case_exit":"确认周本掉落","case_recheck":"复核周本次数和精力","mail_open":"等待收件箱",
          "pause_practice":"暂停无奖励单场",
          "pause_settings":"打开暂停设置","pause_resume":"继续当局","pause_return":"取消退出战斗",
+         "story_skip":"剧情跳过","combat_tool":"自动战斗",
          "lesson_card":"阅读教学提示","party_back":"退出搭档页",
          "monthly_claim":"领取当日月卡","monthly_wait":"核对月卡结果","monthly_close":"关闭月卡回执",
          "agenda_back":"退出历练页","todo":"打开待办快捷页","roam":"切换城中漫游",

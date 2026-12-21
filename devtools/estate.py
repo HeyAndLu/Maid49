@@ -35,6 +35,10 @@ class Income:
         return "地产普通收益 · "+("当前可领取" if self.ready else "冷却中")+label
 
 
+class EstateChoice(RuntimeError):
+    """原始地产页含选择或交易字样。仅允许等待器区分固定任务说明，其他调用者仍按错误拦截。"""
+
+
 def safe(page):
     """仅排除已确认区域的固定说明，任何购买弹窗或其他收费内容仍然阻止本次操作。"""
     milestone=(page.only(("城市地产",),TITLE) and page.only(("计划阶段",),(886,115,1033,188))
@@ -52,7 +56,7 @@ def safe(page):
     if page.blocking_notice() or page.has("确认","取消","是否","选择","点击空白","花费","投资","消耗","立即指派",
                 "加速","选人","交易","付费","费用","价格","售价","扣除","派遣","指派","选取","充值",
                 "断开连接","重试连接","已获得","确定","请选择","使用","重置","前往","领取全部"):
-        raise RuntimeError("地产界面存在其他选择或交易，未操作")
+        raise EstateChoice("地产界面存在其他选择或交易，未操作")
     return page
 
 
@@ -303,12 +307,73 @@ def confirm_dispatch(ctx,token):
     return home
 
 
+def home_hint(page):
+    """判断 page 是否适合交给地产等待器。只用于观察和停止菜单补点，绝不替代领取或返回前的确认。"""
+    if page.only(("城市地产",),TITLE):
+        return True
+    # 国服 1080p 转场实测。顶部计划阶段、左侧里程碑、左侧奖励栏可能比左上标题先到。
+    # 任意两处固定位置相符时就地等候，实际操作仍须原始完整页通过 read 和输入层的再次核对。
+    regions=(("计划阶段",(886,115,1033,188)),("里程碑",(62,244,176,292)),("可获得奖励",(69,420,194,469)))
+    return sum(bool(page.only((word,),box)) for word,box in regions)>=2
+
+
+def _moving_text(page):
+    """仅判断是否值得丢弃这一帧重读，返回布尔值。不能把这里的判断或过滤后的文字作为任何操作许可。"""
+    if (not home_hint(page) or page.blocking_notice() or page.obtained()
+            or page.has("是否","确定","取消","确认","支付","消耗","兑换","补充","续费","充值","花费",
+                        "登录","账号","验证码","使用","购买成功","立即购买","立即指派","价格","费用","抽取",
+                        "选择","投资","加速","选人","交易","付费","售价","扣除","派遣","选取","前往","点击空白")):
+        return False
+    # 左侧任务条淡入时会合并圆点与文字，购买二字不一定在开头。右下购买率有时粘连相邻的席位数。
+    # 限于 1080p 上这两处说明所在的原矩形，其余位置的任一购买或指派都立即拦截。
+    notes=[t for t in page.labels if "购买" in t.text or "指派" in t.text]
+    if not notes or not all(
+            (75<t.x<384 and 292<t.y<409 and len(t.text)>=5)
+            or (1590<t.x<1722 and 965<t.y<1014 and "购买率" in t.text)
+            for t in notes):
+        return False
+    # 再交给原来的全局风险检查，其他告警和账号验证不能因同帧出现地产说明而被掩盖。
+    # 只移除这两个误读词，保留所在行其余内容以检查行程不足等独立提示，绝不回传这张页面。
+    from dataclasses import replace
+    rest=tuple(replace(t,text=t.text.replace("购买","").replace("指派","")) if t in notes else t
+               for t in page.labels)
+    vision.Page(rest).safe()
+    return True
+
+
+def _observe(ctx):
+    """给地产等待过程返回只读判定器。单帧里程碑缺字只作废该帧，绝不把未通过安全检查的页面交给输入层。"""
+    def observe(page,frame):
+        """读取城市地产当前帧。标题、里程碑和购买率在转场中异步出现，必须等到新的完整页面。"""
+        try:
+            return read(page,frame)
+        except vision.ManualNotice:
+            # 版本、验证和登录提示保留在原处，不重试也不自动关闭。
+            raise
+        except (vision.ResourcePrompt,EstateChoice):
+            # 实机中“购买福荣区3号至福荣区9号”和“购买率”是常驻说明，原页仍可能弹出真实交易。
+            # 只在地产主页且疑义来自固定说明栏时等新帧。居中按钮、其他位置的交易和登录提示一律不放行。
+            ctx.check()
+            if not _moving_text(page):
+                raise
+            from devtools import feedback
+            if page.only(("城市地产",),TITLE):
+                feedback.reward(ctx,"estate_recheck")
+                ctx.log("地产说明尚未读全，等待下一帧，不重复领取")
+            else:
+                feedback.reward(ctx,"estate_wait_title")
+                ctx.log("已见地产栏目，等待左上标题和完整画面，本帧不操作")
+            return None
+    return observe
+
+
 def run(ctx,*,preview=False):
     """分别处理普通收益及免费协助；预览只读取主页，不领取、不派出。"""
     # 左边的一次性标记不能跳过右边后续完成的协助。已在地产页面且无事可做时保持原页。
     sent=ctx.estate_sent.is_set() if not preview else False
     initial=city.enter(ctx,"estate")
-    view=city.stable(ctx,read,"城市地产",initial=initial,heading=("城市地产",TITLE))
+    observe=_observe(ctx)
+    view=city.stable(ctx,observe,"城市地产",initial=initial,heading=("城市地产",TITLE))
     if preview:
         return view.info.summary()+"，未收取"
     if sent:
@@ -323,7 +388,8 @@ def run(ctx,*,preview=False):
         ctx.estate_sent.set()
         ctx.claim_attempted=True
         ctx.click(CLAIM.x,CLAIM.y)
-        view=city.stable(ctx,read,"地产领取状态",heading=("城市地产",TITLE),accept=lambda info:not info.ready)
+        # 仅重新读取，已有的 estate_sent 标志保留。需两次同一冷却结论才计入本号周常。
+        view=city.stable(ctx,observe,"地产领取状态",heading=("城市地产",TITLE),accept=lambda info:not info.ready)
         # 只有本次真的按过且进入冷却才计入本机周常，不把已冷却的跳过算成领取。
         session=vars(ctx).get("energy_session")
         if session is not None:

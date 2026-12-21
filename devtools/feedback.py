@@ -53,6 +53,61 @@ _GROUPS=(
     ("screen",("识别","画面","目标","按钮","页面","未确认","未核实","读清","弹窗")),
 )
 _FAULTS=frozenset(("failed","locked","release_warning","release_pending"))
+# 这些代号只属于单轮反馈的中间步骤。它们不作为控制器阶段、任务或任何输入的许可。
+# 等待、准备发送、已发出和实际回执各自有明确的来源，不从按钮文字或按键意图推断成功。
+_REWARD={
+    "rw_wait":"等待战后宝箱或领奖交互",
+    "rw_reuse":"沿用同场刚核实的战后奖励证据",
+    "rw_unseen":"未核实战后标记，未继续寻路",
+    "rw_scene":"等待战后场景稳定",
+    "rw_missing":"未见宝箱或领奖交互，停步补读",
+    "rw_ambiguous":"多个相似标记，原地重新辨认",
+    "rw_moving":"候选标记仍在变化，等待连续两帧确认",
+    "rw_chest":"已连续确认宝箱标记",
+    "rw_ring":"已连续确认奖励光圈",
+    "rw_ring_wait":"等待周本光圈或领奖交互",
+    "rw_focus":"前台变化，放弃旧方向并重新定位",
+    "rw_turn":"准备原地转镜",
+    "rw_fine":"多次扫到同一方向或仍未对准，缩短本次转镜",
+    "rw_turned":"转镜完成，重新观察",
+    "rw_recheck":"转镜中目标或视角变化，重新观察",
+    "rw_move":"准备短步靠近奖励，发送待核实",
+    "rw_moved":"靠近动作已发出，停步复核",
+    "rw_move_retry":"本次移动未发出，重新定位",
+    "rw_stalled":"靠近无进展，重新确认方向",
+    "rw_turn_limit":"转镜次数已达上限，未对准奖励",
+    "rw_step_limit":"靠近已达步数上限，未交互",
+    "rw_time_limit":"寻找奖励已达时间上限，停止移动",
+    "rw_back":"已短步退开，重新观察光圈",
+    "rw_prompt_wait":"停步等待领奖交互稳定",
+    "rw_prompt":"已核实唯一的领奖交互",
+    "rw_arrived":"已到奖励点，未打开选项、未领取",
+    "rw_shift":"未确认稳定的领奖提示，交互未发出",
+    "rw_retry":"交互未发出，重新核实目标",
+    "rw_retry_stop":"不再符合原地重试条件，停止交互",
+    "rw_lost":"未找到原标记，停止移动",
+    "rw_check":"重新核对原副本和未领奖励",
+    "rw_blocked":"原场次或重进条件未通过，未重进",
+    "rw_obstructed":"未核实原战后场景，未重进",
+    "rw_budget":"剩余时间或动作次数不足，未重进",
+    "rw_found":"原标记已重新出现，继续定位",
+    "rw_return":"返回原关原阶，优先找回原奖励",
+    "rw_resumed":"原奖励仍在，接回寻路、未重打",
+    "rw_replayed":"原关重打结束，重新核实奖励",
+    "trial_resume":"奖励点已核实，返回试跑流程",
+    "estate_recheck":"地产说明缺字，等待完整页面，不重复收取",
+    "estate_wait_title":"地产栏已出现，等左上标题读稳，暂不操作",
+    "rw_open":"准备打开奖励选项，发送待核实",
+    "rw_opened":"交互已发出，等待奖励选项",
+    "rw_offer":"已读到奖励选项，尚未领取",
+    "rw_price":"等待核实本次领取报价",
+    "rw_submit":"准备提交领取，发送待核实",
+    "rw_unsent":"领取未发出",
+    "rw_sent":"领取已发出，等待成功回执",
+    "rw_received":"已核实本次成功回执",
+    "rw_unconfirmed":"回执未核实，保留待核记录、未重复领取",
+    "rw_notice":"结算出现其他提示，保留待核记录、未重复领取",
+}
 # 采用两条实际控件截图，每条只保留已确认标签中心周围的 44 像素高窄带。
 # 280 像素宽足够完整显示阶段标题。始终从全黑底开始，杜绝保存聊天、玩家名或编号所在的整页。
 _WIDTH,_STRIP=280,44
@@ -201,6 +256,26 @@ def _save(row):
     state_paths.append(_FILE,data,_TOTAL,durable=False)
 
 
+def reward(ctx,code):
+    """按控制器 ctx 和固定代号 code 暂存奖励进度，无返回值。不截屏、不发输入、不单独写盘。"""
+    try:
+        history=vars(ctx).get("run_record")
+        if (history is None or history._ended or type(code) is not str or code not in _REWARD
+                or not _enabled(history)):
+            return
+        # 与原阶段共用同一时钟和有上限的队列。轮询期间连续相同的状态只保留开始时刻。
+        steps=history._feedback_steps
+        if steps and steps[-1][1]==code:
+            return
+        from devtools import run_history
+        elapsed=min(run_history.MAX_SECONDS*1000,max(0,int((time.monotonic()-history._start)*1000)))
+        steps.append([elapsed,code])
+        history._feedback_count+=1
+    except Exception:
+        # 反馈不可用时仍按原有看护、松键和回执路径继续，不把诊断错误传播给游戏动作。
+        return
+
+
 def event(history,result,now):
     """接入 Run._emit。用单调时刻 now 保存 history 的固定阶段和结果 result，仅结束时落盘，无返回值。"""
     from devtools import run_history
@@ -224,7 +299,8 @@ def event(history,result,now):
         image=None
         snap=vars(history).get("_feedback_image")
         history._feedback_image=None
-        reason=vars(history).get("_feedback_cause","other") if result!="ok" else "none"
+        # 有计划项跳过也可以正常结束。跳过已在运行结果中单列，不误报异常或附上控件图。
+        reason="none" if result in ("ok","skipped") else vars(history).get("_feedback_cause","other")
         # 20 秒覆盖常用的页面切换等待。图案不作为故障发生瞬间的证据，预览标明它是最近的安全控件。
         if (result in _FAULTS and reason in ("screen","limit","loading") and snap
                 and history._prefs.save_feedback_image is True and stage==snap[0]
@@ -262,10 +338,13 @@ def _validate(row):
             or row["result"] not in run_history.TERMINAL or row["reason"] not in _REASONS):
         raise ValueError("反馈字段不匹配")
     previous=0
-    for step in row["steps"]:
+    # 只扩展中间步骤的固定名单。首末始终是真实任务阶段，图片与终态仍按原来的条件校验。
+    for index,step in enumerate(row["steps"]):
         if (type(step) is not list or len(step)!=2 or type(step[0]) is not int
                 or not previous<=step[0]<=run_history.MAX_SECONDS*1000
-                or run_history.stage_key(step[1])!=step[1]):
+                or type(step[1]) is not str
+                or (run_history.stage_key(step[1])!=step[1]
+                    and (index==len(row["steps"])-1 or step[1] not in _REWARD))):
             raise ValueError("反馈步骤不可用")
         previous=step[0]
     image=row["image"]
@@ -295,8 +374,12 @@ def _report(row):
            f"  0.000 秒    {run_history.stage_name(row['first'])} · 开始"]
     if row["omitted"]:
         lines.append(f"  早期有 {row['omitted']} 条阶段变化未保留")
-    for tick,key in row["steps"][:-1]:
-        lines.append(f"  {tick/1000:.3f} 秒    {run_history.stage_name(key)}")
+    for index,(tick,key) in enumerate(row["steps"][:-1]):
+        # 只计算相邻两条的时间差，包含期间的画面复查与等待，不能当成按键持续时间。
+        name=_REWARD.get(key) or run_history.stage_name(key)
+        interval=row["steps"][index+1][0]-tick
+        suffix=f"（至下一条 {interval/1000:.3f} 秒）" if key in _REWARD else ""
+        lines.append(f"  {tick/1000:.3f} 秒    {name}{suffix}")
     lines.append(f"  {ms/1000:.3f} 秒    {run_history.stage_name(stage)} · {result}")
     return Report(caption,"\n".join(lines)+"\n",pixels)
 

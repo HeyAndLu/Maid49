@@ -4,22 +4,24 @@
 
 **《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
 
-[**下载 Windows 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.5/Maid49-v0.8.0-beta.5-Windows-x64.zip)　｜　[全部版本](https://github.com/HeyAndLu/Maid49/releases)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
+[**下载 Windows 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/Maid49-v0.8.0-beta.6-Windows-x64.zip)　｜　[全部版本](https://github.com/HeyAndLu/Maid49/releases)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
 
 </div>
 
 本来只想让阿芙帮我收个房租。后来她学会了排日程、算体力，甚至坐上了红藤秘弈的牌桌。
 
-**v0.8.0-beta.5 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
+**v0.8.0-beta.6 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
 
 > [!WARNING]
 > 本项目由玩家制作，与游戏官方无隶属关系。[游戏服务协议](https://silverpalace.leyuansu.com/zh-cn/terms-of-service)第 6.3 条第 7 款限制未经授权的第三方软件的使用、制作和传播。自动操作可能带来账号处罚风险。
 >
 > 操作游戏时会占用前台键鼠。需要接管时按 **F9**，当前任务和待机一起取消。看到「待核对」先检查游戏余额和奖励，避免重复领取。
 
+**Beta 6 更新**　剧情跳过和自动战斗可以单独开，也能一起用。收租时会移开挡字的鼠标，查完行程也能接着进本。[查看本次更新](notices/变更.md)
+
 ## 第一次使用
 
-1. 从[本版发布页](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.5)下载 `Maid49-v0.8.0-beta.5-Windows-x64.zip`，完整解压到新文件夹。普通玩家只需这一个包（约 90 MB），无需安装 Python。
+1. 从[本版发布页](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.6)下载 `Maid49-v0.8.0-beta.6-Windows-x64.zip`，完整解压到新文件夹。普通玩家只需这一个包（约 90 MB），无需安装 Python。
 2. 手动登录游戏，使用简体中文和默认键位，回到城市。把游戏客户区设为 **1920 × 1080**。
 3. 双击 `49号女仆.exe`，到「安全与隐私」核对客户端和资源保护。第一次建议留在电脑前，只尝试一项。
 4. 在「今日计划」核对账号及勾选。想先看副本怎么跑，打开「日常试跑」，取消免费领取、漫游和足迹，只选一个已开通快速移动的普通本。
@@ -37,6 +39,7 @@
 | 用掉后来恢复的体力 | 连续刷本 | 例如有 150 点，设为低于 30 点停止，不用药，最多可领 5 份普通奖励 |
 | 先打周本 | 重案回顾 | 「永恒与瞬息」「告别与焚毁」合计每周 3 次，可自行分配。每次领奖用 60 点体力 |
 | 补一点活跃 | 今日计划 → 空闲行程 | 新计划默认在活跃不足 100 时尝试咖啡第 1、3 关，每天合计最多 10 点行程 |
+| 跳剧情、自动打怪 | 小工具与设置 | 可以同时开启。单人简化，操作当前角色 |
 | 做咖啡、打牌 | 咖啡工坊、红藤秘弈 | 两项可以单独运行。红藤胜局的行程奖励需要另选 |
 | 查上次卡在哪一步 | 安全与隐私 | 预览一轮记录，可选导出反馈包。故障局部图默认关闭 |
 
@@ -48,18 +51,26 @@
 
 | 范围 | 当前进度 |
 | --- | --- |
-| 三关连续试跑 | 证人的裁决、护卫的刚韧、凶手的执意一阶连续打到领奖提示，再回城中漫游。没有打开副本奖励 |
+| 单账号试跑 | 验证过跳过未开通快速移动的关卡，接着跑护卫的刚韧、凶手的执意一阶，到奖励提示为止 |
+| 日常与切窗 | 验证过地产收益防重、返回城中漫游、选阶切窗后重新核对、单轮反馈导出 |
 | 恢复计时和急停 | 实测了体力、行程校时，以及城市探索中游戏捕获鼠标时的 F9 急停 |
+| 小工具 | 试过剧情双箭头、梗概确认、无确认框的片段，以及没有倒计时的剧情战 |
 | 仍在验证 | 完整跨日待机、旧版升级继承、自动用药、清空行程、部分角色轮换和周本实战 |
 
-以上实测来自上一候选包。首发包的程序代码只调整了一个局部变量名，重新封装后已复核文件和编译结果。测试范围不代表所有账号、关卡和电脑都已覆盖。
+上表汇总了本系列在国服简中 1920 × 1080 下的实测。试跑到达奖励点不会领取副本奖励。每一版实际复测的范围见[发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.6)。
 
 <details>
 <summary><strong>常见问题与更新</strong></summary>
 
+### 想手动跑剧情，让阿芙帮忙跳过和打怪？
+
+打开「小工具与设置」，想用哪项就勾哪项，不用启动日常。剧情里出现双箭头时会自动点，游戏锁住指针时轻动一下鼠标。对白分支由你选择。
+
+在游戏里使用简化模式，自己进战。看到首领血条或未完成的「击败所有敌人」后，阿芙会尝试出招。独立工具不寻路、不领奖、不用道具。切走游戏就松手，按 F9 同时关闭两个工具。
+
 ### 打开地图后没有快速移动怎么办？
 
-今日计划和日常试跑会核对地图，返回后跳过这行。开通快速移动后可以再试。单独连刷不会擅自换到别的本。
+今日计划和日常试跑会核对地图，返回后跳过这行。记录里会显示「已处理，有跳过」，这行的体力不会加到其他关卡。开通快速移动后可以再试。单独连刷不会擅自换到别的本。
 
 ### 需要一直开着游戏吗？
 
@@ -84,7 +95,7 @@
 <details>
 <summary><strong>参与开发 · 源码运行与便携包构建</strong></summary>
 
-[下载对应源码](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.5/Maid49-v0.8.0-beta.5-Source.zip)　·　[浏览本版代码](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.5)　·　[校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.5/SHA256SUMS.txt)
+[下载对应源码](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/Maid49-v0.8.0-beta.6-Source.zip)　·　[浏览本版代码](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.6)　·　[校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/SHA256SUMS.txt)
 
 从 [main.py](main.py) 和 [app.py](app.py) 看入口，任务调度在 [tasks.py](tasks.py) 和 [任务目录](devtools/job_catalog.py)。输入保护、独立松键与账目核对分别见 [input_guard.py](devtools/input_guard.py)、[input_release.py](devtools/input_release.py) 和 [receipts.py](devtools/receipts.py)。红藤策略见 [engine](engine/)。
 

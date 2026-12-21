@@ -132,8 +132,21 @@ def inspect(frame,page,name):
     return State(selected[0],tuple(available),tuple(locked)) if selected[0] in available else None
 
 
-def stable(ctx,name,requested,page,frame):
-    """观察指定副本的开放状态，返回同一前台连续核实的行、文字页和新帧。读取期间不点击。"""
+class TrialRefocus(RuntimeError):
+    """仅表示免费试跑的原选阶证据因前台代次递增而过期，不表示账号、入口或费用已核实。"""
+
+
+def check_trial_frame(ctx,frame,epoch):
+    """检查试跑控制器 ctx 的原帧 frame 和前台代次 epoch。只对可自动切回的失焦单独报错。"""
+    # 看护先递增代次再松键。这里只标记旧证据作废，由调用方在事务外检查 F9 和原窗口。
+    if ctx.focus_epoch>epoch and ctx.auto_focus:
+        raise TrialRefocus("试跑选阶期间切窗，原画面已作废")
+    if frame is not ctx._frame or ctx.frame_epoch!=epoch or ctx.focus_epoch!=epoch or ctx.focus_pending.is_set():
+        raise RuntimeError("试跑选阶画面已变化，未继续记录或入场")
+
+
+def stable(ctx,name,requested,page,frame,*,trial_epoch=None):
+    """按关名和请求阶数返回双帧确认的状态、页面和新帧。试跑传入 trial_epoch 时，切窗需连同账号重读。"""
     from devtools import duel
     previous=None
     epoch=ctx.focus_epoch
@@ -141,6 +154,9 @@ def stable(ctx,name,requested,page,frame):
     # 获取首帧后按实际时间轮询，不能因设备刷新率高而提前用完次数。
     for index in range(174):
         ctx.check()
+        # 验号后的试跑不跨前台拼接证据。切回耗时即使超过本页六秒，也只撤销本次未发出的入场。
+        if trial_epoch is not None and ctx.focus_epoch>trial_epoch and ctx.auto_focus:
+            raise TrialRefocus("试跑选阶期间切窗，原画面已作废")
         if time.monotonic()>end:
             break
         if index:
@@ -185,12 +201,55 @@ def trial_balance(ctx,name,tier,frame,epoch):
             ctx.wait(.065)
         rows=vision.words_at(ctx.tier_strip(),(13,62,237,113),*boxes)
         ctx.check()
-        if frame is not ctx._frame or ctx.focus_epoch!=epoch or ctx.focus_pending.is_set():
-            raise RuntimeError("选阶页已切换，未写入旧余额")
+        check_trial_frame(ctx,frame,epoch)
         if len(rows)==1+len(boxes) and _matches(rows[0],name,tier):
             if (value:=energy.entry_balance(rows[1:])) is not None:
                 return value
     return None
+
+
+def _sync_trial(ctx,session,row,tier,frame,epoch):
+    """在控制器 ctx 上核对已绑定会话 session 的试跑行 row、原阶 tier 和代次 epoch 的原帧 frame。
+
+    返回新页面、画面和原阶，不执行选阶或入场。
+    """
+    game,owner,phase=ctx.game,session.key,ctx.phase
+    # 与免费导航的补读次数一致，首次观察之外最多重新取证两次，仍受控制器总时限和急停约束。
+    for attempt in range(3):
+        ctx.check()
+        if attempt:
+            # 窗口、账号、行和阶段必须仍是原对象。已发过入场或有任何收费、领奖凭据时不能重试。
+            if (not ctx.auto_focus or ctx.focus_pending.is_set() or ctx.game is not game or ctx.phase!=phase
+                    or ctx.energy_session is not session or session.key!=owner or ctx._trial_row is not row
+                    or ctx.paid or ctx.claim_attempted or ctx.run_record.pending or ctx._committing
+                    or any(vars(ctx).get(k) is not None for k in
+                           ("last_dungeon","_tier_choice","_dungeon_entry","_payment","cost_token","_reward_quote",
+                            "_again","_replay_stage")) or vars(ctx).get("_reward_opened")):
+                raise RuntimeError("试跑条件已有变化，未重新选阶或入场")
+            # 选择动作已经完成。只从新帧确认同名同阶，最高档照常要求六行齐全，旧余额不复用。
+            ctx.log(row.stage+" · 已切回原游戏，重新核对选阶和账号")
+            epoch=ctx.focus_epoch
+        try:
+            if attempt:
+                state,_,frame=stable(ctx,row.stage,row.tier,None,None,trial_epoch=epoch)
+                if state.selected!=tier or state.choose(row.tier)!=tier:
+                    raise RuntimeError("切回后选中档位已有变化，未重新点击或入场")
+            # 不传旧余额。试跑专用分支只取读号后同一前台的右上小框，读号失败或冲突直接停止。
+            session.read(ctx,None,trial_entry=(row.stage,tier,frame,epoch))
+            state,page,frame=stable(ctx,row.stage,row.tier,None,None,trial_epoch=epoch)
+            if state.selected!=tier or state.choose(row.tier)!=tier:
+                raise RuntimeError("核实账号后选阶画面已有变化，未进入历练")
+            ctx.check()
+            check_trial_frame(ctx,frame,epoch)
+            ctx.log(row.stage+" · 账号与选阶已重新核实")
+            return page,frame,tier
+        except TrialRefocus:
+            # 不捕获 F9、身份不明、读号冲突、未知弹窗或窗口核验失败。原整帧交给控制器下次采集替换。
+            ctx._tier_read=None
+            frame=None
+            ctx.check()
+            if attempt==2:
+                raise
 
 
 def _sync_balance(ctx,name,page,frame,tier):
@@ -222,25 +281,18 @@ def _sync_balance(ctx,name,page,frame,tier):
                 if value is not None:
                     break
         ctx.check()
+        session=ctx.energy_session
+        row=vars(ctx).get("_trial_row")
+        # 只有已绑定的免费试跑可以在切回后重取证据。初读余额时失焦也必须重新验号，不能直接交给入场。
+        if ((value is not None or ctx.focus_epoch!=epoch) and ctx.task_id=="sequence"
+                and row is not None and row.stage==name and row.tier in (0,tier)
+                and ctx.phase in ("material_enter","gear_enter","hero_enter","book_enter")
+                and isinstance(session,energy_clock.Session) and session.profile==energy_clock.AUTO
+                and session.key and not session.payment and session.expected is None and session.plan is None
+                and not any(vars(ctx).get(k) for k in ("cost_token","_reward_opened","_replay_stage"))):
+            return _sync_trial(ctx,session,row,tier,frame,epoch)
         if value is not None and ctx.focus_epoch==epoch and frame is ctx._frame:
-            session=ctx.energy_session
-            row=vars(ctx).get("_trial_row")
-            # 只处理已核对原账号的免费试跑。没有绑定、需要正式核账、原场接回时仍按各自原逻辑执行。
-            if (ctx.task_id=="sequence" and row is not None and row.stage==name and row.tier in (0,tier)
-                    and ctx.phase in ("material_enter","gear_enter","hero_enter","book_enter")
-                    and isinstance(session,energy_clock.Session) and session.profile==energy_clock.AUTO
-                    and session.key and not session.payment and session.expected is None and session.plan is None
-                    and not any(vars(ctx).get(k) for k in ("cost_token","_reward_opened","_replay_stage"))):
-                session.read(ctx,value,trial_entry=(name,tier,frame,epoch))
-                # 局部补读不会延长原整帧五秒的有效期。入场前从新帧复核两次同名、同阶和高亮，
-                # 最高档仍须六行齐全。只更新当前入口证据，不再选阶，不补按已发出的动作。
-                state,page,frame=stable(ctx,name,row.tier,None,None)
-                if (state.selected!=tier or state.choose(row.tier)!=tier or ctx.focus_epoch!=epoch
-                        or frame is not ctx._frame or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
-                    raise RuntimeError("核实账号后选阶画面已有变化，未进入历练")
-                ctx.log(name+" · 账号与选阶已重新核实")
-            else:
-                energy_clock.observe(ctx,value)
+            energy_clock.observe(ctx,value)
         else:
             ctx.log("选阶页精力数字暂未对齐，保留原记录")
         ctx.check()

@@ -9,12 +9,12 @@ from devtools import job_catalog
 
 
 # 内部使用固定代号，显示时只从表中取中文，绝不回显调用者或文件提供的任意文本。
-RESULTS={"started":"已开始","step":"进行中","ok":"已完成","stopped":"已停止",
+RESULTS={"started":"已开始","step":"进行中","ok":"已完成","skipped":"已处理，有跳过","stopped":"已停止",
          "failed":"未完成","locked":"已锁定",
          "release_warning":"松键或看护退出待核实，请检查键鼠",
          "release_pending":"请检查键鼠，另有回执待核对，勿重复操作"}
 # 释放告警与未结回执可能同时出现。只记固定结果代号，回执本身仍由原账本保管。
-TERMINAL=frozenset(("ok","stopped","failed","locked","release_warning","release_pending"))
+TERMINAL=frozenset(("ok","skipped","stopped","failed","locked","release_warning","release_pending"))
 EXTRA={"estimate":"精力估算","field":"单步操作"}
 # 与异常记录相同的 4 MiB 本机容量上限。超过时保留旧记录并向主程序报告。
 LIMIT=4*1024**2
@@ -60,6 +60,14 @@ def stage_name(key):
     return recovery.STAGE_NAMES.get(key) or task_name(key) or "其他步骤"
 
 
+def mark_skipped(ctx):
+    """按控制器 ctx 标记本轮有计划项实际跳过，无返回值。未记录或已结束的任务不受影响。"""
+    # 多次跳过也只标记一次，不保存关名、账号或原因原文，不代替任务本身的回执。
+    history=getattr(ctx,"run_record",None)
+    if isinstance(history,Run) and not history._ended:
+        history._skipped=True
+
+
 @contextmanager
 def managed(task,active,paid,notify,log,stop):
     """在桌面互斥锁内管理任务。返回已核对的设置与记录器，释放结果和收据状态决定最终结论。"""
@@ -97,7 +105,8 @@ def managed(task,active,paid,notify,log,stop):
             history.finish("locked" if history.pending else result)
         raise
     else:
-        history.finish("ok")
+        # 仅正常收尾时区分是否有跳过。急停、失败、待核收据和松键告警仍由上方分支处理。
+        history.finish("skipped" if history._skipped else "ok")
     finally:
         if history.failed or getattr(history,"_feedback_warning",False):
             try:
@@ -123,6 +132,8 @@ class Run:
         self._prefs=prefs
         # 仅在本轮内存中保存未结清的凭据时间戳，日志和进度通知不包含账号或交易数值。
         self.pending=set()
+        # 只在本轮累计，由业务层确认确实跳过选中的计划项后设置。
+        self._skipped=False
         self._ended=False
         self._emit("started",self._start)
 

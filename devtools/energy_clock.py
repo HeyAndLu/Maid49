@@ -1047,17 +1047,19 @@ class Session:
                 or ctx.phase not in ("material_enter","gear_enter","hero_enter","book_enter")
                 or ctx.energy_session is not self or self.payment or self.expected is not None or self.plan is not None
                 or self.profile!=AUTO or not key or key!=self._first_key or vars(ctx).get("cycle_owner") not in (None,key)
-                or ctx.paid or any(vars(ctx).get(k) for k in ("_payment","cost_token","_reward_opened","_replay_stage"))
-                or frame is not ctx._frame or epoch!=ctx.frame_epoch or epoch!=ctx.focus_epoch or ctx.focus_pending.is_set()):
+                or ctx.paid or any(vars(ctx).get(k) for k in ("_payment","cost_token","_reward_opened","_replay_stage"))):
             raise RuntimeError("试跑选阶条件已变化，未继续记录或入场")
+        tiers.check_trial_frame(ctx,frame,epoch)
         # 不补领月卡，不沿用本地历史。出现另一身份即拒绝，纯缺帧才在同一段检查里继续。
         digits=_read_identifier(ctx,warmup=True,allow_monthly=False,trial=True)
         current=self.book.identity(digits) if digits else None
         ctx.check()
-        if current!=key or epoch!=ctx.focus_epoch or ctx.focus_pending.is_set() or frame is not ctx._frame:
+        # 先否决跨帧冲突、未读到连续双帧和换号。即使同时发生切窗，也不能重开观察覆盖这次失败。
+        if current!=key or self.key!=key:
             self.key=None
             self.attempts=2
             raise RuntimeError("未能在选阶页连续核实原账号，未进本")
+        tiers.check_trial_frame(ctx,frame,epoch)
         # 选阶期间可能恰好自然恢复一点，按最后一次同关同阶的实读同步，不能写入几秒前的旧余额。
         return current,tiers.trial_balance(ctx,name,tier,frame,epoch)
 
@@ -1206,6 +1208,10 @@ class Session:
                     self.book.remember(key,stamp,None if pending else todo)
                 self.book.write(key,measured)
                 self.book.note(key,stamp,login=True,spent=spent)
+                if trial_entry is not None:
+                    # 写入期间失焦也要回滚旧选阶读数。这里只比较帧和代次，不持有数据库事务等待切回。
+                    from devtools import tiers
+                    tiers.check_trial_frame(ctx,trial_entry[2],trial_entry[3])
                 if weekly and settled:
                     # 分本次数和精力同事务落账，断电恢复仍以待核对票据为准。
                     from devtools import weekly_plan

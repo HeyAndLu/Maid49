@@ -265,7 +265,10 @@ class Assistant:
         from devtools.progress_ui import Meter
         from devtools.safety_ui import Panel
         self.meter=Meter(self)
+        # 独立工具持有输入权限时，版本与权限修改要等工具退出。诊断和反馈按钮仍然可用。
+        first_privacy=len(self.controls)
         self.privacy=Panel(self)
+        self.privacy_inputs=frozenset(self.controls[first_privacy:self.controls.index(self.privacy.apply)+2])
         for var in (*self.options.values(), self.style_var, self.tier_var, self.repeat_var, self.gear_var, self.method_var, self.material_var,self.takeover,self.coffee_var,self.vine_takeover,
                     *self.slot_names, *self.slot_roles, self.approach, self.vine_var,self.chapter_var,self.vine_lessons,self.vine_build,self.build_direction,
                     self.vine_collect,self.vine_amount,self.vine_focus,self.case_var,self.case_style,self.prioritize,
@@ -323,6 +326,8 @@ class Assistant:
         if event.widget is not self.root:
             return
         self.stop.set()
+        if hasattr(self,"tools"):
+            self.tools.cancel()
         for token in self.timers.values():
             if isinstance(token,str):
                 self.root.after_cancel(token)
@@ -372,7 +377,7 @@ class Assistant:
         # 入口按使用场景分组，小游戏和日常队列分隔，设置常驻可见。
         self.titles={"today":"今日计划","daily":"日常试跑","weekly":"体力与周常","battle":"历练与战斗",
                      "repeat":"连续刷本","cases":"重案回顾","team":"搭档与手法","coffee":"咖啡工坊","games":"红藤秘弈",
-                     "tools":"运行设置","safety":"安全与隐私"}
+                     "tools":"小工具与设置","safety":"安全与隐私"}
         groups={"today":"日常","battle":"副本","coffee":"独立玩法","tools":"助手设置"}
         self.group_titles=[]
         for key,title in self.titles.items():
@@ -996,7 +1001,9 @@ class Assistant:
         self.begin()
 
     def _tools(self, page):
-        """集中放置只读诊断、恢复策略和保留的独立路线入口。"""
+        """小工具可以同时开启，下面保留原有的运行和恢复选项。"""
+        from devtools import tool_panel
+        self.tools=tool_panel.Panel(self,page)
         card = self._card(page, "启动与异常恢复")
         self._toggle(card, self.focus_game, "启动和失焦时自动切回游戏（红藤牌局另设）").pack(fill="x")
         self._toggle(card, self.recover, "仅断线 80 时尝试回城一次").pack(fill="x")
@@ -1256,7 +1263,8 @@ class Assistant:
         # 足迹只能随城中漫游领取。统一刷新时一并判断，防止先禁用后又被通用逻辑启用。
         for item in self.controls:
             unlocked = "readonly" if isinstance(item, ttk.Combobox) else "normal"
-            locked = (blocked or self.pending or item in (self.coffee_control,self.coffee_price) and self.takeover.get()
+            locked = (blocked or self.pending or self.tools.live is not None and item in self.privacy_inputs
+                      or item in (self.coffee_control,self.coffee_price) and self.takeover.get()
                       or item is getattr(self,"footprint_control",None) and not self.trial_roam.get()
                       or pushing and item in (self.coffee_actions["peak"],self.coffee_actions["fast"])
                       or self.takeover.get() and item is self.coffee_actions["fast"]
@@ -1309,7 +1317,9 @@ class Assistant:
         self.summary.configure(text=detail, fg=RED if charge or "repeat" in keys or "single" in keys else DIM)
         title = "继续下一项" if self.pending else ("运行中" if self.busy else f"开始运行  ·  {len(ordered)} 项")
         self.run_button.configure(text=title, state="disabled" if blocked or not ordered else "normal")
-        self.stop_button.configure(state="normal" if self.busy or self.pending or self.waiting else "disabled")
+        self.tools.paint()
+        self.stop_button.configure(state="normal" if self.busy or self.pending or self.waiting
+                                   or self.tools.live is not None else "disabled")
         if hasattr(self,"editor"):
             self.editor.paint_rail()
 
@@ -1633,6 +1643,9 @@ class Assistant:
             self.stop=threading.Event()
             self.watch=session_guard.Emergency(self.stop)
         watch,stop=self.watch,self.stop
+        # 一次只能有一个执行器操作前台。独立工具把热键、鼠标和键盘交给本次任务。
+        previous=self.tools.transfer()
+        stop._maid49_story=self.tools.allowed
         self.refresh()
         name="日常试跑" if trial_rows is not None else tasks.task(task_id).name
         self.status.configure(text=f"正在运行  ·  {name}",fg=TEAL)
@@ -1660,6 +1673,8 @@ class Assistant:
             future=None
             kind,text="error","任务未完成"
             try:
+                if previous is not None:
+                    previous.joined()
                 if prior is None:
                     watch.start()
                 if stop.is_set() or not watch._healthy():
@@ -1749,7 +1764,8 @@ class Assistant:
             if self.current_page=="weekly":
                 self.editor.history_clock()
         # 独立看护在按键线程阻塞时也能松键。这里再清除界面队列，保留已编辑的草稿供本人保存。
-        if not session_guard.launcher_alive() and (not self.stop.is_set() or self.pending):
+        if not session_guard.launcher_alive() and (not self.stop.is_set() or self.pending
+                                                    or self.tools.live is not None):
             self.cancel()
             self.status.configure(text="启动器已退出，请保存草稿后重开",fg=RED)
         # 手牌或日志短时密集时也给主线程留出处理急停和关闭的机会。剩余消息按原顺序由下一次轮询接收。
@@ -1758,6 +1774,9 @@ class Assistant:
                 kind,text=self.messages.get_nowait()
             except queue.Empty:
                 break
+            if kind in ("tool_line","tool_end"):
+                self.tools.message(kind,text)
+                continue
             if kind=="version":
                 self.privacy.identified(text)
                 continue
@@ -1888,8 +1907,13 @@ class Assistant:
             elif self.waiting or self.active=="daily_plan" or self._scheduled_run:
                 self._end_wait()
             self._scheduled_run=False
+            # 正常完成后只恢复本人主动勾选的独立工具。手动停止或异常一律撤销这些勾选。
+            if kind!="ok" or self.stop.is_set():
+                self.tools.cancel()
+            else:
+                self.tools.sync()
             self.refresh()
-        if self.closing and not self.busy:
+        if self.closing and not self.busy and self.tools.live is None:
             self.root.destroy()
             return
         self._wake(now)
@@ -1914,6 +1938,7 @@ class Assistant:
         """停止当前任务，丢弃所有未执行项。"""
         self.pending.clear()
         self.stop.set()
+        self.tools.cancel()
         self._end_wait()
         self.meter.finish()
         self.status.configure(text="正在停止" if self.busy else "已停止", fg=RED)

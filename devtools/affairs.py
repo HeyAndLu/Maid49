@@ -184,11 +184,18 @@ def target(page,action,frame=None):
             return page.only(("城中动向",),(390,578,510,620))
         return None
     if action in ("affairs","hub_back"):
-        # 城中动向实机三个棋子的名称和底部知名度必须同时出现。只进中央列表，不动地产与商店。
+        # 进入中央列表仍要求原整页的地产和万能事务同时清晰。只有返回上层可补读棋盘。
         if (page.safe().only(("城中动向",),(80,32,220,102))
-                and page.only(("地产",),(437,550,607,629))
                 and not page.has("是否","消耗","放弃","开始","领取","确认","取消","关闭")):
-            return page.only(("万能事务",),(864,372,1056,441))
+            center=page.only(("万能事务",),(864,372,1056,441))
+            if center and page.only(("地产",),(437,550,607,629)):
+                return center
+            # 1080p 实机指针盖字时，整页可能缺“地产”，但原固定小框能读齐三个棋子。
+            # 要求整页另有右侧标题、底部知名度，局部核实本帧四个原锚点。仅允许退一次，不点棋子。
+            if (action=="hub_back" and center and frame is not None and not page.blocking_notice()
+                    and page.only(("内幕交换",),(1320,558,1480,620))
+                    and page.only(("知名度",),(895,958,1025,1022)) and activity_marks.hub(frame)):
+                return center
         return None
     if action in ("affairs_back","coffee_card","vine_card"):
         # 实机 1080p 的四张事务卡。第二项始终是骑术，不能把咖啡和竞秘当成相邻两项。

@@ -6,6 +6,7 @@ import cv2
 
 import vision
 from devtools import beacon,combat,duel,field,gear,lineup,material_cards as cards,panels,supplies,tiers
+from devtools.feedback import reward as record_reward
 
 
 def _gate_name(frame,page,name):
@@ -385,6 +386,8 @@ def navigate(ctx,name,*,tier=0,preview=False,quota=None):
 
 def reward_visible(ctx):
     """在战后动画消退时复查两帧白色标记或唯一的领取提示，始终不按 F。"""
+    # 记录开始等待的时刻。下面只复用已有识别结论，绝不为了写反馈另取画面。
+    record_reward(ctx,"rw_wait")
     start=time.monotonic()
     previous=None
     epoch=vars(ctx).get("focus_epoch",0)
@@ -395,6 +398,9 @@ def reward_visible(ctx):
             and 0<=start-marker[2]<=2 and not vars(ctx).get("_reward_opened")):
         ctx.check()
         if epoch==ctx.focus_epoch==ctx.frame_epoch:
+            # 战斗模块只在两帧宝箱相符时传递此标记，交互提示不使用这份缓存。
+            record_reward(ctx,"rw_chest")
+            record_reward(ctx,"rw_reuse")
             return True
     for _ in range(int(7/.11)+2):
         ctx.check()
@@ -405,6 +411,7 @@ def reward_visible(ctx):
         if epoch!=vars(ctx).get("focus_epoch",0):
             epoch=ctx.focus_epoch
             previous=None
+            record_reward(ctx,"rw_focus")
         if frame is not None and vars(ctx).get("frame_epoch",epoch)==epoch and vision.exploration(frame):
             # 交互栏只有完整的领取文字才可直接通过，否则仍需相邻两帧白标方向一致、位置相近。
             target=beacon.interaction(frame)
@@ -412,12 +419,14 @@ def reward_visible(ctx):
             if target or (current and previous and current.close(previous,radius=12)):
                 ctx.check()
                 if epoch==vars(ctx).get("focus_epoch",0) and time.monotonic()-start<=7:
+                    record_reward(ctx,"rw_prompt" if target else "rw_chest")
                     return True
                 current=None
             previous=current
         else:
             previous=None
         ctx.wait(.11)
+    record_reward(ctx,"rw_unseen")
     return False
 
 

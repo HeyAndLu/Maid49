@@ -3,6 +3,7 @@ import time
 
 import vision
 from devtools import beacon
+from devtools.feedback import reward as record_reward
 
 
 # 七分钟覆盖一局加载、战斗和寻路。整次任务共享约三局最慢情况的额外时间，不按次数截断。
@@ -62,6 +63,7 @@ def check_return(ctx,name):
             ctx.wait(.09)
             continue
         if beacon.interaction(frame):
+            record_reward(ctx,"rw_prompt")
             raise RewardReturned()
         if gear.opening_text(frame):
             return
@@ -73,6 +75,7 @@ def check_return(ctx,name):
         if target:
             if previous is not None and max(abs(previous.x-target.x),abs(previous.y-target.y))<=15:
                 ctx._reward_landing=True
+                record_reward(ctx,"rw_chest")
                 raise RewardReturned()
             previous=target
         elif previous is None and gear.gate_scene(frame).has(name):
@@ -121,7 +124,11 @@ def after_win(ctx,name,tier,*,quota=None,observed_epoch=None):
                and ctx.task_id=="sequence" and quota is None and not ctx.paid)
         observed_epoch=None
         if vars(ctx).get("last_dungeon")!=(name,tier) or not ready and not materials.reward_visible(ctx):
+            record_reward(ctx,"rw_unseen")
             raise RuntimeError(f"{name} · 未核实本场战后奖励，停止寻路，不再重打或领取")
+        # 只有同场前台证据被实际采用时才标记接续，过期时由 reward_visible 自行记录新结论。
+        if ready:
+            record_reward(ctx,"rw_reuse")
         # 绑定最后一张证据帧的焦点序号，避免刚核实完就切窗、却把旧证据算到新画面。
         verified_epoch=vars(ctx).get("frame_epoch",vars(ctx).get("focus_epoch",0))
         if budget is None:
@@ -139,22 +146,26 @@ def after_win(ctx,name,tier,*,quota=None,observed_epoch=None):
                 ctx.log(f"奖励已找回 · {name}{tiers.title(tier)} · 原地接回 {returns} 次，重打 {retries} 次，份数不变")
             return result
         except beacon.Unreachable as error:
+            record_reward(ctx,"rw_check")
             # 只有明确的寻路无进展能走此分支。失焦由控制器处理，战斗失败、急停、费用或未知弹窗原样退出。
             # 到时立即停止。不能把时间耗尽当成一次新的原档重入机会。
             budget.check(ctx)
             # 切回原窗口后，只采信当前前台重新核实的两帧标记，不能使用切窗前的旧证据。
             verified_epoch=budget.verified_epoch
             if verified_epoch!=vars(ctx).get("focus_epoch",0) or not _can_replay(ctx,name,tier,quota):
+                record_reward(ctx,"rw_blocked")
                 raise
             page,frame=panels.start(ctx)
             if (verified_epoch!=vars(ctx).get("focus_epoch",0) or not page.world()
                     or not vision.exploration(frame) or page.blocking_notice()
                     or page.has("击败","挑战失败","放弃","是否","消耗","对话","交谈","重新挑战","进入历练")):
+                record_reward(ctx,"rw_obstructed")
                 raise
             # 最后一步的惯性可能刚好进入领取范围。回到同一场的正式寻奖入口，沿用时间、步数和纠偏次数。
             # 若提示又在按 F 前移开，仍由 seek 判定是否能原地找回；已经打开选项则绝不再走这里。
             if beacon.interaction(frame):
                 budget.check(ctx)
+                record_reward(ctx,"rw_prompt")
                 ctx.log("停步后出现领取提示，重新核实本场奖励，未重打")
                 continue
             budget.check(ctx)
@@ -163,23 +174,31 @@ def after_win(ctx,name,tier,*,quota=None,observed_epoch=None):
             point=(budget.steps,budget.turns,verified_epoch)
             if recovered_at!=point and beacon.locate(frame) and budget.turns<beacon.MAX_TURNS:
                 recovered_at=point
+                record_reward(ctx,"rw_found")
                 ctx.log("停稳后又看到原宝箱，原地对准，不传送")
                 continue
             if budget.steps>=beacon.MAX_STEPS:
+                record_reward(ctx,"rw_step_limit")
                 raise RuntimeError("本场寻路已到步数上限，未移动或重进") from error
             if budget.turns>=beacon.MAX_TURNS and extra_turns:
+                record_reward(ctx,"rw_turn_limit")
                 raise RuntimeError("回到原奖励后仍无法对准，未重复传送或领取") from error
             if end-time.monotonic()<270 or ctx.action_limit-ctx.actions<780:
+                record_reward(ctx,"rw_budget")
                 raise RuntimeError("多次重新寻路后剩余时间或动作量不足再打一场，未领取") from error
             ctx.log(f"奖励寻路 · {error}。回到{name}{tiers.title(tier)}，有原奖励先接回，已消失才重打")
+            # 已决定回原关，不代表已经重打。入口返回或发现原奖励后再分别记录。
+            record_reward(ctx,"rw_return")
             ctx._replay_stage=name
             try:
                 ctx.log(_reenter(ctx,name,tier,quota))
+                record_reward(ctx,"rw_replayed")
                 retries+=1
                 extra_turns=False
                 # 只有确实打完另一场才开始下一份寻路额度。找回原奖励走下方分支，继续使用原额度。
                 budget=None
             except RewardReturned:
+                record_reward(ctx,"rw_resumed")
                 returns+=1
                 # 落点改变后只放行一次额外的六次转向。步数、耗时与前台检查不重置。
                 if budget.turns>=beacon.MAX_TURNS and not extra_turns:

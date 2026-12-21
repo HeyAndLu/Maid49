@@ -66,6 +66,10 @@ class Watch:
         except desktop.Stopped:
             raise
         except Exception as exc:
+            # 开启小工具时同一扇游戏窗口可能正在拖动。此时尚未取得输入权，位置稳定后再从头验客户端。
+            if (vars(ctx).get("story_wait") is True and desktop.gui.IsWindow(ctx.game.hwnd)
+                    and (desktop.gui.IsIconic(ctx.game.hwnd) or self.loading_shift() is not None)):
+                raise desktop.FocusChange() from exc
             self.fail("build_changed",exc)
         ctx._watch=self
 
@@ -335,6 +339,8 @@ class Watch:
         from devtools import screen_guard
         self.check_epoch()
         proof=self.proof
+        if self.ctx.phase=="story_skip":
+            self.interrupted()
         if (proof and proof.frame is self.ctx._frame and proof.phase==self.ctx.phase
                 and proof.target is None and proof.control is None):
             self.discard()
@@ -348,13 +354,17 @@ class Watch:
         """返回是否可等候原窗口并重读。手动续打只授予等待资格，不能据此申请前台。"""
         ctx=self.ctx
         table=vars(ctx).get("vine_focus") is not None and not ctx.claim_attempted
-        return type(ctx.game) is desktop.Game and (table or bool(vars(ctx).get("auto_focus")))
+        # 独立剧情工具只允许等候原窗，不能主动切回。它在工作线程重建空手上下文。
+        return type(ctx.game) is desktop.Game and (table or bool(vars(ctx).get("auto_focus"))
+                                                  or vars(ctx).get("story_wait") is True)
 
     def loading_shift(self):
-        """只在启动页空手等待时返回平移后的原窗口候选；真正换绑仍须主线程核验原进程指纹。"""
+        """启动页及独立剧情工具仅在空手时允许重读平移后的原窗口。真正换绑前仍核对客户端。"""
         ctx=self.ctx
-        if (not self.can_resume() or vars(ctx).get("task_id")!="preflight" or not vars(ctx).get("_loading")
-                or ctx.phase not in ("foreground","verify_assets","start_wait","enter","enter_wait") or self.seal is None
+        standalone=vars(ctx).get("story_wait") is True and vars(ctx).get("task_id")=="story_skip"
+        loading=(vars(ctx).get("task_id")=="preflight" and vars(ctx).get("_loading")
+                 and ctx.phase in ("foreground","verify_assets","start_wait","enter","enter_wait") and self.seal is not None)
+        if (not self.can_resume() or not (standalone or loading)
                 or ctx._committing or self.target is not None or self.held is None or self.held.active
                 or ctx.claim_attempted or vars(ctx).get("_payment") or vars(ctx).get("_monthly")
                 or self.stop.is_set() or ctx.game.size!=desktop.SIZE):
@@ -377,6 +387,15 @@ class Watch:
 
     def interrupted(self):
         """只取消尚未发送的动作。等待发生在 Ownership 解锁之后，避免看护线程等不到松键。"""
+        if self.ctx.phase=="combat_tool":
+            from devtools import screen_guard
+            self.discard()
+            raise screen_guard.CombatChanged("战斗按键冲突，等新帧")
+        if self.ctx.phase=="story_skip":
+            # 用户正在挪动鼠标，只撤销尚未送出的指令，交还局部识别；不能误点移动后的别处。
+            from devtools import screen_guard
+            self.discard()
+            raise screen_guard.NavChanged("跳过按钮重新定位")
         if self.can_resume():
             self.confirmed=self.proof=self.target=None
             raise desktop.InputPending()
@@ -440,6 +459,18 @@ class Watch:
         except RuntimeError as exc:
             self.fail("unknown",exc)
         # 城市动态画面只允许原定菜单键，已登录入口仅允许左键。其他键不能借用这些场景的凭据。
+        if proof.phase=="combat_tool":
+            # 松键托管握手后，再核对最后一刻的独立开关和本次动作对应的唯一按键。
+            from devtools import combat_tool
+            combat_tool.verify(self.ctx,proof.frame,code)
+        if proof.phase=="story_skip":
+            # 最后一次在松键托管应答后检查开关，关闭后不能发出排队的点击。
+            from devtools import story_skip
+            if (code!=desktop.wc.VK_LBUTTON or proof.target not in (story_skip.CENTER,story_skip.SKIP)
+                    or self.target!=self.ctx.game.point(*proof.target) or not story_skip.clickable()
+                    or not story_skip.enabled(self.ctx)):
+                self.discard()
+                raise screen_guard.NavChanged("剧情跳过已撤销")
         only={"menu":desktop.KEYS["esc"],"todo":desktop.KEYS["f2"],"enter":desktop.wc.VK_LBUTTON,
               "case_party":desktop.wc.VK_LBUTTON,"case_party_back":desktop.KEYS["esc"],
               # 水平转镜不发按键。只有单独证明的近景后退能按 S，光环前进仍然只允许 W。

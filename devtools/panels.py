@@ -336,8 +336,8 @@ def _indoor_menu(frame,fresh,anchor):
     if not (vision.same_feature(frame,fresh,(1792,890,1864,969),.43)
             and vision.same_feature(frame,fresh,(1716,1016,1876,1057),.43)):
         return False
-    # 两个抓取窄框实测均为 0.666，观察约 0.647，Ctrl 右侧偶尔缺一个笔画，其余按 indoors 的原门槛。
-    # 同帧七处键位必须全，抓取两次分别读，两张实图共十六个结果。数字均为国服客户区固定位置。
+    # 同帧七处键位必须齐全，抓取要有两个独立裁剪达到 0.65。Ctrl 右侧偶尔缺一个笔画，
+    # 其余沿用 indoors 的原门槛。数字均为国服 1080p 客户区实测区域。
     areas=(((1818,92,1858,120),("Alt",),.59),((1802,893,1852,929),("抓取",),.65),
            ((1804,895,1850,927),("抓取",),.65),((1804,939,1848,967),("观察",),.59),
            ((1774,982,1818,1010),("奔跑","缓行"),.59),((1823,982,1866,1011),("Ctrl","Ctr","Ctr]"),.59),
@@ -345,9 +345,19 @@ def _indoor_menu(frame,fresh,anchor):
     for sample in (frame,fresh):
         vision.check_timed_panel(sample)
         rows=vision.words_at(sample,*(box for box,_,_ in areas))
-        if (len(rows)!=len(areas) or any(word.strip() not in expected or not minimum<=score<=1
-                for (word,score),(_,expected,minimum) in zip(rows,areas))):
+        if len(rows)!=len(areas):
             return False
+        for number,((word,score),(_,expected,minimum)) in enumerate(zip(rows,areas)):
+            if word.strip() in expected and minimum<=score<=1:
+                continue
+            # 咖啡柜台前四帧中第一框都读为“抓取”，但受按钮边缘影响仅有 0.640 到 0.647。
+            # 只允许这一个位置、原词一致且达到室内识别门槛时补读相同原图的内框。
+            # 第二框和内框实测都为 0.666，必须分别达标。禁止借用上帧或给其他输入降低阈值。
+            if number!=1 or word.strip()!="抓取" or not .59<=score<minimum:
+                return False
+            inner=vision.words_at(sample,(1805,899,1848,924))
+            if len(inner)!=1 or inner[0][0].strip()!="抓取" or not minimum<=inner[0][1]<=1:
+                return False
     return True
 
 

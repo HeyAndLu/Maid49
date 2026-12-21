@@ -554,8 +554,8 @@ def finish(ctx,token,after=None,*,settle_plan=False):
                 raise RuntimeError("单份成功回执与本轮领取不符，保留待核对记录")
             balance=after if settle_plan else token.before-token.cost
             energy_clock.observe(ctx,balance,settled=True,units=token.cost//30)
-        if token.name=="refill" and ctx.task_id=="repeat":
-            # 读号期间发生切窗时，保留原来的待核凭据，不将暂时读数当作已恢复。
+        if token.name=="refill" and ctx.task_id in ("repeat","daily_plan"):
+            # 两种用药入口都在最后读号之后再核实本瓶，切窗不得用旧读数结清。
             from devtools import refill
             if (not refill.same_panel(ctx,token.before) or vars(ctx).get("_sent") is not True
                     or vars(ctx).get("_payment") is not token):

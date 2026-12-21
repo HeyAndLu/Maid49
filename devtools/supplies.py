@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import vision
 from devtools import energy,receipts
+from devtools.feedback import reward as record_reward
 
 
 def observe(frame):
@@ -382,6 +383,7 @@ def single(ctx, *, quota=None):
             not quota.tier or vars(ctx).get("last_dungeon")!=(quota.stage,quota.tier)
             or vars(ctx).get("_reward_opened") is not True):
         raise RuntimeError("未确认本场奖励来自原副本和实选档位，未领取")
+    record_reward(ctx,"rw_price")
     result,amount=_stable_offer(ctx,quota,minimum)
     if result[0] is not CLAIM:
         if quota is None or vars(ctx).get("paid") is not True or quota.tier is None:
@@ -402,12 +404,16 @@ def single(ctx, *, quota=None):
         ctx.cost_token=token
     # 看护负责在按下前登记收据。按钮悬停失败不污染恢复时间，也不把没按下的动作算作已领。
     ctx.phase = "reward_claim"
+    # 不用报价、登记或计划份数推断实际发送。按下调用异常时保留待核实状态，绝不补发。
+    record_reward(ctx,"rw_submit")
     try:
         ctx.click(result[0].x, result[0].y)
     finally:
         ctx._reward_panel=None
     if vars(ctx).get("_reward_quote") is not None:
+        record_reward(ctx,"rw_unsent")
         raise RuntimeError("未发出领奖按键，未扣减计划")
+    record_reward(ctx,"rw_sent")
     from devtools import energy_clock
     energy_clock.observe(ctx,result[1],pending=True)
     ctx.log(f"已按下{'双份' if amount==60 else '单份'}领取，精力 {result[1]}/240，预计领取后 {result[1]-amount}/240")
@@ -430,6 +436,7 @@ def single(ctx, *, quota=None):
         old=page.safe().only(("可消耗精力领取对应奖励，请确认是否领取",),(605,342,945,406))
         checked=vision.Page(tuple(t for t in page.labels if t is not old)) if old else page
         if checked.blocking_notice():
+            record_reward(ctx,"rw_notice")
             raise RuntimeError("历练结算出现其他提示，保留本次收据，不重发领取")
         ctx.check()
         if old or not field.target(page,"book_exit") or frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
@@ -437,9 +444,12 @@ def single(ctx, *, quota=None):
             continue
         if previous_epoch==ctx.frame_epoch:
             ctx._reward_result=(frame,page)
+            # 只说明两帧出现成功回执，余额和份数仍以原有独立核账结果为准。
+            record_reward(ctx,"rw_received")
             break
         previous_epoch=ctx.frame_epoch
     else:
+        record_reward(ctx,"rw_unconfirmed")
         raise RuntimeError("未看到历练成功，保留本次收据，不重发领取")
     # 实机成功页会隐藏编号。只把本次左键的成功回执交给本轮控制器，不把它跨进程保存为授权。
     if vars(ctx).get("_sent") is True and vars(ctx).get("_payment") is token:

@@ -52,8 +52,8 @@ def cancel(ctx):
     ctx.frame()
     ctx.click(*CANCEL)
     for frame in vision.samples(ctx,attempts=6,pause=.12,notify_after=4):
-        # 连刷库存不足时可能仍在淡出。只跳过能辨明的原面板，其他弹窗继续交给历练页遮挡检查。
-        if frame is None or ctx.task_id in ("repeat","energy_read") and can_cancel(frame):
+        # 取消后原面板可能仍在淡出。只等已辨明的精力补充页，其他弹窗继续交给历练页遮挡检查。
+        if frame is None or ctx.task_id in ("repeat","daily_plan","energy_read") and can_cancel(frame):
             continue
         if (value:=energy.followup(frame)) is not None:
             return value
@@ -255,25 +255,31 @@ def _repeat_stock(ctx):
     return None
 
 
-def _read_return(ctx,before,*,repeat_ticket=None):
-    """从控制器 ctx 读取补充后的余额。以 before 为基准，连刷另用 repeat_ticket 核实同窗双帧回执。"""
+def _read_return(ctx,before,*,ticket):
+    """日常和连刷共用。按原窗口 ctx、本瓶凭据 ticket 和使用前余额 before 核实两帧，返回到账余额。"""
     import time
-    from devtools import duel
+    from devtools import duel,receipts
+    if (not isinstance(ticket,receipts.Ticket) or ticket.name!="refill"
+            or ticket.before!=before or ticket.amount!=GAIN):
+        raise RuntimeError("稳定剂凭据与本次补充不符，保留待核记录")
     # 至多等十秒，只读回执，绝不重按。允许每六分钟自然恢复一点恰好跨过确认时刻。
     end=time.monotonic()+10
     previous=None
     while time.monotonic()<end:
         ctx.wait(.12)
         frame=duel.sample(ctx)
-        if repeat_ticket is not None and (not same_panel(ctx,before) or ctx._payment is not repeat_ticket
-                                          or vars(ctx).get("_sent") is not True):
+        if not same_panel(ctx,before) or ctx._payment is not ticket or vars(ctx).get("_sent") is not True:
             raise RuntimeError("稳定剂确认后窗口或凭据已变化，保留待核记录")
-        if frame is None or repeat_ticket is not None and can_cancel(frame):
+        # 暗场或原补充页尚未消失时重新计数，不能将淡出前后两帧拼成连续到账证据。
+        if frame is None or can_cancel(frame):
             previous=None
             continue
         value=energy.followup(frame)
-        if (value is not None and value-before in (GAIN,GAIN+1)
-                and (repeat_ticket is None or previous==value)):
+        if value is not None and value-before in (GAIN,GAIN+1) and previous==value:
+            # 两种模式都仅允许结清本号已发送的这一瓶。核对失败时不改账、不追加点击。
+            if (not same_panel(ctx,before) or ctx._payment is not ticket or ticket not in ctx.ledger.pending()
+                    or ticket.owner!=ctx.ledger.owner or ticket.owner!=ctx.energy_session.key):
+                raise RuntimeError("未核实本瓶对应的账号和待核记录，停止补充")
             return value
         previous=value
     raise RuntimeError("稳定剂已点击，未确认精力增加，已保留本次待核记录")
@@ -325,10 +331,7 @@ def apply_repeat(ctx,quota,stock_plan,balance,completed):
         finally:
             # 无论中断发生在按下前后，均作废当前面板的用药授权，不能清除已登记的费用凭据。
             ctx._repeat_refill=None
-        balance=_read_return(ctx,before,repeat_ticket=ticket)
-        if (not same_panel(ctx,before) or ctx._payment is not ticket or ticket not in ctx.ledger.pending()
-                or ticket.owner!=ctx.ledger.owner or ticket.owner!=ctx.energy_session.key):
-            raise RuntimeError("未核实本瓶对应的账号和待核记录，已停止连刷")
+        balance=_read_return(ctx,before,ticket=ticket)
         # 仅结清实际增加的精力，不推进副本份数或周常消耗。下一瓶仍需重新验号、读价和检查库存。
         receipts.finish(ctx,ticket,balance)
         stock_plan.used+=1
@@ -374,7 +377,7 @@ def apply(ctx,plan,balance):
         ticket=receipts.begin(ctx,"refill",before,amount=GAIN)
         ctx.click(*CONFIRM)
         # 成功恢复后只写最新读数，不当作已经领过一份副本奖励，不改变周常消耗进度。
-        balance=_read_return(ctx,before)
+        balance=_read_return(ctx,before,ticket=ticket)
         receipts.finish(ctx,ticket,balance)
         used+=1
         reopened=False

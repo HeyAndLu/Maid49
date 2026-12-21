@@ -292,6 +292,9 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
             raise ValueError("请从今日计划先核对重案次数，再安排普通副本")
         expected_game=full_daily._start(stop,log,settings,focus_wait,kinds=receipts.topics(task_id,plan),
                                          on_update=on_update,bound_game=expected_game,expected_account=expected_account)
+        # 只把正式预检已核实的窗口回交今日计划编排器。窗外日志开关不能决定原窗口绑定。
+        if on_update is not None:
+            on_update("daily_window",expected_game)
     if task_id=="travel_read" and settings.profile!=energy_clock.AUTO:
         raise ValueError("更新行程需要自动识别账号")
     if task_id in ("energy_read","travel_read") and (plan is not None or settings.resume or settings.build_deck
@@ -437,6 +440,9 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
 
         def operation():
             """调度当前任务。恢复后只允许重新调用尚未点击过的免费日常入口。"""
+            # 只在进入真实业务时启用剧情操作。预检、登录、归属核对、收据检查和只读任务都不点跳过。
+            from devtools import story_skip
+            story_skip.bind(ctx,task_id)
             if task_id in ("hero","hero_preview") or weekly:
                 # 使用确认时冻结的关卡名称，不把五个新手法本都报成英雄的道路。
                 log("本次目标 · "+(settings.case_stage if weekly else settings.method_stage))

@@ -45,7 +45,7 @@ class Panel:
         self.setting=False
         page=owner.pages["safety"]
         # 静态说明不弹窗、不访问网络，也不会改变游戏自动操作的保护开关。
-        brand=owner._card(page,"阿芙不是啥子  ·  免费测试版")
+        brand=owner._card(page,"女仆协会四十九号女仆阿芙为您服务  ·  免费测试版")
         owner._note(brand,"作者  老夫不善言辞（HeyAndLu）   ·   不卖激活码，不收进群费。",TEAL)
         feedback=owner._row(brand)
         tk.Label(feedback,text="反馈 QQ 群  809778002",bg=feedback["bg"],fg=INK,font=("Microsoft YaHei UI",-14)).pack(side="left",padx=(0,8))

@@ -398,13 +398,15 @@ def mixed(ctx,plan,observed):
     completed=0
     # 固定初始余额能支付的次数。若准备期间余额下降，此处一次截短，不能等后续恢复再扩充。
     left=energy.budget(current,daily_plan.COST,plan.reserve,sum(row.runs for row in rows))
-    # 已确认的固定行最多做原定份数。末行“用剩余”只认首次实际分配，不能因前面跳过而加量。
-    allocated={row.stage:row.runs for row in rows}
-    for position,row in enumerate(plan.rows,1):
+    # 只遍历首次实际分配的行。若准备期间余额下降，先按相同顺序缩减。
+    # 跳过行的体力留在账号内，不把它转到未获分配的关卡，也不增加后行份数。
+    for position,row in enumerate(rows,1):
         ctx.check()
-        count=min(row.runs if row.runs is not None else allocated.get(row.stage,0),left)
+        count=min(row.runs,left)
         if not count:
             break
+        # left 是尚未分配的份数，已发消费只由 quota、completed 和回执单独计算。
+        left-=count
         ctx.party_stage=row.stage
         quota=Quota(plan.reserve,count,stage=row.stage)
         if not quota.remaining(current):
@@ -437,7 +439,6 @@ def mixed(ctx,plan,observed):
         if quota.pending or vars(ctx).get("cost_token") is not None:
             raise RuntimeError("上一笔精力尚未核对，不切换副本")
         completed+=quota.completed
-        left-=quota.completed
         if quota.completed!=count:
             # 当前行没有全部满足时立即结束，不能把它的额度转送到后面的其他关卡。
             break

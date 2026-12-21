@@ -468,6 +468,8 @@ def _brew(ctx,frame):
 
 def expired(kind):
     """过期的实时意图交回有界观察循环。普通操作和已登记的付费点击不能重发。"""
+    if kind in ("跳过剧情","确认跳过剧情"):
+        raise NavChanged("剧情按钮已变化，等下一帧")
     if kind=="实战":
         raise CombatChanged("本帧战斗动作已过期")
     if kind in ("coffee_walk","coffee_open","vine_walk","vine_open"):
@@ -528,6 +530,18 @@ def prove(ctx):
         if not seen and not _fight(ctx,frame):
             raise CombatChanged("战斗标记暂时不可见，重新观察")
         kind="实战"
+    elif ctx.phase=="combat_tool":
+        # 独立工具不借用指定副本的计时证明。只有双帧确认目标后才会产生一次战斗授权。
+        from devtools import combat_tool
+        combat_tool.verify(ctx,frame)
+        kind="实战"
+    elif ctx.phase=="story_skip":
+        # 只认本轮剧情识别器的当前帧，不借用教学、支付或其他导航目标。
+        from devtools import story_skip
+        target=story_skip.target(ctx,frame)
+        if target is None:
+            raise NavChanged("跳过按钮刚变化，重新识别")
+        kind="跳过剧情" if target==story_skip.CENTER else "确认跳过剧情"
     elif ctx.phase in ("monthly_claim","monthly_close"):
         # 月卡有自己的帧、窗口和落点，不能借前一页留下的局部导航或教学许可。
         from devtools import monthly
@@ -1059,6 +1073,21 @@ def _confirm_once(ctx,proof,point,*,moving=False):
     _require(ctx.phase not in ("update_restart","field_tab") and isinstance(proof,Proof) and proof.frame is ctx._frame and proof.phase==ctx.phase)
     _fresh(ctx,proof.kind)
     target_for(proof,point)
+    if proof.phase=="combat_tool":
+        # 再看一次目标、角色状态和战斗模式。任何剧情、菜单、鼠标解锁均撤销这一帧。
+        from devtools import combat_tool
+        fight=combat_tool.verify(ctx,proof.frame)
+        if moving or point is not None or proof.kind!="实战" or not fight.confirm(ctx,proof):
+            raise CombatChanged("已离开实战，等下一帧")
+        _fresh(ctx,proof.kind)
+        return
+    if proof.phase=="story_skip":
+        from devtools import story_skip
+        if (point!=proof.target or proof.kind not in ("跳过剧情","确认跳过剧情")
+                or not story_skip.confirm(ctx,point,moving=moving)):
+            raise NavChanged("按钮淡出或被遮挡，按新帧重读")
+        _fresh(ctx,proof.kind)
+        return
     if proof.phase=="affairs" and vars(ctx).get("_menu_mark") is not None:
         # 只在移动前批准落点。真正按下前重读棋盘标题和三个棋子，菜单淡入时只补图，不重复点击。
         from devtools import activity_marks

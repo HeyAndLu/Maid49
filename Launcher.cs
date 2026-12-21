@@ -5,13 +5,13 @@ using System.Reflection;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("49号女仆")]
-[assembly: AssemblyDescription("阿芙不是啥子 · 免费测试版 · 无需激活码")]
+[assembly: AssemblyDescription("女仆协会四十九号女仆阿芙为您服务 · 免费测试版 · 无需激活码")]
 [assembly: AssemblyCompany("老夫不善言辞 · HeyAndLu")]
 [assembly: AssemblyCopyright("49号女仆 · 免费测试版 · github.com/HeyAndLu/Maid49")]
-[assembly: AssemblyInformationalVersion("0.8.0-beta.5")]
+[assembly: AssemblyInformationalVersion("0.8.0-beta.6")]
 [assembly: AssemblyProduct("49号女仆")]
-[assembly: AssemblyVersion("0.8.0.5")]
-[assembly: AssemblyFileVersion("0.8.0.5")]
+[assembly: AssemblyVersion("0.8.0.6")]
+[assembly: AssemblyFileVersion("0.8.0.6")]
 
 // 仅以固定路径运行随包解释器。启动器不联网、不提权、不转发用户提供的游戏指令。
 internal static class Launcher

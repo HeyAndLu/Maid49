@@ -28,11 +28,13 @@ class Outcome:
     summary:str
     # 本轮未实际挑战的地图，供调用方区分“全部已做”和“已处理其余项目”。
     skipped:tuple[str,...]=()
+    # 不可达的免费菜单只影响执行结果，不能写成待消耗的副本余项。
+    missed_free:tuple[str,...]=()
 
     @property
     def complete(self):
         """返回计划内固定份数、周本和漫游五档是否都已完成。未满分不代表可以重做收费项目。"""
-        return not self.skipped and self.remaining_plan is None and self.activity_complete
+        return not self.skipped and not self.missed_free and self.remaining_plan is None and self.activity_complete
 
 
 def _guard(stop,today):
@@ -117,11 +119,23 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     result=None
     meter=None
     preview_checked=False
+    # 普通计划由正式执行器完成一次预检。仅周本需先取得独立窗口，回到日常后仍复核新画面。
+    game=bound_game
+    checked_window=False
 
     def receive(kind,value):
         """收集各段的同号读数和唯一的日常结论。kind、value 为原事件，内部结果不进入界面消息队列。"""
-        nonlocal account,reading,result,meter,preview_checked
-        if kind=="round_result" and (result is not None or type(value) is not tuple or len(value)!=6):
+        nonlocal account,reading,result,meter,preview_checked,game,checked_window
+        if kind=="daily_window":
+            # 本轮只接收一次正式预检结果，要求原进程原窗口，不能靠日志文字或另一个同名窗口补齐。
+            _guard(stop,today)
+            if (checked_window or type(value) is not desktop.Game
+                    or game is not None and (game.pid,game.hwnd)!=(value.pid,value.hwnd)):
+                raise RuntimeError("日常预检窗口与本轮不一致，未继续")
+            game=value
+            checked_window=True
+            return
+        if kind=="round_result" and (result is not None or type(value) is not tuple or len(value)!=8):
             raise RuntimeError("日常结算消息重复或不完整，未继续安排")
         if kind=="phase":
             # 日常控制器可能在登录检查期间跨日。进本、进免费段和最终复读各自重新核实一次。
@@ -154,12 +168,13 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
         if notify is not None:
             notify(kind,value)
 
-    # 与 tasks.execute 共用的手动切回等待为 20 秒。首次绑定成功后，预览、领奖和普通计划都要求同一窗口。
-    game=full_daily._start(stop,log,settings,20,kinds=kinds,on_update=receive,bound_game=bound_game,
-                           expected_account=account)
     _guard(stop,today)
     target=weekly_count=0
     if plan.cases:
+        # 周本有单独的预检和账本。沿用正式入口的 20 秒手动切回时间。
+        game=full_daily._start(stop,log,settings,20,kinds=kinds,on_update=receive,bound_game=bound_game,
+                               expected_account=account)
+        _guard(stop,today)
         owner,target,weekly_count=weekly_plan.run(plan,settings,game,account,stop,log,receive,style=style)
         _guard(stop,today)
         if (not preview_checked or not owner or owner!=account or type(target) is not int
@@ -177,12 +192,17 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
                          expected_account=account,on_update=receive)
     _guard(stop,today)
     # 只有运行器正常返回、最后的漫游回读和本轮专用结论一致时，才允许计算剩余计划。
-    if result is None or not isinstance(meter,footprints.Meter) or meter.ready:
+    if not checked_window or result is None or not isinstance(meter,footprints.Meter) or meter.ready:
         raise RuntimeError("未收到本轮日常和足迹的完整结果，不再继续")
-    key,count,last,started,achieved,skipped=result
+    key,count,last,started,achieved,skipped,held,missed_free=result
     # 只承认本轮实际进入普通计划的关名。周本等待期间没有普通行，不能用跳过消除余项。
     if type(skipped) is not tuple or skipped and not active.rows:
         raise RuntimeError("本轮跳过的关卡与实际执行范围不符，未安排续跑")
+    # 原入口与跳过额度都来自当轮的结构化回执，不能根据日志文字重排续跑或增加消费。
+    if (type(held) is not int or held%dp.COST or bool(skipped)!=bool(held)
+            or not 0<=held<=sum(row.runs*dp.COST for row in active.allocate(ec.MAX_ENERGY) if row.stage in skipped)
+            or type(missed_free) is not tuple or missed_free!=tuple(k for k in active.steps if k in missed_free)):
+        raise RuntimeError("跳过项目与原计划不符，未继续安排")
     if (started!=today or achieved is not meter.complete or type(count) is not int
             or not 0<=count<=active.maximum//dp.COST or account is not None and key!=account):
         raise RuntimeError("本轮账号、日期、份数或足迹结果不符，未生成续跑计划")
@@ -199,7 +219,9 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
             raise RuntimeError("缺少当前账号或体力回执，未安排下一轮")
         if not target:
             _verify_saved(remaining,account,continuing=True)
-            target=remaining.reserve+remaining.cap
+            # 若本轮只有 30 点且跳过已分配的第一份，等下一份也恢复才接续第二项。
+            # 只调整唤醒线，原同号余项与花费上限不变。
+            target=remaining.reserve+remaining.cap+held
     _guard(stop,today)
     lines=[]
     if plan.cases:
@@ -208,7 +230,7 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     if remaining is not None:
         lines.append(f"剩余安排需要体力达到 {target} 点，继续前须再次核实账号和余额")
     elif achieved:
-        lines.append("其余安排已完成，漫游五档已核实" if skipped else "今日安排已完成，漫游五档已核实")
+        lines.append("其余安排已完成，漫游五档已核实" if skipped or missed_free else "今日安排已完成，漫游五档已核实")
     else:
         lines.append("本轮已结束，活跃尚未达标，不重复使用资源")
-    return Outcome(game,account,today,reading,remaining,target,count,weekly_count,achieved,"\n".join(lines),skipped)
+    return Outcome(game,account,today,reading,remaining,target,count,weekly_count,achieved,"\n".join(lines),skipped,missed_free)

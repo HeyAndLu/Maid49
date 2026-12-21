@@ -9,7 +9,7 @@ body:
     id: environment
     attributes:
       label: 助手版本和游戏客户区分辨率
-      placeholder: 例如 v0.8.0-beta.5，1920 × 1080
+      placeholder: 例如 v0.8.0-beta.6，1920 × 1080
     validations:
       required: true
   - type: textarea

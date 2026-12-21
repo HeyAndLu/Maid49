@@ -70,20 +70,26 @@ def run(ctx,plan):
     session=vars(ctx).get("energy_session")
     skipped=session.skipped if session is not None else ()
     if skipped:
+        # 仅账本已排除的原关算跳过，不借用已领取份数。
+        from devtools import run_history
+        run_history.mark_skipped(ctx)
         result.append("未开通快速移动，本轮跳过"+"、".join(skipped)+"，未扣这些副本的体力")
     missing=plan.unfinished(count,skipped=skipped)
     if missing and energy_clock.day(int(time.time()))==started:
         detail="、".join(f"{row.stage} {row.runs} 份" for row in missing.rows)
         result.append(f"等待恢复 · 尚余 {detail}，续跑前请重新确认")
-    return _free(ctx,plan,started,initial,result,publish)
+    # 只把本轮已分配但不可达的份数留作等待依据，不按玩家填写的整行上限多等。
+    held=sum(row.runs*COST for row in plan.allocate(before) if row.stage in skipped)
+    return _free(ctx,plan,started,initial,result,publish,held=held)
 
 
-def _free(ctx,plan,started,initial,result,publish):
-    """按计划执行免费项，最后核实漫游和足迹。传入本日标识及可选开局读数，返回结果说明。"""
+def _free(ctx,plan,started,initial,result,publish,*,held=0):
+    """执行计划的免费项，返回结果。held 为地图不可达而保留的体力，不能计入已花费用。"""
     ctx.log(" · ".join(result))
     # 地产领取本身会产生任务进度。邮件、阶段与行令处理结束后再取漫游任务分。
     ctx.activity_result=None
     previous=None
+    missed=[]
     publish("phase",3)
     for key in plan.steps:
         ctx.check()
@@ -93,11 +99,17 @@ def _free(ctx,plan,started,initial,result,publish):
             sequence.handoff(ctx,previous,key)
         ctx.phase=key
         if key in city.PATHS:
-            message=city.run(ctx,key)
+            message=sequence.city_step(ctx,key)
         else:
             message=chores.run(ctx,key,footprints=key=="daily")
         ctx.check()
         ctx.log(message)
+        # 只有已核实的安全跳过才继续下一项，回执待核和急停沿用运行器原处理。
+        if message.startswith("跳过"):
+            from devtools import run_history
+            run_history.mark_skipped(ctx)
+            missed.append(key)
+            result.append(message)
         previous=key
     # 当前分不够仍有价值，必须给出明确缺口；不能拿开局读数或「当前没亮灯」代替末次回读。
     final=ctx.activity_result
@@ -135,7 +147,8 @@ def _free(ctx,plan,started,initial,result,publish):
     session=vars(ctx).get("energy_session")
     if session is not None:
         # 跳过的关名单列给编排器，不借用已领份数，也不靠解析日志决定是否唤醒。
-        publish("round_result",(session.key,session.completed,session.last,started,final.complete,session.skipped))
+        publish("round_result",(session.key,session.completed,session.last,started,final.complete,
+                                session.skipped,held,tuple(missed)))
     result.append(final.describe())
     if not final.complete:
         result.append("本轮到这里，剩余活跃等下次日常")

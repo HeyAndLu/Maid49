@@ -8,6 +8,7 @@ import numpy as np
 
 import vision
 from devtools import combat,duel,material_cards as cards,materials,panels,tiers
+from devtools.feedback import reward as record_reward
 
 
 # 1080p 国服周本选阶页实测，左侧比普通历练多出 30 像素的本周次数，右侧消耗固定 60。
@@ -252,7 +253,9 @@ def widen_view(ctx):
     ctx._case_back=frame
     try:
         ctx.key("backward",.62)
+        record_reward(ctx,"rw_back")
     except screen_guard.SeekChanged:
+        record_reward(ctx,"rw_move_retry")
         return False
     finally:
         ctx._case_back=None
@@ -313,12 +316,14 @@ class Route:
         self.best=0
         self.last_log=0.
         self.ctx.phase="case_seek"
+        record_reward(self.ctx,"rw_ring_wait")
 
     def check(self):
         """逐帧检查急停。切回原窗口时废弃朝向，重新核号，只允许继续已经结束的这一场。"""
         ctx=self.ctx
         ctx.check()
         if self.epoch!=ctx.focus_epoch:
+            record_reward(ctx,"rw_focus")
             self.deadline+=max(0.,ctx.focus_waited-self.waited)
             self.waited=ctx.focus_waited
             self.epoch=ctx.focus_epoch
@@ -329,6 +334,7 @@ class Route:
                 raise RuntimeError("周本寻路恢复后账号不一致，未继续")
         # 本场含重找最多 230 秒。正常对准后只需几步。上限只防画面永久失效，不因一两帧失误结束。
         if time.monotonic()>=self.deadline:
+            record_reward(ctx,"rw_time_limit")
             raise RuntimeError("本场光环仍被遮挡，保留战后现场和未使用的周次")
 
     def search(self,frame):
@@ -339,6 +345,7 @@ class Route:
         lane=carpet_axis(frame) if ctx.case_entry.name=="永恒与瞬息" else None
         previous,self.lane=self.lane,lane
         if self.missing<2 or not can_scan(ctx,frame):
+            record_reward(ctx,"rw_ring_wait")
             ctx.wait(.08)
             return
         # 红毯需要前后两次同向收窄才有意义。地毯两端可能相似，同一轮只引导两次，防止反复掉头。
@@ -360,10 +367,12 @@ class Route:
             ctx.log(f"周本 · 原地搜索光环，第 {self.scans} 次转镜")
         ctx._case_camera=frame
         try:
+            record_reward(ctx,"rw_turn")
             ctx.turn(delta)
+            record_reward(ctx,"rw_turned")
         except screen_guard.SeekChanged:
             # 看护每六段重读。新光环或领取文字出现时放弃本次余量，不在旧方向上再追加一次移动。
-            pass
+            record_reward(ctx,"rw_recheck")
         finally:
             ctx._case_camera=None
         ctx.wait(.12)
@@ -378,15 +387,19 @@ class Route:
             frame=duel.sample(ctx)
             if self.epoch!=ctx.focus_epoch or not completed(frame):
                 previous=self.lane=None
+                record_reward(ctx,"rw_scene")
                 ctx.wait(.09)
                 continue
             if prompt(frame):
                 if interaction(frame):
+                    record_reward(ctx,"rw_prompt")
                     return None
+                record_reward(ctx,"rw_prompt_wait")
                 ctx.wait(.08)
                 continue
             if possible_prompt(frame):
                 previous=None
+                record_reward(ctx,"rw_prompt_wait")
                 ctx.wait(.09)
                 continue
             target=light(frame)
@@ -395,12 +408,16 @@ class Route:
                 self.search(frame)
                 continue
             if not _near(previous,target):
+                if previous is not None:
+                    record_reward(ctx,"rw_moving")
                 previous=target
                 ctx.wait(.06)
                 continue
             previous=self.lane=None
             self.last=target
             self.missing=0
+            # 只记录两帧确认的光圈。首帧、红毯和候选提示均不算已定位。
+            record_reward(ctx,"rw_ring")
             x,y,width=target
             # 前两场在 x=895～995 连续接近。远处先收至中间一带，近处留出角色偏左和光环旋转的余量。
             dx=x-925
@@ -414,9 +431,11 @@ class Route:
                 ctx.log(f"周本 · 光环 {x},{y}，宽 {width}，转向 {delta}")
                 self.last_log=time.monotonic()
             try:
+                record_reward(ctx,"rw_turn")
                 ctx.turn(delta)
+                record_reward(ctx,"rw_turned")
             except screen_guard.SeekChanged:
-                pass
+                record_reward(ctx,"rw_recheck")
             ctx.wait(.13)
 
     def approach(self):
@@ -437,6 +456,7 @@ class Route:
                 self.stalled+=1
             if self.stalled>=5:
                 # 连续五步没有变近时，先让移动动画结束，换一侧看亮芯和地标，不重复向墙行走。
+                record_reward(ctx,"rw_stalled")
                 ctx.log("周本 · 光环未变近，松键换角度重新定位")
                 self.stalled=0
                 self.lane_turns=0
@@ -445,20 +465,25 @@ class Route:
                 if width>=210 and widen_view(ctx):
                     continue
                 try:
+                    record_reward(ctx,"rw_turn")
                     ctx.turn(-1300 if self.adjust<0 else 1300)
+                    record_reward(ctx,"rw_turned")
                 except screen_guard.SeekChanged:
-                    pass
+                    record_reward(ctx,"rw_recheck")
                 self.adjust=-self.adjust
                 ctx.wait(.30)
                 continue
             # 保留每 28 毫秒提前松键，最后几步按 540、340 和 170 毫秒缩短，避免穿过触发区。
             length=.54 if width<210 else .34 if width<340 else .17
             try:
+                record_reward(ctx,"rw_move")
                 beacon.advance(ctx,"forward",length)
             except screen_guard.SeekChanged:
+                record_reward(ctx,"rw_move_retry")
                 ctx.wait(.08)
                 continue
             self.steps+=1
+            record_reward(ctx,"rw_moved")
             ctx.log(f"周本 · 靠近 {self.steps} 步，光环 {x},{y}，宽 {width}")
             ctx.wait(.19)
 
@@ -485,6 +510,7 @@ def open_offer(ctx):
     ctx.energy_session.authorize(ctx,("case_run",))
     from devtools import screen_guard
     ctx.phase="case_open"
+    record_reward(ctx,"rw_prompt_wait")
     # 背景粒子偶尔短暂盖住交互标题。最多等 16 秒、60 次，只有看护明确未按下才可重新取帧。
     opened=False
     deadline=time.monotonic()+16
@@ -499,17 +525,21 @@ def open_offer(ctx):
             ctx.wait(.10)
             continue
         try:
+            record_reward(ctx,"rw_open")
             ctx.key("interact",.06)
         except screen_guard.SeekChanged:
             # 此异常仅由输入前检查抛出。F9、失焦、验证、已经按下及其余异常不进入重试。
+            record_reward(ctx,"rw_retry")
             ctx.wait(.12)
             continue
         opened=True
         break
     if not opened:
+        record_reward(ctx,"rw_shift")
         raise RuntimeError("等待周本领取交互超时，未按 F")
     ctx._reward_opened=True
     ctx._case_epoch=ctx.focus_epoch
+    record_reward(ctx,"rw_opened")
     ctx.log("周本已打开领奖面板，等待核对")
 
 
@@ -614,6 +644,7 @@ def claim(ctx,entry):
     if not allowed(ctx,entry) or vars(ctx).get("_payment"):
         raise RuntimeError("周本领奖缺少同号场次凭据，未领取")
     ctx.phase="case_claim"
+    record_reward(ctx,"rw_price")
     previous=None
     # 过渡、鼠标短时遮挡或体力刚好恢复时，只复读报价，尚不登记或发送点击。
     until=time.monotonic()+32
@@ -633,7 +664,10 @@ def claim(ctx,entry):
     token=receipts.begin(ctx,"case_run",current,amount=PRICE,level=entry.tier)
     if token is not vars(ctx).get("_reward_quote") or not token:
         raise RuntimeError("本次周本没有取得单份报价，未领取")
+    # 仅在原领取调用正常返回后确认已发送。费用登记、成功回执与周次数核对仍分开处理。
+    record_reward(ctx,"rw_submit")
     ctx.click(*_CLAIM)
+    record_reward(ctx,"rw_sent")
     energy_clock.observe(ctx,token.before,pending=True,weekly=True)
     ctx.log("已按下周本单份领取，等待成功回执")
     until=time.monotonic()+22
@@ -649,8 +683,10 @@ def claim(ctx,entry):
             ctx._reward_success=token
             receipts.finish(ctx,token,token.before-PRICE)
             ctx._case_received=token
+            record_reward(ctx,"rw_received")
             ctx.log(f"周本成功领取一次，消耗 {PRICE} 点，按回执剩余 {token.before-PRICE}/240")
             return token
+    record_reward(ctx,"rw_unconfirmed")
     raise RuntimeError("未核实本场周本成功页，保留待核对记录，不再次领取")
 
 

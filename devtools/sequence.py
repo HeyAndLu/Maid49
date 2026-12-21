@@ -135,8 +135,20 @@ def _trial_battle(ctx,row):
     return dungeon_recovery.after_win(ctx,*entry,observed_epoch=epoch)
 
 
+def city_step(ctx,key):
+    """运行本轮选定的免费城市项目 key。只有已证实未进目标且仍在主菜单时才返回跳过说明。"""
+    try:
+        return city.run(ctx,key)
+    except city.MenuUnavailable:
+        # 未进入目标，不发返回键。领取中断、登录、F9 和未知页面都不属于此异常。
+        ctx.check()
+        title={"estate":"地产","stages":"阶段计划","passbook":"侦探行令"}[key]
+        return "跳过"+title+" · 菜单多次未切页，未进入领取"
+
+
 def run(ctx,plan,settings,tasks,*,trial_rows=None):
     """共享窗口与急停标志，按确认时的顺序执行。没开通快速移动的试跑项退回后单独跳过。"""
+    from devtools import feedback,run_history
     if type(plan) is not tuple or not plan or ordered(plan,allow_single=True)!=plan:
         raise ValueError("联动任务次序或内容不正确")
     if trial_rows is None:
@@ -170,7 +182,7 @@ def run(ctx,plan,settings,tasks,*,trial_rows=None):
         if key in DAILY:
             result=chores.run(ctx,key,footprints=settings.footprints and key!="mail")
         elif key in CITY:
-            result=city.run(ctx,key)
+            result=city_step(ctx,key)
         else:
             # 仅单场历练需要队伍，同一段不更换成员，后续沿用实测站位。
             ctx.party_stage=row.stage if row is not None else settings.gear_stage if key=="gear" else name
@@ -181,15 +193,19 @@ def run(ctx,plan,settings,tasks,*,trial_rows=None):
             if row is not None:
                 try:
                     result=_trial_battle(ctx,row)
+                    # 仅战后确实核到交互并正常返回时记录，跳过的关卡不能标成到过奖励点。
+                    feedback.reward(ctx,"trial_resume")
                 except panels.EarlierReward:
                     # 未领奖励会暂时占用原沙漏。保留这一份，按普通战后返回流程接到下一项。
                     ctx.check()
+                    run_history.mark_skipped(ctx)
                     results.append("跳过"+name)
                     ctx.log("跳过"+name+" · 上次奖励仍在，未领取")
                     continue
                 except panels.TravelUnavailable:
                     ctx.check()
                     previous=None
+                    run_history.mark_skipped(ctx)
                     results.append("跳过"+name)
                     ctx.log("跳过"+name+" · 地图尚未开通快速移动")
                     continue
@@ -201,6 +217,9 @@ def run(ctx,plan,settings,tasks,*,trial_rows=None):
                 result=materials.run(ctx,settings.material_stage,tier=settings.tier,seek_reward=settings.approach)
         ctx.check()
         ctx.log(name+"  ·  "+result)
+        # 与结果清单使用同一口径。普通“没有可领取”是正常核对，不能误报为入口故障。
+        if result.startswith("跳过"):
+            run_history.mark_skipped(ctx)
         results.append(("跳过" if result.startswith("跳过") else "")+name)
     message=f"已处理 {len(results)} 项  ·  "+"、".join(results)
     # 联动结果保留实际分数和已领档位。不能把队列走完等同于活跃已经满分。

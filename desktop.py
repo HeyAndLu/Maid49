@@ -63,7 +63,8 @@ def note_focus_loss(ctx):
         # 手动和自动续打都先撤销旧帧及持键。真正等候和可选的前台申请只在牌局线程内进行。
         ctx._watch.pause_focus()
         return True
-    if (vars(ctx).get("auto_focus") and ctx.writable and type(ctx.game) is Game
+    if ((vars(ctx).get("auto_focus") or vars(ctx).get("story_wait") is True)
+            and ctx.writable and type(ctx.game) is Game
             and not ctx.stop.is_set() and vars(ctx).get("_watch") is not None):
         ctx._watch.pause_focus()
         return True
@@ -550,6 +551,9 @@ class Controller:
         """松键后仅切回本轮绑定的游戏，系统拒绝切换时等原窗口，F9 和运行时限始终有效。"""
         watch=self._watch
         # 离开红藤主循环时若恰好失焦，已失去本局的等待资格，不能转为通用自动抢回。
+        if vars(self).get("story_wait") is True:
+            # 独立小工具只在玩家自己切回后重建点击许可。绝不沿用切窗前的坐标或申请前台。
+            raise FocusChange()
         if not self.auto_focus or vars(self).get("vine_focus") is not None:
             latch_stop(self,"focus_lost")
             raise FocusLost(STOP_MESSAGES["focus_lost"])
@@ -835,6 +839,10 @@ class Controller:
                 or self.phase=="lesson_card" or vars(self).get("_monthly")
                 or self._watch.held.active or vars(self).get("_payment") or vars(self).get("_brewing")):
             return frame
+        # 任务内由现有控制器依次执行，读数、核账、持键和授权撤销阶段不插入小工具输入。
+        if vars(self).get("story_allowed"):
+            from devtools import story_skip
+            frame=story_skip.handle(self,frame)
         import vision
         card=vision.lesson_card(frame)
         if not card:
@@ -1060,7 +1068,11 @@ class Controller:
         """接收刚松开的客户区点击坐标，仅在已核对的菜单把可见指针移往空白处，返回是否移动成功。"""
         # 制作台的订单在左上，选料和计时槽靠右，步骤标题在左下。结算操作集中在最下方。
         # 统一落到 1920×1080 的左下偏中空隙。战斗、视角、拖动和需要悬停的界面不经过这里。
-        if self.phase not in ("coffee_select","coffee_start","coffee_intro","coffee_play","coffee_end",
+        # 主菜单底栏止于客户区 y=625。地产棋子位于 (517,588)，返回时仍在原处，
+        # 若指针留在那里会盖住“地产”第二个字。四个导航入口均在抬起后移到下方空白处。
+        menu=self.phase in ("activity_hub","estate_card","pass_menu","stage_menu") and vars(self).get("_menu_mark") is not None
+        # 地产倒计时也在原领取按钮上。只在松键后移开指针，绝不为重读补发领取。
+        if not menu and self.phase not in ("estate_claim","coffee_select","coffee_start","coffee_intro","coffee_play","coffee_end",
                               "coffee_claim","coffee_report","coffee_back","coffee_shop_exit","coffee_failure"):
             return False
         watch=self._watch
@@ -1085,9 +1097,14 @@ class Controller:
             # 避让点不能用于任何按下。下一次点击仍需从新画面取得落点和授权。
             watch.target=None
             parked=win32api.GetCursorPos()==rest
-            if parked and not vars(self).get("_parked_once"):
+            if parked and menu:
+                # 只证明本次移动成功，不能作为输入许可。城市入口仍需双帧重认标题和按钮。
+                self._menu_park=(self.phase,self.focus_epoch,self.actions,original,rest)
+            if parked and self.phase=="estate_card":
+                self.log("已移开地产入口上的鼠标，返回时重读棋盘")
+            elif parked and not vars(self).get("_parked_once"):
                 self._parked_once=True
-                self.log("鼠标已移开订单和按钮")
+                self.log("鼠标已移开菜单文字" if menu else "鼠标已移开按钮和提示")
             return parked
         except (InputPending,pywintypes.error):
             # 避让是松开后的附加动作。操作已送达，禁止沿用原输入重试路径。
@@ -1095,6 +1112,8 @@ class Controller:
 
     def click(self, x, y):
         """移动并核实目标。按下后即使发生失焦也只松手，让调用方读取一次实际结果。"""
+        # 新点击不得沿用之前某次自动停靠的坐标和前台代次。
+        self._menu_park=None
         sent=False
         try:
             with self._press(wc.VK_LBUTTON,(x,y)):
@@ -1220,6 +1239,9 @@ class Controller:
             self._outside_pointer=None
             return
         proof=self._watch.proof
+        if self.phase=="combat_tool":
+            # 小工具只跟随玩家当前的战斗，不把窗外的指针拉回游戏。
+            self._watch.interrupted()
         # 转场可能只丢一帧。始终等新画面，光标仍在动或有人按住鼠标时不跟随抢回。
         if proof and proof.kind in ("实战","奖励标记","寻找视角","俯仰回正") and proof.target is None and proof.control is None:
             old=self._outside_pointer

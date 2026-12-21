@@ -101,15 +101,15 @@ def _earlier_passbook():
 
 
 def _settled(account,earlier):
-    """结束进程前重新核账。仅完全相同的旧免费行令不拦关窗，不写回或解除任何待核记录。"""
+    """正常关窗和处理残留前核对本号及全部待核记录。只放行与本轮开始前完全相同的免费行令。"""
     ec.verify_slot(ec.AUTO,account)
     _clear(account)
     for ticket in receipts.Ledger().pending():
         if ticket.name!="passbook" or ticket!=earlier:
-            raise RuntimeError("仍有领奖或消费记录待核对，已保留后台进程")
+            raise RuntimeError("仍有领奖或消费记录待核对，未继续退出游戏")
     with closing(ec.Book(readonly=True)) as book:
         if any(reading.pending for owner,reading in book.latest() if owner==account):
-            raise RuntimeError("本号体力尚未核清，已保留后台进程")
+            raise RuntimeError("本号体力尚未核清，未继续退出游戏")
 
 
 def _finish_stuck(binding,game,handle,account,since,stop,log,earlier):
@@ -235,7 +235,7 @@ def _close(binding,game,account,stop,log,*,finish_stuck=False,earlier=None,notif
     # 和日常主体分别记录终态，退出失败时反馈能指到实际中断处，不能沿用“日常已完成”。
     with desktop.exclusive(),run_history.managed("standby_close",True,False,notify,log,stop) as (_,history):
         history.stage("exit_confirm")
-        _clear(account)
+        _settled(account,earlier)
         game_launcher.verify(binding,stop)
         game.verify(True)
         if desktop.game_pids()!={game.pid} or desktop.input_mismatch(game):
@@ -256,7 +256,8 @@ def _close(binding,game,account,stop,log,*,finish_stuck=False,earlier=None,notif
                     raise RuntimeError("检测到操作或锁屏，保留游戏窗口")
                 game.verify(True)
                 stop.wait(.04)
-            _clear(account)
+            # 倒计时内可能出现新的免费领取或本号待核余额，发出关窗请求前再查一次。
+            _settled(account,earlier)
             game.verify(True)
             if (game_launcher._idle()!=stamp or not _running(process) or desktop.game_pids()!={game.pid}
                     or not session_guard.unlocked()):
@@ -312,9 +313,8 @@ def daily(plan,settings,style,stop,log,notify,*,long=False,waiting=None,schedule
     expected=day=None
     game=binding=None
     template=plan
-    # 正常关窗与普通版本不受新开关影响。仅已授权的长期计划记录旧行令基线。
-    enabled=waiting.finish_stuck if scheduled and isinstance(waiting,Wait) else finish_stuck
-    earlier=_earlier_passbook() if long and enabled else None
+    # 长期计划即使不处理残留也会正常关窗。只有这轮启动前已有的行令可在退出时原样保留。
+    earlier=_earlier_passbook() if long else None
     if scheduled:
         if not long or not isinstance(waiting,Wait):
             raise RuntimeError("自动启动缺少已确认的计划")
@@ -382,7 +382,8 @@ def manual(waiting,key,settings,stop,log,notify,run,*,plan=None):
     last=waiting.outcome
     routine_cycle._guard(stop,last.day)
     owner=waiting.outcome.account
-    earlier=_earlier_passbook() if waiting.finish_stuck else None
+    # 如本次需要新开再关闭游戏，仅接受在手动任务预检前已经存在的那条免费行令。
+    earlier=_earlier_passbook()
     if settings.profile in ec.MANUAL:
         raise ValueError("长期等待时请使用自动账号，或按 F9 结束等待")
     # 启动检查本身可以处理月卡，必须先按这一次确认的任务收窄权限。预览、接手及

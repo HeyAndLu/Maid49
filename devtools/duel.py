@@ -187,12 +187,14 @@ def _lit_ring(hsv):
     return np.count_nonzero(counts>=14)>=14
 
 
-def ready(frame):
+def ready(frame,*,offset=(0,0)):
     """检查技能图标是否亮起。灰色冷却、数字倒数和空槽不以固定按键次数替代。"""
     # 侦探为紫环，库拉蒂为蓝环。饱和亮色必须有足够面积且带白色技能图案，排除冷却数字。
-    q=frame[939:1003,1720:1784]
-    e=frame[846:906,1834:1894]
-    hsv=cv2.cvtColor(frame[924:1019,1704:1799],cv2.COLOR_BGR2HSV)
+    # 剧情战可使用实测窄栏偏移，默认副本原有坐标不变。仅平移三个采样框，不做整帧复制。
+    x,y=offset
+    q=frame[939+y:1003+y,1720+x:1784+x]
+    e=frame[846+y:906+y,1834+x:1894+x]
+    hsv=cv2.cvtColor(frame[924+y:1019+y,1704+x:1799+x],cv2.COLOR_BGR2HSV)
     colored=(hsv[:,:,1]>100)&(hsv[:,:,2]>170)
     purple=(q[:,:,0]>160)&(q[:,:,2]>124)&(q[:,:,1]<117)
     # 过曝时只有整块白光，没有有效图标。窄亮区域不得直接降低通用白色面积门槛。

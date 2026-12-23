@@ -49,14 +49,12 @@ def stock(frame,*,strict=False):
 def cancel(ctx):
     """关闭当前精力补充预览。返回实际回到的历练页余额，绝不在关闭失败后补点。"""
     ctx.phase="refill_cancel"
-    ctx.frame()
+    vision.require_view(ctx,can_cancel,"精力补充页左侧取消",attempts=6)
     ctx.click(*CANCEL)
-    for frame in vision.samples(ctx,attempts=6,pause=.12,notify_after=4):
-        # 取消后原面板可能仍在淡出。只等已辨明的精力补充页，其他弹窗继续交给历练页遮挡检查。
-        if frame is None or ctx.task_id in ("repeat","daily_plan","energy_read") and can_cancel(frame):
-            continue
-        if (value:=energy.followup(frame)) is not None:
-            return value
+    # 取消已发，等原面板淡出后再交叉核实两帧历练余额，不补点取消或重开面板。
+    value=vision.steady_value(ctx,lambda frame:None if can_cancel(frame) else energy.followup(frame),pause=.12)
+    if value is not None:
+        return value
     raise RuntimeError("已取消补充，未读清历练页")
 
 
@@ -76,11 +74,23 @@ def read_clock(ctx,value):
     if (ctx.task_id!="energy_read" or ctx.paid or value>=energy.MAX_ENERGY or not session
             or session.profile!=ec.AUTO or not session.key or session.payment or session.plan
             or any(vars(ctx).get(k) for k in ("_payment","cost_token","_reward_quote","_sent","_committing"))
-            or any(t.name in receipts.CHARGES and t.owner in (None,session.key) for t in receipts.Ledger().pending())
+            or vars(ctx).get("ledger") and any(t.name in receipts.CHARGES for t in ctx.ledger.pending())
             or any(row.pending for _,row in session.book._readings(session.key))):
         return value,None
     # 这个按钮只有查看权限。完整核对账号后才打开，永远不走选物品、右侧确认或收费处理。
-    owner=session.verify_account(ctx)
+    frame,epoch=ctx._frame,ctx.focus_epoch
+    try:
+        owner=session.verify_account(ctx,startup=True)
+    except ec.AccountUnreadable:
+        # 还没打开补充页。只在缺字时放弃可选的时钟预览，换号、账本异常、F9 和实际输入都不由此处处理。
+        owner=None
+    if (frame is None or frame is not ctx._frame or epoch!=ctx.focus_epoch
+            or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
+        # 切换页面后既不能在别的页面点加号，也不能写回切换前的余额。
+        raise ec.ReadBalanceAgain("刷新体力时已换页，原数值作废")
+    if owner is None:
+        ctx.log("本页编号尚未读清，先更新体力，不打开补充页")
+        return value,None
     before=energy.open_refill(ctx)
     epoch=ctx.focus_epoch
     previous=None
@@ -88,30 +98,28 @@ def read_clock(ctx,value):
     cancel_ready=False
     # 实测两个时钟都在 y=696 这一行，数值框与国服行程面板相同。淡入时等新图，不重新打开预览。
     clocks=((839,681,925,710),(1066,681,1153,710))
-    # 实机淡入偶尔持续到第六帧。预留短暂起始动画，未齐时只补读一组，绝不再次点击加号。
+    # 预览中的秒数只能用相邻两帧核实。整组缺字后延迟重读，绝不重复打开或确认预览。
     ctx.wait(.20)
-    for group in range(2):
-        for frame in vision.samples(ctx,attempts=6,pause=.135,notify_after=5 if not group else 6):
-            cancel_ready=frame is not None and can_cancel(frame)
-            if not cancel_ready:
-                previous=None
-                continue
-            stamp=int(time.time())
-            pair=ec.recovery_pair(vision.words_at(frame,*clocks),before,energy.MAX_ENERGY,ec.TICK)
-            if pair and previous and 0<=previous[0]-pair[0]<=2:
-                next_at=stamp+pair[0]
-                break
-            previous=pair
-        if next_at:
+    for frame in vision.pairs(ctx,pause=.135):
+        cancel_ready=frame is not None and can_cancel(frame)
+        if not cancel_ready:
+            previous=None
+            continue
+        stamp=int(time.time())
+        pair=ec.recovery_pair(vision.words_at(frame,*clocks),before,energy.MAX_ENERGY,ec.TICK)
+        if pair and previous and 0<=previous[0]-pair[0]<=2:
+            next_at=stamp+pair[0]
             break
+        previous=pair
     # 即使数字糊了也要优先取消返回。未知提示、切窗换号和不明费用一律不得接作确认。
     if not cancel_ready:
-        raise RuntimeError("未核实精力补充页的取消键，未选择或确认补充")
+        vision.require_view(ctx,can_cancel,"精力预览取消",attempts=6)
     if not same_panel(ctx,before) or epoch!=ctx.focus_epoch:
         # 失焦时原读数作废。只要仍是本号的原预览，可按再次确认过的取消返回。
         next_at=None
-        if owner!=session.verify_account(ctx) or not can_cancel(ctx.frame()):
-            raise RuntimeError("精力预览发生变化，保留当前界面")
+        if owner!=session.verify_account(ctx):
+            raise RuntimeError("精力预览账号发生变化，保留当前界面")
+        vision.require_view(ctx,can_cancel,"精力预览取消")
     actual=cancel(ctx)
     if actual not in (before,before+1) or actual>energy.MAX_ENERGY:
         raise RuntimeError("取消预览后体力有变化，未使用体力药")
@@ -147,8 +155,10 @@ def permitted(ctx,frame):
                 and quote.count==quote.initial-used
                 and stock(frame,strict=True)==quote.count)
     # 日常沿用本次明确选择的瓶数，绝不从连刷的保留量推断手动授权。
+    count=vars(ctx).get("_daily_stock")
     return (ctx.task_id=="daily_plan" and session.plan is not None and session.completed==0 and used<session.plan.stabilizers
-            and session.plan.refill_count(ticket.before)>0 and (stock(frame) or 0)>0)
+            and session.plan.refill_count(ticket.before)>0 and type(count) is int and count>0
+            and stock(frame,strict=True)==count)
 
 
 @dataclass
@@ -245,14 +255,8 @@ def _allowed(quota,balance,keep,used,count):
 
 def _repeat_stock(ctx):
     """从控制器 ctx 取得连续两帧一致的稳定剂库存，未选紫瓶、缺字或报价不稳返回空值。"""
-    previous=None
-    # 使用与日常相同的六帧面板观察期，允许闪光经过后在原位置补读，不点击道具切换或购买。
-    for frame in vision.samples(ctx,attempts=6,pause=.13,notify_after=4):
-        count=stock(frame,strict=True) if frame is not None else None
-        if count is not None and count==previous:
-            return count
-        previous=count
-    return None
+    # 空库存也按同样的条件读两帧，不能用一帧弱读决定放弃或追加用药。
+    return vision.steady_value(ctx,lambda frame:stock(frame,strict=True),pause=.13)
 
 
 def _read_return(ctx,before,*,ticket):
@@ -274,7 +278,11 @@ def _read_return(ctx,before,*,ticket):
         if frame is None or can_cancel(frame):
             previous=None
             continue
-        value=energy.followup(frame)
+        try:
+            value=energy.followup(frame)
+        except vision.TimedOverlay:
+            previous=None
+            continue
         if value is not None and value-before in (GAIN,GAIN+1) and previous==value:
             # 两种模式都仅允许结清本号已发送的这一瓶。核对失败时不改账、不追加点击。
             if (not same_panel(ctx,before) or ctx._payment is not ticket or ticket not in ctx.ledger.pending()
@@ -326,7 +334,7 @@ def apply_repeat(ctx,quota,stock_plan,balance,completed):
         ctx._repeat_refill=_RepeatQuote(quota,keep,stock_plan.used,segment_used,stock_plan.initial,count,completed,
                                         threshold if stock_plan.threshold_mode else None,ticket)
         try:
-            ctx.frame()
+            vision.require_view(ctx,lambda current:permitted(ctx,current),"稳定剂原报价及使用凭据")
             ctx.click(*CONFIRM)
         finally:
             # 无论中断发生在按下前后，均作废当前面板的用药授权，不能清除已登记的费用凭据。
@@ -357,10 +365,7 @@ def apply(ctx,plan,balance):
             balance=cancel(ctx)
             break
         # 动画中缺字只再取新帧，不切换右侧道具，也不点击任何购买入口。
-        count=None
-        for frame in vision.samples(ctx,attempts=6,pause=.13,notify_after=4):
-            if frame is not None and (count:=stock(frame)) is not None:
-                break
+        count=_repeat_stock(ctx)
         if not count:
             balance=cancel(ctx)
             ctx.log("未发现已选中的库存稳定剂，使用现有精力")
@@ -375,7 +380,12 @@ def apply(ctx,plan,balance):
             continue
         ctx.phase="refill_confirm"
         ticket=receipts.begin(ctx,"refill",before,amount=GAIN)
-        ctx.click(*CONFIRM)
+        ctx._daily_stock=count
+        try:
+            vision.require_view(ctx,lambda current:permitted(ctx,current),"日常稳定剂原库存和用量")
+            ctx.click(*CONFIRM)
+        finally:
+            ctx._daily_stock=None
         # 成功恢复后只写最新读数，不当作已经领过一份副本奖励，不改变周常消耗进度。
         balance=_read_return(ctx,before,ticket=ticket)
         receipts.finish(ctx,ticket,balance)

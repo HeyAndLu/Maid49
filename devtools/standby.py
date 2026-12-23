@@ -1,6 +1,5 @@
 """只在本次打开助手期间保留的长期运行安排。待机不采集画面，不注册系统计划任务。"""
 from __future__ import annotations
-from contextlib import closing
 from ctypes import wintypes as wt
 import win32event
 from dataclasses import dataclass, replace
@@ -69,12 +68,12 @@ def _queued(binding,template,settings,style,outcome,*,after_manual=False,finish_
 
 
 def _clear(account):
-    """关游戏前复核同号所有未结消费。异常时保留窗口，禁止以关闭游戏代替核账。"""
+    """核对本次交接的自动账号和数据来源。只有本轮正常返回、身份明确时才允许安排关窗。"""
     if not account:
         raise RuntimeError("没有确认自动账号，保留游戏窗口")
-    ledger=receipts.Ledger()
-    ledger.bind(account)
-    ledger.require_clear(tuple(receipts.CHARGES))
+    ec.verify_slot(ec.AUTO,account)
+    from devtools import state_paths
+    state_paths.confirm_source()
 
 
 def _windows_gone(game):
@@ -92,34 +91,14 @@ def _windows_gone(game):
     return not visible and not desktop.gui.IsWindow(game.hwnd)
 
 
-def _earlier_passbook():
-    """只记住本轮开始前已有的免费行令凭据。它仍阻止再次领取，不能代替本轮新动作的回执。"""
-    now=time.time_ns()
-    before=[ticket for ticket in receipts.Ledger().pending()
-            if ticket.name=="passbook" and ticket.owner is None and ticket.stamp<now]
-    return before[0] if len(before)==1 else None
-
-
-def _settled(account,earlier):
-    """正常关窗和处理残留前核对本号及全部待核记录。只放行与本轮开始前完全相同的免费行令。"""
-    ec.verify_slot(ec.AUTO,account)
-    _clear(account)
-    for ticket in receipts.Ledger().pending():
-        if ticket.name!="passbook" or ticket!=earlier:
-            raise RuntimeError("仍有领奖或消费记录待核对，未继续退出游戏")
-    with closing(ec.Book(readonly=True)) as book:
-        if any(reading.pending for owner,reading in book.latest() if owner==account):
-            raise RuntimeError("本号体力尚未核清，未继续退出游戏")
-
-
-def _finish_stuck(binding,game,handle,account,since,stop,log,earlier):
+def _finish_stuck(binding,game,handle,account,since,stop,log):
     """窗口已连续消失两分钟才可进入。按持有的进程句柄复核原实例，最多结束一次，绝不波及启动器。"""
     game_launcher.verify(binding,stop)
     birth=session_guard.creation_time(handle)
     if (game_launcher._image(game.pid)!=(binding.client,birth) or not _windows_gone(game)
             or time.monotonic()-since<=STUCK_SECONDS or desktop.game_pids()!={game.pid}):
         raise RuntimeError("关窗后的游戏身份或画面有变化，未强制结束")
-    _settled(account,earlier)
+    _clear(account)
     # 只在最后一刻申请原游戏的结束权限，正常等待只保留不可继承的查询句柄。
     rights=desktop.wc.PROCESS_TERMINATE|desktop.wc.PROCESS_QUERY_LIMITED_INFORMATION
     target=desktop.win32api.OpenProcess(rights,False,game.pid)
@@ -129,7 +108,7 @@ def _finish_stuck(binding,game,handle,account,since,stop,log,earlier):
             raise RuntimeError("退出前核对未通过，不处理其他进程")
         # 只在玩家空闲时实施本轮已确认的动作。F9、取消任务或启动器退出均优先。
         stamp=game_launcher._idle(starting=True)
-        _settled(account,earlier)
+        _clear(account)
         if not _running(handle):
             return
         if (not _windows_gone(game) or desktop.game_pids()!={game.pid} or not session_guard.unlocked()
@@ -161,7 +140,7 @@ STUCK_SECONDS=120
 REOPEN_GAP=18
 
 
-def _wait_exit(binding,game,handle,account,stop,log,*,finish_stuck,earlier,history):
+def _wait_exit(binding,game,handle,account,stop,log,*,finish_stuck,history):
     """跟踪一次正常关窗的结果。原窗口仍在最多等九十秒，消失后另给完整的两分钟清理时间。"""
     start=time.monotonic()
     gone=sent=None
@@ -203,13 +182,13 @@ def _wait_exit(binding,game,handle,account,stop,log,*,finish_stuck,earlier,histo
                     raise RuntimeError("桌面仍在使用，保留后台游戏进程")
                 if not quiet_notice:
                     history.stage("exit_idle")
-                    log("游戏仍在后台，等桌面空闲后重新核账。F9 可取消。")
+                    log("游戏仍在后台，等桌面空闲后重新核实窗口。F9 可取消。")
                     quiet_notice=True
                 stop.wait(.3)
                 continue
             try:
                 history.stage("exit_check")
-                _finish_stuck(binding,game,handle,account,gone,stop,log,earlier)
+                _finish_stuck(binding,game,handle,account,gone,stop,log)
                 history.stage("exit_finish")
             except desktop.Stopped:
                 raise
@@ -224,20 +203,55 @@ def _wait_exit(binding,game,handle,account,stop,log,*,finish_stuck,earlier,histo
             log("游戏仍在后台清理，助手会继续等")
         elif finish_stuck and not warned and now-gone>=STUCK_SECONDS-10:
             warned=True
-            log("游戏仍未退出，10 秒后核账并处理残留。F9 可取消。")
+            log("游戏仍未退出，10 秒后核实进程并处理残留。F9 可取消。")
         stop.wait(.3)  # 外层急停事件可立即唤醒，不占用主界面或连续扫描画面。
 
 
-def _close(binding,game,account,stop,log,*,finish_stuck=False,earlier=None,notify=None):
-    """先正常关闭本轮游戏。仅本人明确勾选、原窗口消失且超过时限才允许在核账后处理残留。"""
+def _quiet_exit(game,process,account,stop,log):
+    """关窗请求发出前只等原前台游戏重新连续空闲三秒。玩家再操作就重新计时，最多等一分钟。"""
+    deadline=time.monotonic()+60
+    stamp=None
+    reported=False
+    while time.monotonic()<deadline:
+        full_daily._alive(stop)
+        game_launcher._check(stop)
+        if not session_guard.unlocked() or not _running(process):
+            raise RuntimeError("原游戏或桌面状态变化，未发出关窗请求")
+        game.verify(False)
+        info=game_launcher.input_stamp()
+        front=desktop.gui.GetForegroundWindow()==game.hwnd
+        if not info or game_launcher._busy() or not front:
+            stamp=None
+        elif info[0]!=stamp:
+            stamp=info[0]
+            due=time.monotonic()+3
+        elif time.monotonic()>=due:
+            _clear(account)
+            if desktop.game_pids()!={game.pid} or desktop.input_mismatch(game):
+                raise RuntimeError("原游戏进程或权限已变化，保留窗口")
+            latest=game_launcher.input_stamp()
+            if (latest and latest[0]==stamp and not game_launcher._busy() and session_guard.unlocked()
+                    and _running(process) and desktop.gui.GetForegroundWindow()==game.hwnd):
+                game.verify(False)
+                return
+            stamp=None
+        if not reported and time.monotonic()>deadline-56:
+            log("游戏仍在操作或切窗，等原窗口连续空闲三秒再正常关闭。按 F9 可取消。")
+            reported=True
+        stop.wait(.04)
+    raise RuntimeError("一分钟内未等到原游戏窗口连续空闲，保留游戏，未发送关闭请求")
+
+
+def _close(binding,game,account,stop,log,*,finish_stuck=False,notify=None):
+    """正常关闭本轮游戏。只有本人勾选、原窗消失并超时，才允许核验后处理残留。"""
     if type(finish_stuck) is not bool:
         raise ValueError("退出设置无效，保留游戏窗口")
     # 和日常主体分别记录终态，退出失败时反馈能指到实际中断处，不能沿用“日常已完成”。
     with desktop.exclusive(),run_history.managed("standby_close",True,False,notify,log,stop) as (_,history):
         history.stage("exit_confirm")
-        _settled(account,earlier)
+        _clear(account)
         game_launcher.verify(binding,stop)
-        game.verify(True)
+        game.verify(False)
         if desktop.game_pids()!={game.pid} or desktop.input_mismatch(game):
             raise RuntimeError("游戏窗口或权限已变，未关闭")
         # 在正常关闭前绑定原对象，等待过程中不靠同名程序或重新使用的进程号选择目标。
@@ -248,24 +262,11 @@ def _close(binding,game,account,stop,log,*,finish_stuck=False,earlier=None,notif
             if game_launcher._image(game.pid)!=(binding.client,created):
                 raise RuntimeError("游戏实例已变化，未关闭")
             log("本轮已核对，3 秒后正常关闭游戏。按 F9 可取消。")
-            stamp=game_launcher._idle()
-            finish=time.monotonic()+3
-            while time.monotonic()<finish:
-                full_daily._alive(stop)
-                if game_launcher._idle()!=stamp or not session_guard.unlocked():
-                    raise RuntimeError("检测到操作或锁屏，保留游戏窗口")
-                game.verify(True)
-                stop.wait(.04)
-            # 倒计时内可能出现新的免费领取或本号待核余额，发出关窗请求前再查一次。
-            _settled(account,earlier)
-            game.verify(True)
-            if (game_launcher._idle()!=stamp or not _running(process) or desktop.game_pids()!={game.pid}
-                    or not session_guard.unlocked()):
-                raise RuntimeError("退出条件已变化，保留游戏窗口")
+            _quiet_exit(game,process,account,stop,log)
             game_launcher._check(stop)
             desktop.gui.PostMessage(game.hwnd,desktop.wc.WM_CLOSE,0,0)
             history.stage("exit_request")
-            _wait_exit(binding,game,process,account,stop,log,finish_stuck=finish_stuck,earlier=earlier,history=history)
+            _wait_exit(binding,game,process,account,stop,log,finish_stuck=finish_stuck,history=history)
         finally:
             process.Close()
 
@@ -300,7 +301,13 @@ def _open(waiting,stop,log,*,day,manual=False,notify=None):
             raise RuntimeError("启动条件发生变化，未重复启动游戏")
         _clear(waiting.outcome.account)
     routine_cycle._guard(stop,day)
-    game=game_launcher.launch(waiting.binding,stop,log,notify=notify)
+    # 长期计划保存的是原进程证据，必须在子端给本轮重新核实引导程序，才能走与主页一致的分身启动路径。
+    binding=waiting.binding
+    if session_guard.desk is not None:
+        from devtools import desk_game
+        binding=desk_game.reopen_binding(binding,stop)
+        routine_cycle._guard(stop,day)
+    game=game_launcher.launch(binding,stop,log,notify=notify)
     full_daily._alive(stop)
     return game
 
@@ -313,8 +320,9 @@ def daily(plan,settings,style,stop,log,notify,*,long=False,waiting=None,schedule
     expected=day=None
     game=binding=None
     template=plan
-    # 长期计划即使不处理残留也会正常关窗。只有这轮启动前已有的行令可在退出时原样保留。
-    earlier=_earlier_passbook() if long else None
+    # 前台与分身都只认刚由本轮启动器核实的原窗口和文件身份，不把上一次的绑定交给待机计划。
+    if not scheduled and not waiting:
+        game=getattr(stop,"_maid49_opened",None)
     if scheduled:
         if not long or not isinstance(waiting,Wait):
             raise RuntimeError("自动启动缺少已确认的计划")
@@ -329,18 +337,19 @@ def daily(plan,settings,style,stop,log,notify,*,long=False,waiting=None,schedule
         # 更新等待中的计划时，玩家可能已手动打开游戏。无论谁启动，都必须重新实读原号。
         if waiting:
             expected=waiting.outcome.account
-        # 首次玩家必须开着游戏，从该游戏进程和签名一致的官方入口建立本次会话绑定。
+        # 首次可以从刚启动的游戏建立长期绑定。已有等待计划仍只复用原安装和同号交接。
         if waiting and not desktop.game_pids():
             game=_open(waiting,stop,log,day=authorized_day,manual=True,notify=notify)
             binding=waiting.binding
         else:
-            game=desktop.locate(restore=True,stop=stop)
-            binding=game_launcher.prepare(game,stop,log)
+            game=desktop.locate(restore=True,stop=stop,expected_game=game)
+            # 冷启动后面板进程可能已自动退出。仅将同次验证的入口交回 prepare 独立重验，不能由目录猜选。
+            chosen=getattr(stop,"_maid49_boot",None) if game==getattr(stop,"_maid49_opened",None) else None
+            binding=game_launcher.prepare(game,stop,log,chosen=chosen)
     if authorized_day!=ec.day(int(time.time())):
         raise RuntimeError("已换游戏日，停止原计划")
-    # 长期看护复用同一个停止事件，月卡去重只在原游戏日有效。跨日先核对上次凭据。
+    # 长期看护复用同一个停止事件，月卡去重只在原游戏日有效。
     if getattr(stop,"monthly_attempted",False) and getattr(stop,"monthly_day",authorized_day)<authorized_day:
-        receipts.Ledger().require_clear(("monthly",))
         stop.monthly_attempted=False
     stop._maid49_day=authorized_day
     try:
@@ -352,7 +361,7 @@ def daily(plan,settings,style,stop,log,notify,*,long=False,waiting=None,schedule
         return outcome.summary,None
     full_daily._alive(stop)
     next_run=_queued(binding,template,settings,style,outcome,finish_stuck=finish_stuck)
-    _close(binding,outcome.game,outcome.account,stop,log,finish_stuck=finish_stuck,earlier=earlier,notify=notify)
+    _close(binding,outcome.game,outcome.account,stop,log,finish_stuck=finish_stuck,notify=notify)
     return outcome.summary,next_run
 
 
@@ -375,25 +384,30 @@ def _after_case(outcome,entry):
     return replace(outcome,target=pending.reserve+pending.cap)
 
 
-def manual(waiting,key,settings,stop,log,notify,run,*,plan=None):
+def manual(waiting,key,settings,stop,log,notify,run,*,plan=None,authorized_day):
     """在本轮等待中执行一次手动任务。按 key、settings 和已确认的 plan 核对许可，返回结果与新等待。"""
+    routine_cycle._guard(stop,authorized_day)
     if not waiting:
-        return run(None),None
+        # 将原日带进冷启动预检和独立任务。只在本次执行结束后释放，不污染下一次选择。
+        stop._maid49_day=authorized_day
+        try:
+            return run(None),None
+        finally:
+            stop._maid49_day=None
     last=waiting.outcome
     routine_cycle._guard(stop,last.day)
     owner=waiting.outcome.account
-    # 如本次需要新开再关闭游戏，仅接受在手动任务预检前已经存在的那条免费行令。
-    earlier=_earlier_passbook()
     if settings.profile in ec.MANUAL:
         raise ValueError("长期等待时请使用自动账号，或按 F9 结束等待")
     # 启动检查本身可以处理月卡，必须先按这一次确认的任务收窄权限。预览、接手及
-    # 未给出确认清单的组合任务不能借用今日计划的开关。已选的免费领取也要先查旧收据。
-    kinds=receipts.topics(key,() if key=="sequence" and plan is None else plan,settings.footprints,
+    # 未给出确认清单的组合任务不能借用今日计划的开关。
+    kinds=receipts.preflight_topics(key,() if key=="sequence" and plan is None else plan,settings.footprints,
                           resume=settings.resume,refill_keep=settings.refill_keep)
     routine_cycle._clear(owner,kinds)
     fresh=None
     if not desktop.game_pids():
-        if settings.resume or key in ("single","seek","reward_reach","revive","vine_reward"):
+        from devtools import job_catalog
+        if job_catalog.needs_scene(key,settings):
             raise RuntimeError("接手任务需要原游戏画面，请先手动打开游戏")
         fresh=_open(waiting,stop,log,day=last.day,manual=True,notify=notify)
     case_entry=None
@@ -434,5 +448,5 @@ def manual(waiting,key,settings,stop,log,notify,run,*,plan=None):
     update=_queued(waiting.binding,waiting.template,waiting.settings,waiting.style,last,after_manual=True,
                    finish_stuck=waiting.finish_stuck)
     if fresh and key in ("repeat","case_run","energy_read","travel_read","coffee","fast","peak"):
-        _close(waiting.binding,expected,owner,stop,log,finish_stuck=waiting.finish_stuck,earlier=earlier,notify=notify)
+        _close(waiting.binding,expected,owner,stop,log,finish_stuck=waiting.finish_stuck,notify=notify)
     return text,update

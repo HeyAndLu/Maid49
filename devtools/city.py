@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import time
 import numpy as np
 import vision
-from devtools import activity_marks,affairs,field,panels
+from devtools import activity_marks,affairs,field,panels,menu_recovery
 
 
 # 起始页与路径分开登记，支持直接从对应的任务页接手，不能从别的页面按通用返回键。
@@ -106,10 +106,13 @@ def _menu_click(ctx,kind,action,button,data):
                 frame=duel.sample(ctx)
                 if not unchanged(frame,count):
                     return
-            vision.check_timed_panel(frame)
+            if not vision.clear_frame(frame):
+                matched=0
+                continue
             words=vision.words_at(frame,*regions)
-            valid=len(words)==len(marks) and all(s in row[-1] and .58<=q<=1
-                                                for (s,q),row in zip(words,marks))
+            valid=len(words)==len(marks) and all(
+                (s in names and q>vision.PAGE_SCORE) if row is rows[index] else vision.page_word(s,q,row[-1])
+                for (s,q),row in zip(words,marks))
             matched=matched+1 if valid else 0
             if matched==2:
                 break
@@ -131,17 +134,21 @@ def _menu_click(ctx,kind,action,button,data):
         ledger.require_clear(receipts.topics(kind))
         if count<3:
             ctx.log(f"{button.text}仍在主菜单 · 核对补点 {count}/2")
+            vision.wait_retry(ctx,count)
         # 整页识别和查账可能耗时。重新取图排除迟到的切页，空帧、失焦或未知页一律不再发原导航。
-        fresh=duel.sample(ctx)
-        if not unchanged(fresh,count):
-            return
-        vision.check_timed_panel(fresh)
-        if parked:
-            # 用最新帧重建原菜单按钮。停靠证明不能代替入口文字，也不能让鼠标移到别的格子。
-            current=activity_marks.probe(fresh,(action,))
-            if not current or current[1].text!=button.text:
+        for fresh in vision.samples(ctx,observe_only=True):
+            if not vision.clear_frame(fresh):
+                continue
+            if not unchanged(fresh,count):
                 return
-            button=current[1]
+            if parked:
+                current=activity_marks.probe(fresh,(action,))
+                if not current or current[1].text!=button.text:
+                    continue
+                button=current[1]
+            break
+        else:
+            return
         ctx.check()
         # 最后一次 check 也可能等过切窗。旧代次既不能点击，也不能让上层据此跳过本项。
         if (ctx.focus_epoch!=epoch or ctx.focus_pending.is_set() or fresh is not ctx._frame
@@ -153,6 +160,11 @@ def _menu_click(ctx,kind,action,button,data):
 
 
 def enter(ctx,kind):
+    """只重试城市入口，不把已经领取、协助或核过的其他日常放回执行队列。"""
+    return menu_recovery.route(ctx,lambda:_enter(ctx,kind))
+
+
+def _enter(ctx,kind):
     """从城市、主菜单或对应奖励页接入。已在目标页时返回同帧文字和图片，完成导航则由模块重读。"""
     if kind not in PATHS:
         raise ValueError("未知的城市日常")
@@ -189,7 +201,7 @@ def enter(ctx,kind):
             steps=steps[matches[0]:]
             break
     else:
-        raise RuntimeError("请从空闲城市、主菜单或对应日常页开始")
+        raise menu_recovery.Unreadable("请从空闲城市、主菜单或对应日常页开始")
     if candidate:
         steps=steps[steps.index(candidate[0]):]
     initial=None if candidate else (p,f)
@@ -204,9 +216,8 @@ def enter(ctx,kind):
                 or p.has("领取") and not reward):
             raise RuntimeError("请先返回空闲城市或主菜单，未进入日常")
         if reward:
-            check=ctx.frame()
-            if not vision.exploration(check) or not beacon.interaction(check):
-                raise RuntimeError("战后奖励点已变化，未打开菜单")
+            vision.require_view(ctx,lambda current:vision.exploration(current) and beacon.interaction(current),
+                                "战后交互与菜单",attempts=5)
             ctx.log("已核实战后交互，只打开主菜单，不领取副本奖励")
         # 只有打开主菜单这一步使用城市动态背景检查，后续领取不得复用这里的阶段。
         ctx.phase="menu"
@@ -258,7 +269,9 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
     """核对同一任务的连续读数。receipt 要求新发奖，heading 可给出转场中预看的标题及范围。"""
     from devtools import chores,duel
     # 保留每段 18 秒、最多 24 次完整识别的原上限。黑场和标题尚未出现的局部预读不占整页次数。
-    timeout,limit,pause=18.,24,.055
+    # 地产收益已按后冷却行可能晚于里程碑淡入，给原回执两倍观察期，不重放领取。
+    cooling=ctx.phase=="estate_claim" and accept is not None
+    timeout,limit,pause=(36.,48,.055) if cooling else (18.,24,.055)
     end=time.monotonic()+timeout
     scans=0
     fallback=0.
@@ -283,7 +296,7 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
             # 标题未出现时按原预算平均间隔复查一次整页。已读到有效结果时紧接着复核，不等下个间隔。
             probe=("已获得",(894,198,1026,274)) if receipt and not closed else heading
             if (probe and last is None and time.monotonic()<fallback
-                    and not vision.fixed_page(frame,(probe[1],)).has(probe[0])):
+                    and not vision.fixed_page(frame,(probe[1],)).only((probe[0],),probe[1])):
                 continue
             page=vision.scan(frame)
         scans+=1
@@ -296,33 +309,45 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
             continue
         if receipt:
             # 阶段奖励有时先出标题后出关闭提示。与邮件共用同一判定，残缺提示只观察，完整提示至多关闭一次。
-            state=chores._receipt(ctx,chores._View(frame,page),receipt,closed)
+            gift=chores._View(frame,chores.gift_title(frame,page))
+            state=chores._receipt(ctx,gift,receipt,closed)
             if state is not None:
                 closed=state
                 last=None
                 continue
         elif page.obtained():
             raise RuntimeError(f"已存在奖励提示，未处理{title}")
-        info=read(page,frame)
-        if info is None or receipt and not closed or accept and not accept(info):
+        try:
+            info=read(page,frame)
+        except vision.TimedOverlay:
             last=None
             continue
-        # 只有首次读页才能凭已点亮的目标提前返回。领后即使另一个按钮亮起，也须两帧确认原项变化。
+        if info is None or receipt and not closed or accept and not accept(info):
+            last=None
+            # 仅在连续未取证时分组重看。正常的双帧确认不延迟，截止前也不会盲按任何控件。
+            if scans%4==0 and scans//4<=vision.MAX_RETRIES:
+                vision.wait_retry(ctx,scans//4,deadline=end)
+            continue
+        # 首次读页也要双帧一致，不能让一条提前亮起的按钮漏掉同页其他可领项。
         # 协助重派只比较右上角的席位数，左侧普通收益就绪不会让它提前通过。
         signature=info.occupied if stable_slots else info.signature()
-        immediate=(not stable_slots and not receipt and accept is None
-                   and (getattr(info,"ready",False) or getattr(info,"assist",False)))
         ctx.check()
-        if (immediate or last is not None and signature==last) and time.monotonic()<end:
+        if (last is not None and signature==last and time.monotonic()<end
+                and epoch==ctx.focus_epoch==ctx.frame_epoch and frame is ctx._frame):
             return View(page,frame,info)
         last=signature
+    if not receipt and accept is None and not stable_slots:
+        raise menu_recovery.Unreadable(f"{title}页面没有连续核实，未重复操作")
     raise RuntimeError(f"{title}页面或回执没有连续核实，未重复操作")
 
 
 def verify(ctx,view,label,read):
     """在操作前复用业务识别的当前帧，输入层统一核对落点图案，不再读第三次整页。"""
     ctx.check()
-    if label is not None and view.frame is vars(ctx).get("_frame") and ctx.frame_epoch==ctx.focus_epoch:
+    # 写入本号周常或重新核号可能耗去旧图的大部分有效期。预留临按复核时间，慢帧先在原处重读。
+    from devtools import screen_guard
+    if (label is not None and view.frame is vars(ctx).get("_frame") and ctx.frame_epoch==ctx.focus_epoch
+            and time.monotonic()-ctx.last_frame<screen_guard.MAX_AGE/2):
         return view
     # 其他步骤可能已刷新画面。缺字或黑帧只在原位补读，明确变化、其他弹窗、急停都不能重试。
     if label is not None:
@@ -338,5 +363,6 @@ def verify(ctx,view,label,read):
                 continue
             if value.signature()==view.info.signature():
                 return View(page,frame,value)
-            break
+            # 明确的弹窗由上方和业务 read 拦截，读数变化时只重取原目标，绝不改用新卡或新报价。
+            continue
     raise RuntimeError("未读清日常目标，未操作")

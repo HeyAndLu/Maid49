@@ -1,19 +1,47 @@
 """助手的桌面主题。所有图形均在本机按尺寸绘制，不读取游戏画面或写入文件。"""
+import hashlib
+from io import BytesIO
 import math
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-# 背景与正文采用暖灰、墨紫和暖白。莓红标记主动操作，危险色只用于警告和停止。
-BG, PAPER, INK, DIM = "#f6f5f6", "#ffffff", "#292632", "#706c79"
-ROSE, LIGHT, NAVY, RED = "#a83f57", "#f9edf0", "#272531", "#ad3031"
-EDGE, QUIET, PORCELAIN = "#e8e5e9", "#f5f4f6", "#fff5ee"
-GOLD, DARK_TEXT, SELECTED = "#ffd8b4", "#d6d3df", "#50404e"
+# 阿芙的黑领、红结、象牙白缎带和铜扣。正文深色，暗红只用于明确的警告与停止。
+BG, PAPER, INK, DIM = "#f6f3f1", "#fffefd", "#282532", "#6c6371"
+ROSE, LIGHT, NAVY, RED = "#a43e52", "#fbece9", "#24232f", "#a82429"
+EDGE, QUIET, PORCELAIN = "#ebe2dd", "#f7f3f1", "#fff5ee"
+GOLD, DARK_TEXT, SELECTED = "#ffdbad", "#e1dce5", "#513645"
 MINT, GREEN = "#e6f4ee", "#25694f"
 FONT = "Microsoft YaHei UI"
 # 四倍采样只用于很小的界面元素，让 1 到 2 像素的笔画和斜角在 Windows 上保持平滑。
 _SCALE = 4
+
+
+def original_avatar(root):
+    """绑定主窗口 root 的 49 图标，返回同文件里的 48 像素侧栏头像。缺件时仅保留文字。"""
+    # 只读同包生成的 49 图标。直接运行源码时不需要生成文件。
+    path=Path(__file__).resolve().parent.parent/"assets"/"maid49.ico"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw=stream.read(406134+1)  # 多读一个字节，拒绝附加内容。
+        if hashlib.sha256(raw).hexdigest()!="e6aeb4a1511904f1c9ac62805398ecc0170154b468244d55e844f6e558926795":
+            return None
+        # 取图标内嵌的 48×48 层，不裁切、重绘或缩放其余尺寸。
+        with Image.open(BytesIO(raw)) as icon:
+            avatar=ImageTk.PhotoImage(icon.ico.getimage((48,48)),master=root)
+        try:
+            root.iconbitmap(str(path))
+            root.iconbitmap(default=str(path))
+        except tk.TclError:
+            # 个别系统不支持默认子窗口图标时，仍保留左上角的原始头像。
+            pass
+        return avatar
+    except (OSError,ValueError,tk.TclError):
+        return None
 
 
 def _photo(root, art, width, height):

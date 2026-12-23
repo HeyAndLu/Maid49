@@ -2,6 +2,7 @@
 import os
 import re
 import threading
+import time
 import weakref
 from pathlib import Path
 from dataclasses import dataclass
@@ -62,6 +63,57 @@ class Label:
         """按钮两帧允许八像素轻微漂移，文字必须相同。"""
         return bool(other and self.text == other.text and abs(self.x-other.x) <= 8 and abs(self.y-other.y) <= 8)
 
+# 普通页面只在原调用指定的区域辨字。阈值来自玩家的 60 分要求，OCR 提供的是 0～1 的小数。
+# 白名单不含领取、开始、消费、验证、角色、难度及任何数字。短页名只接受原文。
+PAGE_SCORE=.60
+PAGE_WORDS=frozenset((
+    "待办事项","城中动向","城中大事","阶段计划","侦探行令","线索板","城中漫游","历练","作战范式","假想实验",
+    "图像","图像质量","显示模式","分辨率","行装整顿","日常筹备","功能轮盘","万能事务","内幕交换","知名度",
+    "皇家骑术竞技赛","侦破高危人员","相关活动地点","奖励预览","咖啡工坊","日常营业","峰值营业",
+    "历史最高营收额","营业奖励","红藤秘弈","红藤秘奔","秘密交易","红藤漫游","关卡选择","常规回合数",
+    "竞秘奖励","首通奖励","白银之城","行录","纪事","当日纪事","本周纪事","本期纪事",
+    "希尔伯特旅馆","潜质探索","手法积累","重案回顾","操作模式","操作模式选择","战斗","设置",
+    "雀鸟邮政","邮件箱","收件箱","邮箱","邮件","已完成阶段事项","城市地产","计划阶段","里程碑","可获得奖励",
+    "咖啡工坊规则说明","特殊小游戏","入门指南","基础配料选择","牛奶打发","精确火候","火候控制",
+    "选择咖啡豆","添加咖啡豆","选择配料","添加配料","选择调料","咖啡加热","控制火候","加热咖啡",
+    "制作奶泡","打奶泡","咖啡拉花","桌边服务","常用牌型","出牌次数","回合开始","对手得分","最高传闻价值"))
+# 同一活动在国服整页与窄框中分别读作弈和奔。仅合并这两个标题，不合并相邻选项。
+_VINE_TITLES=frozenset(("红藤秘弈","红藤秘奔"))
+
+
+def _similar_title(text,name):
+    """输入原始文字和单个普通页名，判断是否仅差一个汉字。三字以下不猜，数字与标点不容错。"""
+    if (name not in PAGE_WORDS or len(name)<3 or abs(len(text)-len(name))>1
+            or not re.fullmatch(r"[一-鿿]+",text) or text in PAGE_WORDS):
+        return False
+    # 字数相同仅接受一字误识。长短相差一字时，删去多出的那一字后必须完全一致。
+    if len(text)==len(name):
+        return sum(a!=b for a,b in zip(text,name))==1
+    long,short=(text,name) if len(text)>len(name) else (name,text)
+    return any(long[:i]+long[i+1:]==short for i in range(len(long)))
+
+
+def page_word(text,score,names):
+    """根据一条局部实读、分数和允许的页面标题，返回唯一页名或空。普通页名以外仍须完整匹配。"""
+    if not PAGE_SCORE<score<=1:
+        return None
+    if text in names:
+        return text if text in PAGE_WORDS or score>=.65 else None
+    # 同字出现在确认、购买或登录指令中时不能靠删字变成一个导航目标。
+    if any(mark in text for mark in ("领取","消耗","支付","确认","取消","登录","购买","删除","放弃","验证","退出","重试",
+                                    "解锁","兑换","充值","扣除","补充","花费","付费","重置","密码","是否","已获得")):
+        return None
+    hits={name for name in names if _similar_title(text,name)}
+    if hits==_VINE_TITLES:
+        return "红藤秘弈"
+    return next(iter(hits)) if len(hits)==1 else None
+
+
+def tab_word(label,names):
+    """标签左边偶有分隔线或图标。只去除开头的装饰字符，不截去动作、风险文字或数字。"""
+    raw=label.text.lstrip("·•◇◆|丨★☆-—_")
+    return page_word(raw,label.confidence,names)
+
 
 # 每个工作线程仅保留最近一次整页识别。使用弱引用，不延长图片寿命，也不缓存个人区域。
 _latest=threading.local()
@@ -71,6 +123,9 @@ def words_at(frame, *boxes):
     """按 1080p 客户区的矩形批量读字，按输入顺序返回文字和分数，不检测全屏文字位置。"""
     # 小块文字直接送入识别器，跳过整幅画面的文本检测、方向分类和分行。
     values,_=reader().text_recognizer([frame[y:b,x:r] for x,y,r,b in boxes])
+    # 批量结果缺行时无法证明漏的是哪一格。整组按未读清返回，避免错位套价或拆包异常中断观察。
+    if values is None or len(values)!=len(boxes):
+        return [("",0.) for _ in boxes]
     return [(re.sub(r"\s+","",s).replace("／","/"),float(q)) for s,q in values]
 
 
@@ -170,26 +225,137 @@ def dark_frame(error):
     return type(error) is RuntimeError and str(error) in ("截图为空或过暗", "截图为空或过暗，未执行操作")
 
 
-def samples(ctx,*,attempts=3,pause=.085,initial=None,notify_after=1):
-    """在当前任务时限内给出有限次只读观察。暗场返回空值打断连续计数，其他异常立刻向上传递。"""
-    # 普通动画约两三帧，缺字最多三次；需要两帧连续一致的导航预留三对候选。绝不回调业务动作。
-    if type(attempts) is not int or not 1<=attempts<=6 or not 0<=pause<=.3:
+def observe(ctx):
+    """原阶段仅取一帧，不插入教学、剧情或月卡动作。暗场返回空，供外层中断连续计数而不重复操作。"""
+    try:
+        return ctx._fresh_frame(observe_only=True)
+    except RuntimeError as error:
+        if not dark_frame(error):
+            raise
+        return None
+
+
+# 玩家指定首个重试立即进行，之后每轮多等一秒。五次重试共等待 0+1+2+3+4 秒，不含识别用时。
+# 一次完整判定中的双帧比对、定时战斗和持键观察继续沿用各自的采样间隔，不能按秒延迟松键。
+MAX_RETRIES=5
+
+
+def wait_retry(ctx,number,*,deadline=None):
+    """为第 number 次重试等待，不执行动作。超出次数或给定阶段截止时间返回假，急停和任务时限照常上抛。"""
+    ctx.check()
+    if type(number) is not int or not 1<=number<=MAX_RETRIES:
+        return False
+    seconds=number-1
+    if deadline is not None and time.monotonic()+seconds>=deadline:
+        return False
+    if seconds:
+        # 控制器会在等待中持续检查停止、原窗口和前台。无论是否需要等待，返回后都要重新取证。
+        ctx.log(f"重试等待 · 第 {number} 次，等 {seconds} 秒后重读")
+        ctx.wait(seconds)
+    ctx.check()
+    return deadline is None or time.monotonic()<deadline
+
+
+def samples(ctx,*,attempts=MAX_RETRIES+1,pause=None,initial=None,notify_after=1,observe_only=False,deadline=None):
+    """按初读加重试产生画面。显式 pause 只用于连续帧采样，observe_only 禁止补读时插入其他动作。"""
+    if (type(attempts) is not int or not 1<=attempts<=MAX_RETRIES+1
+            or pause is not None and not 0<=pause<=.3):
         raise ValueError("识别观察次数或等待超出范围")
     for index in range(attempts):
         ctx.check()
+        if deadline is not None and time.monotonic()>=deadline:
+            return
         if index==notify_after:
             ctx.log("画面尚未稳定，正在重新识别，未重复操作")
-        if index:
+        if index and pause is None:
+            if not wait_retry(ctx,index,deadline=deadline):
+                return
+        elif index:
+            if deadline is not None and time.monotonic()+pause>=deadline:
+                return
             ctx.wait(pause)
             ctx.check()
         try:
-            frame=initial if not index and initial is not None else ctx.frame()
+            frame=initial if not index and initial is not None else (
+                ctx._fresh_frame(observe_only=True) if observe_only else ctx.frame())
         except RuntimeError as error:
             if not dark_frame(error):
                 raise
             frame=None
         ctx.check()
+        if deadline is not None and time.monotonic()>=deadline:
+            return
         yield frame
+
+
+def pairs(ctx,*,initial=None,pause=.10,deadline=None):
+    """成组读取相邻双帧。空值分开不同组，单帧跨焦点、跨阶段或跨动作不可拼成成功。"""
+    phase,sent=ctx.phase,ctx.delivered
+    for number in range(MAX_RETRIES+1):
+        if number:
+            yield None
+            if not wait_retry(ctx,number,deadline=deadline):
+                return
+        epoch=ctx.focus_epoch
+        for frame in samples(ctx,attempts=2,pause=pause,initial=None if number else initial,
+                             notify_after=2,observe_only=True,deadline=deadline):
+            if ctx.phase!=phase or ctx.delivered!=sent:
+                raise FrameChanged("双帧核实期间原步骤已变化")
+            if (frame is None or frame is not ctx._frame or ctx.frame_epoch!=epoch
+                    or ctx.focus_epoch!=epoch or ctx.focus_pending.is_set()):
+                break
+            yield frame
+
+
+def steady_value(ctx,read,*,initial=None,pause=.10):
+    """用只读函数 read 核实相邻两帧的同一标量，返回一致的值或空。零是有效值，不能当作缺字。"""
+    # 组内短间隔确认，整组失败后才按秒退避。任一帧缺失或切窗都作废这一组，不跨轮拼接。
+    phase,sent=ctx.phase,ctx.delivered
+    for number in range(MAX_RETRIES+1):
+        if number and not wait_retry(ctx,number):
+            break
+        previous=None
+        epoch=ctx.focus_epoch
+        for frame in samples(ctx,attempts=2,pause=pause,initial=initial if not number else None,
+                             notify_after=2,observe_only=True):
+            if (frame is None or frame is not ctx._frame or ctx.frame_epoch!=epoch
+                    or ctx.focus_epoch!=epoch or ctx.focus_pending.is_set()):
+                break
+            try:
+                value=read(frame)
+            except TimedOverlay:
+                break
+            ctx.check()
+            if ctx.phase!=phase or ctx.delivered!=sent:
+                raise FrameChanged("复核读数时原步骤已经变化，未沿用旧值")
+            if (value is None or ctx.focus_epoch!=epoch or frame is not ctx._frame
+                    or ctx.focus_pending.is_set()):
+                break
+            if previous is not None and previous==value:
+                return value
+            previous=value
+    return None
+
+
+def require_view(ctx,accept,title,*,initial=None,attempts=MAX_RETRIES+1,pause=None):
+    """对已经选定的步骤做有限次只读复核。accept 只认同帧目标，返回命中帧，不代发动作。"""
+    phase,epoch,delivered=ctx.phase,ctx.focus_epoch,ctx.delivered
+    for frame in samples(ctx,attempts=attempts,pause=pause,initial=initial,notify_after=2,observe_only=True):
+        if phase!=ctx.phase or epoch!=ctx.focus_epoch or delivered!=ctx.delivered:
+            raise FrameChanged(title+"期间窗口或步骤变化，未复用旧画面")
+        if frame is None or frame is not ctx._frame or ctx.frame_epoch!=epoch:
+            continue
+        try:
+            if not accept(frame):
+                continue
+        except TimedOverlay:
+            # 只有没有文字依据的几何轮廓允许在原处重读。真实弹窗、账号和费用异常必须直接传递。
+            continue
+        ctx.check()
+        if (ctx.focus_epoch==epoch and frame is ctx._frame and phase==ctx.phase
+                and delivered==ctx.delivered and not ctx.focus_pending.is_set()):
+            return frame
+    raise FrameChanged(f"{title} · 连续 {attempts} 次未核实同一目标，未重复操作")
 
 
 @task_timing.measure("scan")
@@ -255,6 +421,10 @@ def sections(frame,boxes,base=None):
 
 class ResourcePrompt(RuntimeError):
     """界面含资源、账号或确认信息。与超时、急停、窗口变化、识别故障区分。"""
+
+
+class TimedOverlay(ResourcePrompt):
+    """只说明实时画面的中央有疑似面板轮廓。尚未取到文字证据时，允许战斗停手观察新帧。"""
 
 
 class ManualNotice(ResourcePrompt):
@@ -325,7 +495,18 @@ def check_timed_panel(frame):
     # 合成用例覆盖 455×351 的小框和与已见断线窗口相近的 820×465 框，保留外侧的计时与仪表。
     if (edges(frame[180:901:3,810:1110:3],20)
             and edges(frame[480:600:3,360:1561:3].transpose(1,0,2),50)):
-        raise ResourcePrompt("计时画面出现中央弹窗，已停止输入")
+        raise TimedOverlay("计时画面出现中央弹窗，已停止输入")
+
+
+def clear_frame(frame):
+    """只在有重取机会的观察循环中排除空帧或暂时的中央轮廓，返回真仍须核对原页面及目标。"""
+    if frame is None:
+        return False
+    try:
+        check_timed_panel(frame)
+    except TimedOverlay:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -342,6 +523,32 @@ class Page:
         """检查页面中是否至少存在一个目标关键词。"""
         return any(word in self.text for word in words)
 
+    def battle_objective(self):
+        """判定“击败”是否为战斗目标。仅排除已核实的探索页任务说明，不修改原始文字或其他风险词。"""
+        hits=[t for t in self.labels if "击败" in t.text]
+        if not hits:
+            return False
+        # 国服 1080p 的任务标题中心约 y=256，第二行约 y=296。战斗目标另含计数或单独以“击败”起头。
+        # 只有同帧室外快捷栏、独立标题和唯一说明行都存在时，才将行内动词判为追踪文字。
+        if (len(hits)!=1 or not self.world() or self.indoors() or self.has("击败所有敌人","战斗中","挑战中","暂停","重新挑战")
+                or not any(90<=t.x<=325 and 238<=t.y<=272 and t.confidence>=.60
+                           and "击败" not in t.text and len(t.text)>=3 for t in self.labels)):
+            return True
+        line=hits[0]
+        return not (112<=line.x<=415 and 281<=line.y<=319 and line.confidence>=.65
+                    and re.fullmatch(r"[^,，。！？:：/0-9]{3,18}[，,]击败[^,，。！？:：/0-9]{2,15}",line.text))
+
+    def heading(self,*names,region=None):
+        """有限页名提示，供确认应当补读哪个版面。原文、否决条件和动作名称仍通过 has、exact 检查。"""
+        left,top,right,bottom=region or (0,0,1919,1079)
+        return any(left<=t.x<=right and top<=t.y<=bottom and page_word(t.text,t.confidence,names)
+                   for t in self.labels)
+
+    def exact(self,names,region):
+        """必须原文和位置同时唯一的静态豁免、开关或敏感控件。不会因普通标题词表变化自动放宽。"""
+        matches=self.buttons(names,region)
+        return matches[0] if len(matches)==1 else None
+
     def buttons(self, names, region):
         """在指定矩形内返回完整同名、高置信的候选按钮，按从上到下排序。"""
         left, top, right, bottom = region
@@ -350,9 +557,22 @@ class Page:
                       key=lambda item: (item.y, item.x))
 
     def only(self, names, region):
-        """一个位置只能有一个确定目标，重名时返回空。"""
-        matches = self.buttons(names, region)
-        return matches[0] if len(matches) == 1 else None
+        """返回指定位置的唯一标签。只有列明的普通页面使用模糊识别，按钮、数值和风险词仍按原文检查。"""
+        if not any(name in PAGE_WORDS for name in names):
+            return self.exact(names,region)
+        # 不改写原始页，风险词、准确数值和后续复查仍能看到每一行原文。保留实际中心和原始分数。
+        left,top,right,bottom=region
+        found=None
+        for item in self.labels:
+            if not (left<=item.x<=right and top<=item.y<=bottom):
+                continue
+            name=page_word(item.text,item.confidence,names)
+            if name is None:
+                continue
+            if found is not None:
+                return None
+            found=item if name==item.text else Label(name,item.x,item.y,item.confidence)
+        return found
 
     def at_start(self):
         """用国服 1.0.0.31 开始页右侧菜单确定起始画面，兼容闪烁的英文开始提示。"""
@@ -440,13 +660,20 @@ class Page:
 
     def indoors(self):
         """核实室内探索七个快捷键。实机在咖啡机前没有跳跃和骑马，“缓行”也可能切为“奔跑”。"""
-        rows=((("Alt",),1838,104),(("抓取",),1826,911),(("观察",),1826,952),
-              # 贴右侧的 Ctrl 在实机整页会丢最后一个竖笔，其余六个锚点仍须完全一致。
-              (("奔跑","缓行"),1796,996),(("Ctrl","Ctr","Ctr]"),1844,996),
-              (("功能轮盘",),1778,1037),(("Tab",),1844,1037))
-        # 与 exploration 的只读锚点一致。实机“观察”偶降至 0.64，不作为点击或领取的目标。
-        return all(sum(t.text in words and t.confidence>=.59 and abs(t.x-x)<=20 and abs(t.y-y)<=14
-                       for t in self.labels)==1 for words,x,y in rows)
+        # 1080p 右侧快捷键固定在四行。识别器有时将文字和键帽合成一个框，合并时仍要求整行完全相同。
+        def single(words,x,y):
+            """按原实机中心及 20×14 像素容差查唯一标签，低于探索锚点阈值的字不作依据。"""
+            return sum(t.text in words and t.confidence>=.59 and abs(t.x-x)<=20 and abs(t.y-y)<=14
+                       for t in self.labels)==1
+        # 保留右上 Alt 与抓取、观察，不能只凭右下的两个通用键帽确认室内。
+        if not (single(("Alt",),1838,104) and single(("抓取",),1826,911) and single(("观察",),1826,952)):
+            return False
+        # Ctrl 末笔在屏幕右侧偶尔被截断。两组分行和合行独立核对，任一组缺失即等待新帧。
+        movement=(single(("奔跑","缓行"),1796,996) and single(("Ctrl","Ctr","Ctr]"),1844,996)
+                  or single(("奔跑Ctrl","缓行Ctrl"),1820,996))
+        wheel=(single(("功能轮盘",),1778,1037) and single(("Tab",),1844,1037)
+               or single(("功能轮盘Tab",),1810,1037))
+        return movement and wheel
 
     def main_menu(self):
         """只认上下两行的主菜单特征，不依赖远端的线索板是否同时显示。"""
@@ -477,7 +704,8 @@ class Page:
                        ("领取","可领取","领取足迹","前往","进行中","已完成") or
                        350<=t.x<=435 and t.text.strip(".。") in ("20","40","60","80","100") or
                        480<=t.x<980 and "进度" in t.text) for t in self.labels)
-        return self.has("城中漫游") and self.has("足迹", "漫游任务", "登录游戏", "当日步数", "累计获得")
+        return (self.has("城中漫游") or self.heading("城中漫游",region=(65,66,245,125))) and self.has(
+            "足迹", "漫游任务", "登录游戏", "当日步数", "累计获得")
 
     def local_mail(self):
         """只识别收件箱本身。右侧单封邮件会在“领取”和“删除”间切换，不参与批量操作。"""
@@ -488,7 +716,7 @@ class Page:
 
     def mail(self):
         """标题须独立出现于左侧，正文里提到邮箱或附件不能作为页面依据。"""
-        return self.local_mail() or bool(self.buttons(("雀鸟邮政", "邮件箱", "邮箱", "收件箱"), (20, 15, 800, 430))
+        return self.local_mail() or bool(self.only(("雀鸟邮政", "邮件箱", "邮箱", "收件箱"), (20, 15, 480, 130))
                     and self.has("附件", "一键领取", "全部领取", "暂无邮件", "暂无可领取"))
 
     def vine(self):
@@ -610,11 +838,13 @@ class FrameChanged(RuntimeError):
     """两帧按钮不同且尚未输入。仅允许无消耗的导航调用方重新识别整页。"""
 
 
-def unchanged(ctx, frame, button):
-    """在原位看文字或图标轮廓。亮度变化不算换页，遮字时短暂等待另一帧。"""
+def unchanged(ctx,frame,button,*,accept=None,progressive=False):
+    """只确认同一按钮。普通独立步骤按秒补读，外层已有观察循环或要求相邻帧时只取一组短帧。"""
     x,y=button.x,button.y
     box=(max(0,x-72),max(0,y-24),min(1920,x+73),min(1080,y+25))
-    for fresh in samples(ctx,attempts=3,pause=.06,notify_after=2):
-        if fresh is not None and same_feature(frame,fresh,box,.48):
-            return fresh
-    raise FrameChanged("原位置没有找到同一按钮，未点击")
+    def same(fresh):
+        """同一帧先比按钮轮廓，再核对该业务的附加证据。"""
+        return bool(same_feature(frame,fresh,box,.48) and (accept is None or accept(fresh)))
+    if progressive:
+        return require_view(ctx,same,"原位置的同一按钮")
+    return require_view(ctx,same,"原位置的同一按钮",attempts=3,pause=.06)

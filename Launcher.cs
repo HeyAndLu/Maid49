@@ -8,10 +8,10 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("女仆协会四十九号女仆阿芙为您服务 · 免费测试版 · 无需激活码")]
 [assembly: AssemblyCompany("老夫不善言辞 · HeyAndLu")]
 [assembly: AssemblyCopyright("49号女仆 · 免费测试版 · github.com/HeyAndLu/Maid49")]
-[assembly: AssemblyInformationalVersion("0.8.0-beta.6")]
+[assembly: AssemblyInformationalVersion("0.8.0-beta.7")]
 [assembly: AssemblyProduct("49号女仆")]
-[assembly: AssemblyVersion("0.8.0.6")]
-[assembly: AssemblyFileVersion("0.8.0.6")]
+[assembly: AssemblyVersion("0.8.0.7")]
+[assembly: AssemblyFileVersion("0.8.0.7")]
 
 // 仅以固定路径运行随包解释器。启动器不联网、不提权、不转发用户提供的游戏指令。
 internal static class Launcher
@@ -19,12 +19,18 @@ internal static class Launcher
     // 与 devtools/runtime_check.py 同步。此退出码表示已向玩家显示具体的组件修复说明。
     private const int RuntimeNoticeShown = 78;
 
-    // 公开入口只接受空参数。成功启动后将助手退出码原样返回给系统。
+    // 普通入口仍使用空参数。可选的固定快捷操作只管理本机分身，不能指定任务、坐标、文件或账号。
     [STAThread]
     private static int Main(string[] args)
     {
-        // 拒绝带参数的快捷方式，按命令行用法错误返回 2，避免触发任何隐藏任务。
-        if (args.Length != 0) return 2;
+        if (args.Length>1) return 2;
+        string action=args.Length==0 ? "" : args[0];
+        if (action!="" && action!="--background" && action!="--resume-background" &&
+            action!="--view-background" && action!="--park-background" &&
+            action!="--stop-background" && action!="--exit-background" &&
+            action!="--check-background" && action!="--resume-inspect" &&
+            action!="--inspect-background" && action!="--close-background" &&
+            action!="--login-background") return 2;
         string root = AppDomain.CurrentDomain.BaseDirectory;
         try
         {
@@ -36,6 +42,8 @@ internal static class Launcher
             app.UseShellExecute = false;
             app.WorkingDirectory = code;
             app.CreateNoWindow = true;
+            // 始终覆盖进程环境中的同名项，手动打开或子端投递的空参数绝不能继承旧请求。
+            app.EnvironmentVariables["MAID49_DESK_ACTION"]=action;
 
             // 向助手传递启动器进程号。启动器意外退出时停止任务，保留独立的松键进程。
             using (Process parent = Process.GetCurrentProcess())

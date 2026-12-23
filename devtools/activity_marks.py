@@ -61,13 +61,23 @@ def probe(frame,actions):
         if any(image.std()<23 for image in parts):
             continue
         result,_=vision.reader().text_recognizer(parts)
-        floor=.58 if action in FIXED else .65
-        if len(result)!=len(rows) or any(raw.strip() not in row[-1] or not floor<=q<=1
-                                        for (raw,q),row in zip(result,rows)):
+        if len(result)!=len(rows):
+            continue
+        # 仅放宽普通标题。固定导航还要核对另一处锚点，按键、交互和移动仍用本身的完整标识。
+        words=[]
+        for i,((raw,score),row) in enumerate(zip(result,rows)):
+            word=raw.strip()
+            if action in FIXED and (i!=index or word in row[-1]):
+                word=vision.page_word(word,score,row[-1])
+                if word is None and raw.strip() in row[-1] and vision.PAGE_SCORE<score<=1:
+                    word=raw.strip()
+            elif word not in row[-1] or not .65<=score<=1:
+                word=None
+            words.append(word)
+        if not all(words):
             continue
         x,y=rows[index][:2]
-        text,confidence=result[index]
-        hits.append((action,vision.Label(text.strip(),x,y,float(confidence))))
+        hits.append((action,vision.Label(words[index],x,y,float(result[index][1]))))
     return hits[0] if len(hits)==1 else None
 
 
@@ -90,8 +100,9 @@ def hub(frame):
     if frame is None or frame.shape[:2]!=(1080,1920):
         return False
     vision.check_timed_panel(frame)
-    # 底部的等级会变，故只取前三个棋子及棋盘标题。原菜单阈值为 0.58，不能省略中央目标。
+    # 四个固定标志相互印证。中央目标仍须完整出现，其他普通标题允许一个汉字的差异。
     fields=HUB[:4]
     rows=vision.words_at(frame,*[(x-w,y-h,x+w,y+h) for x,y,w,h,_ in fields])
-    return len(rows)==len(fields) and all(word in entry[-1] and .58<=q<=1
-                                          for entry,(word,q) in zip(fields,rows))
+    return len(rows)==len(fields) and all(
+        word in entry[-1] and vision.PAGE_SCORE<q<=1 or i!=1 and vision.page_word(word,q,entry[-1])
+        for i,(entry,(word,q)) in enumerate(zip(fields,rows)))

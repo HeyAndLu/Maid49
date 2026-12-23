@@ -171,7 +171,7 @@ class Assistant:
         """建立共享运行栏、任务页和唯一的工作线程信箱，不在启动时发送操作。"""
         self.root = root
         self.offline=not probe
-        root.title("49号女仆  ·  白银之城  ·  "+version_info.TAG)
+        root.title("49号女仆  ·  "+version_info.TAG)
         root.configure(bg=BG)
         self.messages = queue.Queue()
         self.stop = threading.Event()
@@ -206,6 +206,8 @@ class Assistant:
         self.prioritize=tk.BooleanVar(root,False)
         self.case_style=tk.StringVar(root,tasks.profiles.FAST)
         self._last_run_activity=None
+        self._had_skips=False
+        self._notice_missing=False
         self.gear_var = tk.StringVar(root, tasks.gear.OPTIONS[0])
         self.method_var = tk.StringVar(root, tasks.panels.HERO)
         self.material_var = tk.StringVar(root, tasks.material_cards.OPTIONS[0])
@@ -284,12 +286,13 @@ class Assistant:
         else:
             self.window.configure(text="离线检查")
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<F9>", lambda _: self.cancel())
+        # 主界面快捷键只管当前桌面。分身独立接收按键，只有显式点击停止才发送跨窗口请求。
+        root.bind("<F9>", self._local_f9)
         root.bind("<MouseWheel>", self._wheel, add="+")
         root.bind("<Configure>",self._root_resized,add="+")
         self._schedule("messages",60,self.pump)
         # 首屏就绪才启动一次公开发行检查，不与游戏窗口探测或任务回执共用信箱。
-        if not self.offline:
+        if not self.offline and session_guard.desk is None:
             self._schedule("release_start",240,self.updates.startup)
         root.update_idletasks()
 
@@ -328,6 +331,8 @@ class Assistant:
         self.stop.set()
         if hasattr(self,"tools"):
             self.tools.cancel()
+        if hasattr(self,"desk"):
+            self.desk.teardown()
         for token in self.timers.values():
             if isinstance(token,str):
                 self.root.after_cancel(token)
@@ -345,12 +350,17 @@ class Assistant:
         side.pack_propagate(False)
         self.brand=brand=tk.Frame(side,bg=NAVY)
         brand.pack(fill="x",padx=14,pady=(23,15))
+        # 按原版用同一份多尺寸图标显示侧栏和窗口头像，给文字留出原来的间距。
+        self.avatar=theme.original_avatar(self.root)
+        if self.avatar is not None:
+            self.side_avatar=tk.Label(brand,image=self.avatar,bg=NAVY,bd=0)
+            self.side_avatar.pack(side="left",padx=(0,9))
         wordmark=tk.Frame(brand,bg=NAVY)
         wordmark.pack(side="left",fill="x",expand=True)
         label(wordmark,"49号女仆",13,PAPER,True).pack(anchor="w")
-        self.version=label(wordmark,"免费 · 无需激活",9,"#8adacc")
+        # 版本随头像显示。侧栏收窄到 165 像素时，底部留给分身内 F9 提示，避免两者相互遮挡。
+        self.version=label(wordmark,version_info.TAG,8,"#8adacc")
         self.version.pack(anchor="w")
-        label(wordmark,"反馈 QQ 群  809778002",9,"#ddd8e8").pack(anchor="w")
         tk.Frame(side,bg="#423e4c",height=1).pack(fill="x",padx=16)
         bottom=tk.Frame(side,bg=NAVY)
         bottom.pack(side="bottom",fill="x",pady=(2,8),padx=13)
@@ -371,21 +381,35 @@ class Assistant:
         shortcut=label(bottom,"F9",9,theme.GOLD,True,padx=6,pady=2,bd=0)
         shortcut.configure(bg=theme.SELECTED)
         shortcut.pack(side="left")
-        label(bottom,"急停",9,theme.DARK_TEXT).pack(side="left",padx=(4,0))
-        label(bottom,version_info.TAG,8,"#d6cbdd").pack(side="right")
+        self.shortcut_hint=label(bottom,"急停",9,theme.DARK_TEXT)
+        self.shortcut_hint.pack(side="left",padx=(4,0))
 
         # 入口按使用场景分组，小游戏和日常队列分隔，设置常驻可见。
         self.titles={"today":"今日计划","daily":"日常试跑","weekly":"体力与周常","battle":"历练与战斗",
                      "repeat":"连续刷本","cases":"重案回顾","team":"搭档与手法","coffee":"咖啡工坊","games":"红藤秘弈",
                      "tools":"小工具与设置","safety":"安全与隐私"}
-        groups={"today":"日常","battle":"副本","coffee":"独立玩法","tools":"助手设置"}
+        # 常用任务固定，安全设置只留页眉入口。其余页面放在单独的容器里，
+        # 这样窗口缩放重排子按钮时也不会自己展开，原有勾选与确认流程不受影响。
+        groups={"today":"常用","coffee":"独立玩法"}
+        self.more_keys=("daily","repeat","cases","team")
         self.group_titles=[]
-        for key,title in self.titles.items():
+        for key in ("today","weekly","battle","coffee","games",*self.more_keys,"tools"):
+            title=self.titles[key]
+            if key==self.more_keys[0]:
+                section=tk.Frame(side,bg=NAVY)
+                section.pack(fill="x",pady=(5,0))
+                self.more_button=tk.Button(section,text="更多任务    ▾",anchor="w",command=self.toggle_more,
+                                           relief="flat",bd=0,font=(FONT,-14),padx=12,bg=NAVY,fg=theme.DARK_TEXT,
+                                           activebackground="#403c4b",activeforeground=PAPER,cursor="hand2",
+                                           takefocus=True,highlightthickness=0)
+                self.more_button.pack(fill="x",padx=11)
+                self.more_pages=tk.Frame(section,bg=NAVY)
             if key in groups:
                 group=label(side,groups[key],9,"#aba5b8")
                 group.pack(fill="x",padx=21,pady=(14,5))
                 self.group_titles.append(group)
-            item=tk.Button(side,text="   "+title,anchor="w",compound="left",
+            parent=self.more_pages if key in self.more_keys else side
+            item=tk.Button(parent,text="   "+title,anchor="w",compound="left",
                            image=theme.icon(side,key,theme.DARK_TEXT,20),
                            command=lambda k=key:self.select_page(k),bd=0,relief="flat",font=(FONT,-15),
                            padx=12,bg=NAVY,fg=theme.DARK_TEXT,activebackground="#403c4b",
@@ -476,7 +500,7 @@ class Assistant:
         self.day_label.configure(text=value if self.current_page=="today" and not self.narrow else "")
 
     def fit_navigation(self,height):
-        """最小高度仍显示四个分组、全部十一页和 F9 提示。"""
+        """最小高度保留常用入口、低频任务开关和 F9 提示，减少分组留白。"""
         compact=height<813
         # 首屏额外保留一排更新入口，最小高度 566；达到 900 后再用完整间距。
         spacing=max(0,min(8,(height-575)*8//(900-575)))
@@ -489,15 +513,27 @@ class Assistant:
         for group in self.group_titles:
             group.configure(font=(FONT,-12),pady=0,bd=0)
             group.pack_configure(pady=(5+14*spacing//8,1+spacing//2))
-        for item in self.nav.values():
+        for item in (*self.nav.values(),self.more_button):
             item.configure(pady=1+spacing)
             item.pack_configure(pady=0 if spacing<2 else 1 if spacing<6 else 2)
         if hasattr(self,"editor"):
             self.editor.fit_rail(compact)
 
+    def toggle_more(self):
+        """展开或收起低频任务。折叠不切换页面，当前任务仍在页眉和右栏可见。"""
+        if self.more_pages.winfo_manager():
+            self.more_pages.pack_forget()
+            self.more_button.configure(text="更多任务    ▾")
+        else:
+            self.more_pages.pack(fill="x")
+            self.more_button.configure(text="收起任务    ▴")
+
     def select_page(self, key):
         """切换页面并回到页首，保留其他页面的编辑内容。"""
         self.current_page=key
+        # 通过计划页等入口直达重案回顾时，也显示对应导航位置。
+        if key in self.more_keys and not self.more_pages.winfo_manager():
+            self.toggle_more()
         self.heading.configure(text=self.titles[key])
         self.show_day()
         for name,item in self.nav.items():
@@ -762,7 +798,7 @@ class Assistant:
         row=self._row(card)
         self._btn(row,"调整今日计划",lambda:self.select_page("today")).pack(side="left")
         self._btn(row," 开始试跑",self.begin_trial,style="Primary",symbol="play").pack(side="right")
-        self._note(card,"不打周本，不用体力、体力药或行程。勾选的免费奖励会实际领取。")
+        self._note(card,"只试打副本时不领月卡或其他奖励。勾选的免费项目会实际执行。不打周本，不用体力、体力药或行程。")
         for switch in (self.trial_battles,self.trial_gifts,self.trial_roam,self.trial_marks):
             switch.trace_add("write",self.refresh)
 
@@ -771,25 +807,46 @@ class Assistant:
         from devtools.today_ui import FREE
         rows=tuple(self.editor.rows) if self.trial_battles.get() else ()
         choices=tuple(k for k in FREE if self.trial_gifts.get() and self.editor.picks[k].get())
-        if self.editor.pass_pending:
-            choices=tuple(k for k in choices if k!="passbook")
         self.trial_line.configure(text=("  ·  ".join(f"{r.stage} {tasks.tiers.title(r.tier)}" for r in rows)
                                          or ("还没选副本，可以只跑免费日常" if self.trial_battles.get() else "本次跳过副本")))
-        self.gift_line.configure(text=("  ·  ".join(FREE[k] for k in choices) or "本次跳过免费项目")
-                                 +("  ·  行令待核，已跳过" if self.editor.pass_pending and self.trial_gifts.get() else ""))
+        self.gift_line.configure(text="  ·  ".join(FREE[k] for k in choices) or "本次跳过免费项目")
         return choices+(("daily",) if self.trial_roam.get() else ()),rows
+
+    def _launch_notice(self):
+        """主动新任务才可核对前台残留。长期唤醒、接手和分身不会触发这项处置。"""
+        if self.waiting is not None:
+            return "沿用长期计划的游戏窗口与启动设置。"
+        note="游戏未开时通过官方启动器打开。"
+        if self.desk.lease is None and not self.desk.background:
+            note+="原游戏连续两分钟无主窗、无活动，核实为残留后最多强制结束一次再启动，未保存的进度可能丢失。"
+        return note
+
+    def _focus_notice(self,settings):
+        """说明原游戏的切回方式，分身始终允许直接操作。"""
+        if self.desk.lease is None and not self.desk.background:
+            return "会自动切回游戏。" if settings.focus_game else "请在 20 秒内切回游戏。"
+        entry=("会在分身内切回原游戏。" if settings.focus_game else
+               "请在 20 秒内从分身任务栏切回原游戏。")
+        if settings.vine_focus:
+            entry+="红藤失焦暂停时，可点分身工具栏「切回游戏」。"
+        return entry
+
+    def _risk_notice(self):
+        """返回当前任务的键鼠风险和 F9 生效位置，供试跑、单项和重案确认框共用。"""
+        key="在分身窗口按 F9 急停，或点主界面「停止分身」。" if self.desk.lease is not None or self.desk.background else "按 F9 急停。"
+        return "将使用键鼠，有账号处罚风险。"+key
 
     def begin_trial(self):
         """一次性确认试跑范围。与正式日常分开验证，不继承周本、用药、行程和长期运行授权。"""
         if self.busy or self.pending or not self.input_ready():
             return
-        self.editor.pending_notice()
         keys,rows=self.trial_selection()
         try:
             settings=tasks.Settings(battle=self.settings_for("sequence").battle,approach=True,
                                     focus_game=self.focus_game.get(),profile=self.editor.profile.get(),
                                     footprints=self.trial_roam.get() and self.trial_marks.get(),
-                                    auto_monthly=self.auto_monthly.get())
+                                    # 只选副本的试跑完全不领取。正式任务和明确勾选的免费日常仍沿用玩家偏好。
+                                    auto_monthly=bool(keys) and self.auto_monthly.get())
             # 副本分组与漫游、邮件合并以后才是实际执行清单。月卡说明和任务启动必须据此判断。
             prepared,_=tasks.prepare_trial(keys,rows,settings)
         except (ValueError,RuntimeError) as error:
@@ -803,10 +860,15 @@ class Assistant:
             notice.append("领取免费足迹")
         if tasks.monthly.enabled("sequence",settings,prepared):
             notice.append(tasks.monthly.NOTICE)
-        notice.append("\n免费奖励会实际领取。离开奖励点后副本奖励可能失效。")
-        notice.append("将使用键鼠，有账号风险。按 F9 急停。")
+        notice.append("\n勾选的免费项目会实际执行。" if keys else "\n本次只试打副本，不领月卡、足迹或其他奖励。")
+        if rows:
+            notice.append("离开奖励点后副本奖励可能失效。")
+        notice.append(self._launch_notice()+self._focus_notice(settings))
+        notice.append(self._risk_notice())
+        # 确认框可能跨日停留，必须在展示范围前冻结本次游戏日。
+        approved_day=tasks.energy_clock.day(int(time.time()))
         if messagebox.askokcancel("只试跑一次","\n".join(notice),parent=self.root,default="cancel"):
-            self.start("sequence",plan=keys,trial_rows=rows,settings=settings)
+            self.start("sequence",plan=keys,trial_rows=rows,settings=settings,authorized_day=approved_day)
 
     def _cases(self,page):
         """本周两个关卡共享三次领取。计划和单场使用相同的关卡名、阶数与简化战斗设置。"""
@@ -891,10 +953,12 @@ class Assistant:
             detail+="配队使用周本备战页的实际角色，关闭自动切人和自动大招。"
         if tasks.monthly.enabled("case_run",settings):
             detail+="\n"+tasks.monthly.NOTICE
-        detail+="\n"+("失焦后会切回原游戏并重新识别。" if settings.focus_game else "请在 20 秒内切回游戏。")
-        detail+="使用键盘和鼠标有账号处罚风险。按 F9 急停。"
+        detail+="\n"+self._launch_notice()+("失焦后会切回原游戏并重新识别。" if settings.focus_game and self.desk.lease is None and not self.desk.background
+                       else self._focus_notice(settings))
+        detail+=self._risk_notice()
+        approved_day=tasks.energy_clock.day(int(time.time()))
         if messagebox.askokcancel("确认挑战并领取一次",detail,parent=self.root,default="cancel"):
-            self.start("case_run",plan=price,settings=settings)
+            self.start("case_run",plan=price,settings=settings,authorized_day=approved_day)
 
     def _coffee(self,page):
         """咖啡选关、接手已有制作和行程价格均在独立任务内生效。"""
@@ -932,7 +996,7 @@ class Assistant:
             if preview:
                 self._btn(row,caption,lambda k=preview:self.begin_check(k)).pack(side="right")
             self._note(card,note)
-        self._note(card,"若开局后中断，先到安全与隐私中核实该账号的行程，再决定是否继续。")
+        self._note(card,"中断后不会重复领取，行程以下次刷新为准。")
 
     def _games(self,page):
         """红藤牌局独立确认，出牌、局内构筑和结算领取分开控制。"""
@@ -967,7 +1031,7 @@ class Assistant:
         label(row,"牌局失焦",10,INK,True).pack(side="left",padx=(0,8))
         self.focus_control=self._combo(row,self.vine_focus,VINE_FOCUS_MODES,16)
         self.focus_control.pack(side="left")
-        self._note(card,"普通牌局按此处设置。教学和行程领奖失焦即停，执行中按 F9 随时停止。")
+        self._note(card,"普通牌局按此处设置。教学和行程领奖失焦即停。后台运行时在分身窗口按 F9，或点「停止分身」。")
         card=self._card(page,"结算与行程")
         row=self._row(card)
         self.collect_control=self._toggle(row,self.vine_collect,"胜局领一次",RED)
@@ -1002,16 +1066,17 @@ class Assistant:
 
     def _tools(self, page):
         """小工具可以同时开启，下面保留原有的运行和恢复选项。"""
-        from devtools import tool_panel
+        from devtools import tool_panel,desk_ui
+        self.desk=desk_ui.Panel(self,page)
         self.tools=tool_panel.Panel(self,page)
         card = self._card(page, "启动与异常恢复")
         self._toggle(card, self.focus_game, "启动和失焦时自动切回游戏（红藤牌局另设）").pack(fill="x")
         self._toggle(card, self.recover, "仅断线 80 时尝试回城一次").pack(fill="x")
-        self._note(card,"需要用电脑时先按 F9。遇到登录验证或游戏更新，助手会停下。")
+        self._note(card,"本机任务按 F9 停止。分身任务请先切到分身窗口再按 F9，或直接点「停止分身」。")
         row = self._row(card)
         self._btn(row, "最近 20 条异常", self.show_errors).pack(side="left")
-        self._btn(row, "核对上次领取", self.review_receipts).pack(side="left",padx=(7,0))
         self._btn(row, "战败复苏", lambda: self.begin_check("revive")).pack(side="right")
+        self._note(card,"反馈 QQ 群  809778002")
     def _rail(self):
         """固定运行区。控制按钮始终靠下，剩余高度让给可滚动的运行记录。"""
         self.rail_host=host=tk.Frame(self.body,bg=BG,width=307)
@@ -1023,8 +1088,12 @@ class Assistant:
         label(foot,"自动操作有账号风险，建议使用测试号",9,DIM).pack(fill="x",pady=(0,8))
         self.run_button=theme.action(foot,"开始运行",self.begin,style="Primary",pad=(9,11))
         self.run_button.pack(side="left",expand=True,fill="x")
-        self.stop_button=theme.action(foot," 停止 F9",self.cancel,style="Danger",symbol="stop",pad=(7,11))
+        self.stop_button=theme.action(foot," 停止 F9",self.stop_all,style="Danger",symbol="stop",pad=(7,11))
         self.stop_button.pack(side="right",padx=(6,0))
+        if self.desk.host:
+            self.desk.host.mount(rail)
+        elif self.desk.executor:
+            self.desk.mount_local(rail)
         # 队列与日志各自独立。不在日志内容里寻找执行状态，状态来自任务线程的明确回执。
         top=self._row(rail)
         self.rail_title=label(top,"本次任务",12,INK,True)
@@ -1037,7 +1106,7 @@ class Assistant:
         self.summary=label(rail,"",9,DIM,wraplength=265)
         self.summary.pack(fill="x",pady=(0,10))
         state=theme.surface(rail,"Quiet",inset=10,pady=7,gap=12)
-        self.status=label(state,"就绪",10,TEAL,True,wraplength=251)
+        self.status=label(state,"阿芙已就绪",10,TEAL,True,wraplength=251)
         self.status.pack(fill="x")
         tk.Frame(rail,bg=theme.EDGE,height=1).pack(fill="x",pady=(2,10))
         heading=self._row(rail)
@@ -1049,12 +1118,42 @@ class Assistant:
         self.output=tk.Text(box,font=(FONT,-13),bg=PAPER,fg="#494453",bd=0,width=10,height=1,
                             state="disabled",wrap="char",padx=2,pady=3,spacing1=3,spacing2=2,spacing3=6,
                             highlightthickness=0,selectbackground=LIGHT,selectforeground=INK)
-        self.log_scroll=ttk.Scrollbar(box,command=self.output.yview)
+        # 任务阶段换行会改变下方日志框的高度。只有用户主动滚动才改变跟随状态。
+        self._follow_log=True
+        self.log_scroll=ttk.Scrollbar(box,command=self._scroll_log)
         self.output.configure(yscrollcommand=self._log_view)
+        self.output.bind("<Configure>",self._resize_log,add="+")
+        for key in ("<MouseWheel>","<KeyPress-Prior>","<KeyPress-Next>","<KeyPress-Home>","<KeyPress-End>",
+                    "<KeyPress-Up>","<KeyPress-Down>","<ButtonRelease-1>"):
+            self.output.bind(key,self._user_scroll_log,add="+")
         self.output.pack(side="left",fill="both",expand=True)
         self.output.tag_configure("clock",foreground="#82788a",font=("Consolas",-13))
         self.output.tag_configure("problem",foreground=RED)
         self.fit_width(min(1290,self.root.winfo_screenwidth()-40))
+
+    def _scroll_log(self,*args):
+        """转交滚动条的移动参数，按滚动后的位置决定新记录是否继续贴底。"""
+        self.output.yview(*args)
+        self._remember_log_position()
+
+    def _user_scroll_log(self,event):
+        """鼠标或按键先交给文本控件，等 Tk 默认动作完成后再记录位置。"""
+        self._follow_log=False
+        self._schedule("log_position",1,self._remember_log_position)
+
+    def _remember_log_position(self):
+        """保留向上阅读的选择。沿用原有 0.3% 的底部误差，回到底部才跟随。"""
+        self._follow_log=self.output.yview()[1]>=.997
+
+    def _resize_log(self,event):
+        """侧栏高度和滚动条变化只安排一次贴底，合并同一批接回记录的重排。"""
+        if self._follow_log:
+            self._schedule("log_tail",20,self._log_tail)
+
+    def _log_tail(self):
+        """排版结束再定位最后一条。用户刚向上滚动时不把视线拉回末尾。"""
+        if self._follow_log and self.history:
+            self.output.see("end")
 
     def _log_view(self,first,last):
         """日志可完整显示时隐藏滚动条，溢出时再显示，不改变阅读位置。"""
@@ -1067,6 +1166,10 @@ class Assistant:
 
     def detect(self):
         """定期只查窗口元数据，不截图、不写入、不打断运行中的任务。"""
+        if self.desk.background or self.desk.viewer is not None or self.desk.worker is not None:
+            # 后台模式的页眉来自当前分身回执，不能用主桌面的其他窗口覆盖。
+            self._schedule("detect",4000,self.detect)
+            return
         if not self.busy:
             try:
                 game = desktop.locate()
@@ -1079,7 +1182,9 @@ class Assistant:
                     text=f"●  游戏在{focus} · {reason}，仅可识别"
             except Exception:
                 level="absent"
+                game=None
                 text = "○  未找到可用游戏窗口"
+            self.desk.observed(game,level)
             self.privacy.show_level(level)
             self.window.configure(text=text)
             # 复用原来的四秒只读轮询。权限恢复也不执行此前被拦下的点击，必须由用户重新发起。
@@ -1096,6 +1201,13 @@ class Assistant:
 
     def input_ready(self):
         """确认前复用页眉权限状态，返回是否可继续准备键鼠任务。此结果不授予输入权限。"""
+        if self.desk.occupied:
+            self.pending.clear()
+            self.status.configure(text="分身正在使用，请在分身里继续或先关闭查看器",fg=TEAL)
+            return False
+        if self.desk.background:
+            # 只允许进入后台的确认路径。实际窗口、进程和权限由分身再次独立校验。
+            return not (self.closing or self.offline or self.desk.host.running)
         level=self.privacy.level
         # 未开游戏时可以查看计划。实际窗口、版本、权限与资源由执行器独立核对。
         if self.offline or level not in ("game_admin","unknown"):
@@ -1115,12 +1227,13 @@ class Assistant:
             self.refresh()
         return False
 
-    def log(self, text, problem=False):
-        """按条增量追加，满 140 条时只移走最早的一条，保留多行正文和时间色。"""
-        stamp=time.strftime("%H:%M:%S")
+    def log(self, text, problem=False, *, local_only=False, stamp=None):
+        """按条追加，满 140 条只移走最早的一条。接回的记录保留原时刻，有专门回执的终态仅本地追加。"""
+        stamp=stamp or time.strftime("%H:%M:%S")
+        if not local_only and hasattr(self,"desk") and self.desk.executor:
+            self.desk.executor.line(text,problem,stamp=stamp)
         self.output.configure(state="normal")
         # Tk 的行索引从 1 开始。让长日志仍能滚动查阅，只有用户原本在底部才自动跟随。
-        follow=self.output.yview()[1]>=.997 or not self.history
         if len(self.history)==self.history.maxlen:
             lines=self.history[0][1].count("\n")+1
             self.output.delete("1.0",f"{lines+1}.0")
@@ -1129,8 +1242,7 @@ class Assistant:
         self.output.insert("end",stamp+"  ","clock")
         self.output.insert("end",text+"\n","problem" if problem else "")
         self.output.configure(state="disabled")
-        if follow:
-            self.output.see("end")
+        self._log_tail()
 
     def show_errors(self):
         """只读显示最近的异常分类。读取失败时保留原始文件，绝不执行记录内容。"""
@@ -1138,34 +1250,6 @@ class Assistant:
             self.log("\n".join(tasks.recovery.history()))
         except (OSError, ValueError):
             self.log("异常记录无法读取，请检查本机日志路径和文件大小", True)
-
-    def review_receipts(self):
-        """显示中断后仍未收到回执的点击。每笔分别由用户核实，不连接游戏，不恢复任务。"""
-        if self.busy or self.pending:
-            return
-        try:
-            ledger=tasks.receipts.Ledger()
-            with desktop.exclusive():
-                records=ledger.pending()
-            if not records:
-                self.log("没有待核对的领取记录。")
-            for token in records:
-                # 不能在弹窗外预先解锁。若用户在游戏核对期间记录变化，finish 会拒绝旧凭据。
-                question=(token.describe()+"\n\n这笔操作可能已生效。请先在游戏中核实领取状态和余额。"
-                          "\n\n确定已核实这笔记录？仅标为人工核对，不会补点、重启或授权其他操作。")
-                if not messagebox.askokcancel("核对上次领取",question,parent=self.root,default="cancel"):
-                    self.log("保留待核对记录  "+token.describe())
-                    continue
-                with desktop.exclusive():
-                    checked=tasks.receipts.Ledger()
-                    if token.owner:
-                        checked.bind(token.owner)
-                    checked.finish(token,"checked")
-                self.log("已标记人工核对  "+token.describe()+"。未运行任务。")
-            # 只刷新提示，不替用户把已取消的免费项重新勾上。
-            self.editor.pending_notice()
-        except (RuntimeError,OSError,ValueError) as error:
-            self.log(safety.error_text(error),True)
 
     def reset_selection(self):
         """取消勾选并丢弃任何尚未授权的次数，不重置角色、难度和恢复开关。"""
@@ -1222,7 +1306,7 @@ class Assistant:
     def refresh(self, *_):
         """同步所有页面。处于运行、排队或独立工具占用时，不能改动本轮参数。"""
         keys = [k for k, v in self.options.items() if v.get()]
-        blocked = self.busy
+        blocked = self.busy or self.desk.occupied
         # 只在占用状态发生变化时收起版本窗，避免普通表单刷新重绘并丢失日志滚动位置。
         occupied=bool(blocked or self.pending or self.closing)
         if occupied!=self._update_blocked:
@@ -1263,7 +1347,8 @@ class Assistant:
         # 足迹只能随城中漫游领取。统一刷新时一并判断，防止先禁用后又被通用逻辑启用。
         for item in self.controls:
             unlocked = "readonly" if isinstance(item, ttk.Combobox) else "normal"
-            locked = (blocked or self.pending or self.tools.live is not None and item in self.privacy_inputs
+            locked = (blocked or self.pending or (self.waiting or self.watch or self.tools.live is not None or self.desk.background and
+                      (self.desk.host.tools or self.desk.host.waiting)) and item in self.privacy_inputs
                       or item in (self.coffee_control,self.coffee_price) and self.takeover.get()
                       or item is getattr(self,"footprint_control",None) and not self.trial_roam.get()
                       or pushing and item in (self.coffee_actions["peak"],self.coffee_actions["fast"])
@@ -1318,8 +1403,13 @@ class Assistant:
         title = "继续下一项" if self.pending else ("运行中" if self.busy else f"开始运行  ·  {len(ordered)} 项")
         self.run_button.configure(text=title, state="disabled" if blocked or not ordered else "normal")
         self.tools.paint()
-        self.stop_button.configure(state="normal" if self.busy or self.pending or self.waiting
-                                   or self.tools.live is not None else "disabled")
+        self.desk.paint()
+        # 主端打开查看器期间不能运行本机任务，移除按钮上的快捷键提示，避免误以为主端 F9 能急停分身。
+        host=self.desk.background or self.desk.viewer is not None
+        self.shortcut_hint.configure(text="分身内急停" if host else "急停")
+        self.stop_button.configure(text="停止分身" if host else " 停止 F9",
+                                   state="normal" if self.busy or self.pending or self.waiting
+                                   or self.tools.live is not None or self.desk.can_stop else "disabled")
         if hasattr(self,"editor"):
             self.editor.paint_rail()
 
@@ -1403,7 +1493,7 @@ class Assistant:
         if key=="energy_read":
             return "核对体力倒计时、活跃和足迹。只看时间，不补充。"
         if key=="travel_read":
-            return "核对行程和倒计时后回城。不开局，不补充。" 
+            return "核对行程和倒计时后回城。不开局，不补充。"
         stage = tasks.tiers.title(settings.tier)
         if key=="case_preview":
             return f"{settings.case_stage} · {stage}。只选阶并按账号更新本周可收取次数和精力，不入场、不领奖。"
@@ -1494,7 +1584,7 @@ class Assistant:
 
     def _sequence_detail(self,plan,settings):
         """列出本轮实际顺序与领取范围。两种单场同时选中时明确提示会离开未领取的第一处。"""
-        rows=["一次确认，依次执行。按 F9 可以随时结束本轮任务。"]
+        rows=["一次确认，依次执行。"+("在分身窗口按 F9 可结束本轮。" if self.desk.background else "按 F9 可以随时结束本轮任务。")]
         for index,key in enumerate(plan,1):
             target={"hero":settings.method_stage,"books":settings.material_stage}.get(key,tasks.task(key).name)
             rows.append(f"{index}. {target}")
@@ -1565,8 +1655,11 @@ class Assistant:
             self.refresh()
             return
         current=tasks.task(key)
-        focus="会自动切回游戏。" if settings.focus_game else "请在 20 秒内切回游戏。"
-        notice=(f"准备运行「{current.name}」\n{detail}\n\n{focus}将使用键鼠，有账号风险。按 F9 急停。")
+        focus=self._focus_notice(settings)
+        if not tasks.catalog.needs_scene(key,settings):
+            focus=self._launch_notice()+focus
+        notice=f"准备运行「{current.name}」\n{detail}\n\n{focus}{self._risk_notice()}"
+        approved_day=tasks.energy_clock.day(int(time.time()))
         accepted = messagebox.askokcancel("确认运行", notice, parent=self.root, default="cancel")
         if key in ("coffee","peak","fast"):
             self.coffee_amount.set("未授权")
@@ -1586,13 +1679,17 @@ class Assistant:
             self.pending.clear()
         else:
             self.pending.popleft()
-        self.start(key, plan=plan, settings=settings)
+        self.start(key,plan=plan,settings=settings,authorized_day=approved_day)
 
     def start(self,task_id,*,plan=None,settings=None,trial_rows=None,long=False,scheduled=False,
-              authorized_day=None,finish_stuck=False):
+              authorized_day=None,finish_stuck=False,remote_options=None):
         """冻结本次明确确认的设置，后台共用一个 F9 停止事件。等待时仍可插入独立任务。"""
         from devtools import standby
         if self.busy or self.closing:
+            return
+        # 主端下发的准备阶段和本地确认可能交错。只有已经接单的远端请求能进入它自己的后续阶段。
+        if self.desk.executor and remote_options is None and self.desk.executor._occupied():
+            self.log("分身正在执行原任务，未追加本次请求。",True)
             return
         if not session_guard.launcher_alive():
             self.cancel()
@@ -1607,20 +1704,26 @@ class Assistant:
         prior=self.waiting
         settings=settings or tasks.Settings()
         try:
+            # 独立任务同样绑定本次确认的国服游戏日。从准备、启动到临按都不能把昨日额度续到今天。
+            today=tasks.energy_clock.day(int(time.time()))
+            if not scheduled and authorized_day!=today:
+                raise RuntimeError("游戏日已变化，请重新确认本次任务")
             if self.offline:
                 raise RuntimeError("未连接游戏")
-            if scheduled and (not prior or self.watch is None or self.stop.is_set()):
+            if scheduled and not prior:
                 raise RuntimeError("原计划已取消")
+            if prior and not self._watching():
+                raise RuntimeError("原计划已停止，请重新确认")
             # 保留原勾选交给执行入口再次校验；收据范围和待机唤醒只使用本次已确认的实际清单。
             prepared=plan
             if trial_rows is not None:
                 prepared,_=tasks.prepare_trial(plan,trial_rows,settings)
-            kinds=tasks.receipts.topics(task_id,prepared,settings.footprints,resume=settings.resume,
+            kinds=tasks.receipts.preflight_topics(task_id,prepared,settings.footprints,resume=settings.resume,
                                         refill_keep=settings.refill_keep)
             if task_id=="daily_plan" and plan.cases:
                 kinds+=("case_run",)
             self.privacy.before_launch(bool(tasks.receipts.CHARGES.intersection(kinds)))
-            if prior and (self.stop.is_set() or self.watch is None):
+            if prior and not self._watching():
                 raise RuntimeError("任务已停止，请重新确认")
             style=(prior.style if scheduled else
                    tasks.profiles.Battle(self.case_style.get(),int(self.threshold.get().rstrip("%"))))
@@ -1634,15 +1737,42 @@ class Assistant:
             return
         recover=(self.recover.get() and task_id not in ("case_run","daily_plan") and task_id not in tasks.CHECKS
                  and trial_rows is None and not (task_id in ("vine","vine_reward") and plan is not None))
+        # 主端确认以后在此唯一分流，先于本桌面 F9、输入互斥与任务线程。失败不能回落到主桌面。
+        if self.desk.background:
+            self.desk.host.job(task_id,plan,settings,trial_rows,style,recover,long,finish_stuck,authorized_day)
+            return
+        fresh=None
+        if remote_options is not None:
+            if self.desk.executor is None or scheduled:
+                raise RuntimeError("未在本次分身内确认")
+            style,recover,fresh=remote_options
+        if self.desk.executor:
+            self.desk.executor.task_started(task_id,scheduled)
         self.access_notice=""
         self.busy,self.active=True,task_id
+        # 新的一单只展示这一单随后发来的项号和阶段，不能带入上一次的副本信息。
+        self.editor.live_item=None
+        if self.desk.executor is not None:
+            self.editor.phase=0
         self._last_run_activity=None
+        self._had_skips=False
         self._tucked=False
         self._scheduled_run=scheduled
         if prior is None:
             self.stop=threading.Event()
             self.watch=session_guard.Emergency(self.stop)
         watch,stop=self.watch,self.stop
+        # 本次提交只初始化一次。周本、日常和试跑子控制器共用此停止事件，重进任务片段不会重置次数。
+        stop._maid49_menu_returns=0
+        if remote_options is not None and prior is None and task_id in ("energy_read","travel_read"):
+            # 本次分身刷新绑定刚核实的进程、句柄和尺寸。重接原窗不冒充刚由启动器拉起的新游戏。
+            stop._maid49_read_window=self.desk.executor.panel.verified
+        if fresh and prior is None:
+            # 冷启动的身份只交接给紧接着的这一轮。后续仍须核实同一版本、原窗口和进城画面。
+            stop._maid49_opened,stop._maid49_opened_identity,stop._maid49_boot=fresh
+        # 本地首次任务和已接到启动命令的分身严格分流，不能在分身准备后又从主桌面启动一份游戏。
+        locations=tuple(str(item) if item is not None else None for item in (self.desk.chosen,self.desk.folder))
+        local_start=remote_options is None and prior is None and not scheduled
         # 一次只能有一个执行器操作前台。独立工具把热键、鼠标和键盘交给本次任务。
         previous=self.tools.transfer()
         stop._maid49_story=self.tools.allowed
@@ -1655,6 +1785,7 @@ class Assistant:
 
         def worker():
             """工作线程仅提交消息。终态消息一定排在松键、热键交接和本轮核账之后。"""
+            nonlocal fresh
             def notify(key,value):
                 """转发项目约定的进度消息，Tk 控件只在主线程更新。"""
                 self.messages.put((key,value))
@@ -1666,9 +1797,24 @@ class Assistant:
             def single(bound):
                 """执行普通任务或免费试跑。插入长期队列时使用刚核对的游戏窗口。"""
                 game,report=bound or (None,notify)
-                return tasks.execute(task_id,stop,send,plan=plan,recover=recover,settings=settings,
-                                     estate_sent=self.estate_sent,on_update=report,trial_rows=trial_rows,
-                                     expected_game=game,on_roster=lambda names:notify("roster",names))
+                if fresh and not bound and trial_rows is not None:
+                    # 试跑由 tasks.execute 按真实免费清单做唯一一次启动预检，不在这里先处理月卡。
+                    game=fresh[0]
+                elif fresh and not bound:
+                    from devtools import full_daily
+                    game=full_daily._start(stop,send,settings,20,kinds=kinds,on_update=notify,
+                                           bound_game=fresh[0],task_key=task_id,task_plan=prepared)
+                # 单独周本只接受本次预检的手动窗口，不生成自动周本订单，结束时清除本次交接。
+                weekly=bool(fresh and not bound and task_id in ("case_preview","case_run"))
+                if weekly:
+                    stop._maid49_manual=game
+                try:
+                    return tasks.execute(task_id,stop,send,plan=plan,recover=recover,settings=settings,
+                                         estate_sent=self.estate_sent,on_update=report,trial_rows=trial_rows,
+                                         expected_game=game,on_roster=lambda names:notify("roster",names))
+                finally:
+                    if weekly:
+                        stop._maid49_manual=None
 
             future=None
             kind,text="error","任务未完成"
@@ -1679,12 +1825,18 @@ class Assistant:
                     watch.start()
                 if stop.is_set() or not watch._healthy():
                     raise RuntimeError("急停保护未就绪")
+                if local_start:
+                    from devtools import desk_game,routine_cycle
+                    routine_cycle._guard(stop,authorized_day)
+                    fresh=desk_game.for_task(stop,send,notify,task_id,settings,locations,day=authorized_day)
+                    routine_cycle._guard(stop,authorized_day)
                 if task_id=="daily_plan":
                     text,future=standby.daily(plan,settings,style,stop,send,notify,long=long,waiting=prior,
                                                scheduled=scheduled,authorized_day=authorized_day,
                                                finish_stuck=finish_stuck)
                 else:
-                    text,future=standby.manual(prior,task_id,settings,stop,send,notify,single,plan=prepared)
+                    text,future=standby.manual(prior,task_id,settings,stop,send,notify,single,plan=prepared,
+                                               authorized_day=authorized_day)
                 kind="ok"
             except (Exception,SystemExit) as exc:
                 warning=desktop.release_warning(exc)
@@ -1694,19 +1846,42 @@ class Assistant:
                     text=str(exc) if str(exc) in desktop.STOP_MESSAGES.values() else safety.error_text(exc)
             finally:
                 # 热键所有权只移交给已经核实的等待。取消、异常、普通完成时注销，并排空末尾的 F9。
+                watch_error=False
                 if kind!="ok" or not future or stop.is_set():
                     future=None
                     try:
                         watch.close()
                     except RuntimeError as error:
+                        watch_error=True
                         if kind!="release_warning":
-                            kind,text="error",str(error)
-                if watch.pressed and kind!="release_warning":
+                            kind,text="release_warning",str(error)
+                if watch.pressed and not watch_error and kind!="release_warning":
                     kind,text="error",desktop.STOP_MESSAGES["f9"]
                 notify("armed",future)
                 notify(kind,text)
 
-        threading.Thread(target=worker,name="阿芙任务",daemon=True).start()
+        job=threading.Thread(target=worker,name="阿芙任务",daemon=True)
+        try:
+            job.start()
+        except RuntimeError:
+            # 没有工作线程就不会有完成消息。只在确认尚未创建线程后释放当前界面占用，禁止另投一单。
+            if job.ident is not None:
+                return
+            stop.set()
+            try:
+                watch.close()
+            except RuntimeError as error:
+                result="release_warning",str(error)
+            else:
+                result="error","任务线程未能启动，没有向游戏发送操作"
+            self.messages.put(("armed",None))
+            self.messages.put(result)
+
+    def _watching(self):
+        """检查本机等待仍由原看护和原停止事件共同持有，任何一方失效都不再自动唤醒。"""
+        watch=self.watch
+        return bool(watch and watch.stop is self.stop and not watch.pressed and not self.stop.is_set()
+                    and watch._healthy())
 
     def _end_wait(self):
         """只在没有运行任务时注销当前会话的等待。注销期间不允许开启另一轮。"""
@@ -1726,7 +1901,7 @@ class Assistant:
         """等待期间每秒只检查时间和停止状态。到点遇到操作、打开的对话框或游戏，则不抢占。"""
         if not self.waiting or self.busy or self.closing:
             return
-        if self.stop.is_set() or not self.watch or not self.watch._healthy():
+        if not self._watching():
             self.cancel()
             self.log("长期运行已停止，不会自动再开。")
             return
@@ -1742,9 +1917,16 @@ class Assistant:
         from devtools import game_launcher
         try:
             # 有人工操作或游戏本已打开时只提示，在 15 分钟内低频查看。超过窗口不补跑。
-            stamp=game_launcher.input_stamp()
-            if (not stamp or stamp[1]<15 or not session_guard.unlocked() or self.pending or
-                    self.root.grab_current() or desktop.game_pids()):
+            try:
+                stamp=game_launcher.input_stamp()
+                occupied=(not stamp or stamp[1]<15 or not session_guard.unlocked() or self.pending or
+                          self.root.grab_current() or desktop.game_pids())
+            except (KeyError,tk.TclError,OSError,desktop.pywintypes.error) as error:
+                if getattr(error,"winerror",None)==5:
+                    raise
+                # 本轮还没有提交任何启动动作。窗口或输入查询暂不可用只按忙碌处理，沿用原十五分钟时限。
+                occupied=True
+            if occupied:
                 self.status.configure(text="已到时间，等桌面空闲",fg=TEAL)
                 return
             plan,_,day=self.waiting.next_order(now)
@@ -1755,6 +1937,11 @@ class Assistant:
 
     def pump(self):
         """处理后台回执，成功后给出下一项起点，失败或停止后清空待执行项。"""
+        # 分身收发与 Tk 展示共用界面线程。单次显示工作约用 40 毫秒后主动让出，保留原顺序和条数上限。
+        # 单条更新不可拆分，至少处理一条。未读消息仍在原队列，不影响独立的停止看护。
+        linked=self.desk.viewer is not None or self.desk.executor is not None
+        slice_end=time.monotonic()+.040 if linked else None
+        self.desk.poll()
         # 复用界面已有轮询，每秒只算一次本机时间。计时不依赖游戏是否运行或处于前台。
         now=int(time.time())
         if self.editor.displayed_second!=now:
@@ -1769,11 +1956,18 @@ class Assistant:
             self.cancel()
             self.status.configure(text="启动器已退出，请保存草稿后重开",fg=RED)
         # 手牌或日志短时密集时也给主线程留出处理急停和关闭的机会。剩余消息按原顺序由下一次轮询接收。
-        for _ in range(64):
+        for index in range(64):
+            if index and slice_end is not None and time.monotonic()>=slice_end:
+                break
             try:
                 kind,text=self.messages.get_nowait()
             except queue.Empty:
                 break
+            if self.desk.executor:
+                self.desk.executor.notice(kind,text)
+            if kind=="sequence_item":
+                # 分身已在界面线程完成目录核对与同步。普通前台继续使用原本的执行顺序和日志。
+                continue
             if kind in ("tool_line","tool_end"):
                 self.tools.message(kind,text)
                 continue
@@ -1781,6 +1975,9 @@ class Assistant:
                 self.privacy.identified(text)
                 continue
             if kind=="progress":
+                # 本机与分身共用运行记录的固定结果词。仅供状态栏汇总，不能据此补领、续跑或写账。
+                if self.busy and text[2]==tasks.run_history.RESULTS["skipped"]:
+                    self._had_skips=True
                 self.meter.progress(text)
                 continue
             if kind=="focused":
@@ -1837,12 +2034,23 @@ class Assistant:
                 if not text:
                     self.watch=None
                 continue
+            # 只有任务线程和主控约定的三种终态才能结束本轮。未识别的展示通知不能清空队列、
+            # 取消计时或伪造完成回执。子端的协议、窗口、账号和释放校验独立执行，不走此分支。
+            if kind not in ("ok","error","release_warning"):
+                if not self._notice_missing:
+                    self._notice_missing=True
+                    self.log("有一条界面通知未识别，继续等待原任务结果。",True)
+                continue
+            self._notice_missing=False
             self.busy = False
             self.meter.finish()
             # 日常结束保持进程和计划界面可用。仅还原助手自己收起的窗口，不主动抢焦点。
             if self.active=="daily_plan" and self._tucked and not self.closing:
                 self._unfold_daily()
             release_issue=kind=="release_warning"
+            if release_issue and session_guard.desk is not None:
+                session_guard.desk.unsafe=True
+                session_guard.desk.cancel("未确认松键或看护退出")
             if release_issue:
                 # 即使此前发出了取消或关闭请求，也必须先说明键鼠状态未获确认，不允许自动接续。
                 self.pending.clear()
@@ -1851,7 +2059,12 @@ class Assistant:
                 # 不能让工作线程的失焦或 F9 原因被统一的取消提示覆盖。
                 reason = text if kind=="error" and text in desktop.STOP_MESSAGES.values() else "已停止"
                 kind, text = "error", reason+"，后续任务已取消"
-            self.log(text, kind == "error")
+            # 未达标时正常收尾，不把失败页退出回执当成过关，也不触发通用急停。
+            coffee_unmet=(self.active in ("coffee","peak","fast") and text==tasks.coffee.UNMET)
+            if self.desk.executor:
+                self.desk.executor.task_finished(kind=="ok" and not coffee_unmet,text,release_issue)
+            else:
+                self.log(text, kind == "error")
             if kind != "ok":
                 self.pending.clear()
             if self.pending:
@@ -1868,6 +2081,9 @@ class Assistant:
                 elif "未领取" in text or "未用行程" in text:
                     state="保留结算 · 未用行程"
             color=TEAL if kind=="ok" else RED
+            if not self.pending and coffee_unmet:
+                state="营业未达标 · 本局未扣行程"
+                color="#8b4b22"
             if self.active=="daily_plan" and kind=="ok":
                 activity=self._last_run_activity
                 if activity is not None and activity.complete:
@@ -1877,10 +2093,19 @@ class Assistant:
                     state=("已收可领档位 · 还差 "+str(100-activity.score)+" 分"
                            if activity and activity.score<100 else "足迹待核实")
                     color="#8b4b22"
+            # 漫游五档与计划逐项完成是两种结果。任何主动跳过均保留提示，主日志仍按实际项目分别记录。
+            if kind=="ok" and self._had_skips:
+                state=("漫游五档已核实 · 其他项目有跳过" if self.active=="daily_plan"
+                       and self._last_run_activity and self._last_run_activity.complete else "本轮有跳过 · 详见运行记录")
+                color="#8b4b22"
+            if kind!="ok" and self.desk.background and self.desk.host.stop_source:
+                state="分身已停止 · "+self.desk.host.stop_source
+            if self.desk.background and self.desk.host.draining:
+                state="等待分身停止回执，可在分身按 F9"
             if release_issue:
                 state="松键结果未确认，请立即检查键鼠"
             self.status.configure(text=state, fg=color)
-            if release_issue:
+            if release_issue and not self.desk.executor:
                 # 在处理关闭请求前让玩家看见原因。弹窗失败时保留窗口内的红色状态和运行日志。
                 try:
                     if self.root.state()=="iconic":
@@ -1888,11 +2113,6 @@ class Assistant:
                     messagebox.showerror("请检查键鼠状态",text,parent=self.root)
                 except tk.TclError:
                     self.closing=False
-            if self.active in tasks.monthly.STARTS:
-                # 单项任务和主动更新也可能中断在领卡后。结束时刷新一次，空闲不轮询本机收据。
-                warning=self.editor.pending_notice()
-                if warning and getattr(self.stop,"monthly_attempted",False):
-                    self.log(warning,True)
             if self.active=="daily_plan" and self.editor.launching:
                 # 用户以后可以取回已保存的方案或只载入未完成的固定行。失败后也绝不沿用原额度。
                 self.editor.finish_plan()
@@ -1902,8 +2122,14 @@ class Assistant:
                 self.editor.finish_stuck.set(self.waiting.finish_stuck)
                 self.editor.long_changed()
                 self.editor.next_run.configure(text=line)
-                self.status.configure(text="等待中  ·  "+line,fg=TEAL)
+                self.status.configure(text=("有跳过 · " if self._had_skips else "")+"等待中  ·  "+line,fg=TEAL)
                 self.log("已安排 "+line+"。期间可以单独运行任务，按 F9 取消。")
+            elif self.desk.background and self.desk.host.waiting:
+                # 等待由子会话负责。主端结束本轮工作时不可清掉分身刚刚回传的等待状态。
+                if kind=="ok" and not self.stop.is_set():
+                    self.status.configure(text="有跳过 · 后台等待中" if self._had_skips else "后台等待中",fg=TEAL)
+                elif not release_issue:
+                    self.log("本次操作未完成，分身仍有已确认的等待。可点「停止分身」取消。",True)
             elif self.waiting or self.active=="daily_plan" or self._scheduled_run:
                 self._end_wait()
             self._scheduled_run=False
@@ -1913,11 +2139,19 @@ class Assistant:
             else:
                 self.tools.sync()
             self.refresh()
-        if self.closing and not self.busy and self.tools.live is None:
+        # 在本轮收发结束后再销毁主页，避免在处理接单回执时重入 Tk。子端不走这条分支。
+        if self.desk.host and self.desk.host.may_leave():
+            self.closing=True
             self.root.destroy()
             return
-        self._wake(now)
-        self._schedule("messages",60,self.pump)
+        if self.closing and self.desk.close_ready():
+            self.root.destroy()
+            return
+        # 先把可能存在的取消或结束回执交给界面，再判断是否唤醒等待计划。有积压时 10 毫秒后重新收发。
+        backlog=linked and not self.messages.empty()
+        if not backlog:
+            self._wake(now)
+        self._schedule("messages",10 if backlog else 60,self.pump)
 
     def _unfold_daily(self):
         """用 Windows 无激活还原操作显示本轮结果；不改变游戏窗口的大小、状态或焦点。"""
@@ -1934,6 +2168,23 @@ class Assistant:
         except (tk.TclError,desktop.pywintypes.error):
             self.log("这轮结束了，可以从任务栏打开助手。")
 
+    def _local_f9(self,_event):
+        """处理本窗口收到的 F9。主端查看分身时不处理，其余情况下停止本桌面任务并结束事件传播。"""
+        if self.desk.viewer is not None or self.desk.background:
+            return
+        if self.desk.lease is not None:
+            # 该进程已在子会话内，沿用本桌面看护的撤销逻辑，启动线程和任务队列一起收尾。
+            session_guard.mark_f9(self.desk.halt)
+        self.cancel()
+        return "break"
+
+    def stop_all(self):
+        """只供显式停止按钮调用。主端可手动撤销分身，键盘快捷键走本桌面的独立入口。"""
+        self.desk.stop()
+        self.cancel()
+        if self.desk.host and self.desk.host.draining:
+            self.status.configure(text="等待分身停止回执，可在分身按 F9",fg=RED)
+
     def cancel(self):
         """停止当前任务，丢弃所有未执行项。"""
         self.pending.clear()
@@ -1945,6 +2196,14 @@ class Assistant:
         self.refresh()
 
     def close(self):
-        """等待工作线程释放按键后再关闭界面。"""
+        """主桌面有分身时只关闭主页。其余本地工作仍等待线程释放按键后再退出。"""
+        if self.desk.executor and not self.desk.ending and not self.closing:
+            self.desk.executor.hide_local()
+            return
+        host=self.desk.host
+        if host and (self.desk.viewer or host.logout.active):
+            host.request_leave()
+            return
         self.closing = True
+        self.desk.stop(exit_view=True)
         self.cancel()

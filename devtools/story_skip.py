@@ -12,6 +12,9 @@ REGION=(1810,56,1876,100)
 SIZE=(66,44)
 CENTER=(1843,78)
 PHASE="story_skip"
+# 本地指定的双击节拍，按两次左键按下的起点计时。沿用控制器普通点击的 45 毫秒按住时长。
+DOUBLE_CLICK_INTERVAL=.075
+ICON_HOLD=.045
 
 
 def _geometry():
@@ -161,8 +164,43 @@ def confirm(ctx,point,*,moving=False):
     return valid and enabled(ctx) and (moving or clickable())
 
 
+def _click_icon(ctx):
+    """只为右上双箭头安排两次独立左击。返回实际发出的次数，第二下撤销时保留第一下的结果。"""
+    from devtools import screen_guard
+    ctx._menu_park=None
+    epoch=ctx.focus_epoch
+    # 每次都走原控制器的定位、按下前复核、松键登记和释放。首击成功后才开始计算复点时间。
+    with ctx._press(desktop.wc.VK_LBUTTON,CENTER):
+        first=time.monotonic()
+        ctx.wait(ICON_HOLD)
+    due=first+DOUBLE_CLICK_INTERVAL
+    try:
+        # 清除首击的落点和一次性许可。补读当前按钮，弹框、关闭开关、切窗或人工占键都撤销复点。
+        ctx._watch.discard()
+        # 按普通点击的节拍给界面 12 毫秒响应，计入 75 毫秒总间隔。再通过小块重读判断是否仍可点。
+        ctx.wait(.012)
+        if (not enabled(ctx) or ctx.focus_epoch!=epoch or not clickable() or ctx._watch.busy()
+                or ctx.actions>=ctx.action_limit):
+            return 1
+        # 只在梗概左右两个按钮同时有边框时让给确认流程，避免背景亮线让第二下误取消。
+        if _summary_hint(ctx) and _edges(ctx._strip((533,814,762,876),(229,62))):
+            return 1
+        # 过期的复点交给下一轮识别，不把旧动作带进下一段；第二下仍走移动前和按下前两次图标复核。
+        if ctx.focus_epoch!=epoch or not enabled(ctx) or time.monotonic()>=due+DOUBLE_CLICK_INTERVAL:
+            return 1
+        with ctx._press(desktop.wc.VK_LBUTTON,CENTER,repeat_at=due):
+            gap=(time.monotonic()-first)*1000
+            ctx.wait(ICON_HOLD)
+        ctx.wait(.012)
+        ctx.log(f"已点跳过两次 · 间隔 {gap:.1f} 毫秒")
+        return 2
+    except screen_guard.NavChanged:
+        # 第二下的图标消失或鼠标移开时，首击已经发出，不能在下一帧立即重放整组。
+        return 1
+
+
 def press(ctx,frame,point=CENTER):
-    """只向当前可见的跳过按钮发送一次左击，返回是否确实发出。按下前的冲突只撤销本次定位。"""
+    """双箭头按 75 毫秒节拍连点，梗概里的确认只按一次。返回是否至少发出过一次点击。"""
     from devtools import screen_guard
     if not enabled(ctx) or ctx._frame is not frame or point not in (CENTER,SKIP):
         return False
@@ -171,8 +209,12 @@ def press(ctx,frame,point=CENTER):
     ctx._story_frame=frame
     ctx._story_point=point
     try:
-        ctx.click(*point)
-        ctx.log("已点跳过" if point==CENTER else "已确认跳过剧情")
+        if point==CENTER:
+            if _click_icon(ctx)==1:
+                ctx.log("已点跳过一次 · 未补点")
+        else:
+            ctx.click(*SKIP)
+            ctx.log("已确认跳过剧情")
         return True
     except screen_guard.NavChanged:
         return False
@@ -219,6 +261,7 @@ class Skip:
     def __init__(self):
         """两个按钮各算各的冷却。只有确实看到梗概离开，才允许下一段再次确认。"""
         self.retry_icon=0.
+        self.icon_misses=0
         self.probe=0.
         self.wait_until=0.
         self.told=False
@@ -288,6 +331,7 @@ class Skip:
                 return True
             self.told=False
             self.retry_icon=0.
+            self.icon_misses=0
             return False
         if now<self.retry_icon or ctx._watch.busy():
             return True
@@ -298,11 +342,18 @@ class Skip:
                 self.told=True
             return True
         fresh=frame if frame is not None else _get_frame(ctx)
+        sent=ctx.delivered
         if fresh is not None and shown(fresh) and press(ctx,fresh,CENTER):
             # 按钮连续可见才允许在一秒后重新尝试。若出现梗概，下一帧就核对右侧选项。
             self.wait_until=time.monotonic()+1.
             self.retry_icon=self.wait_until
+            self.icon_misses=0
             self.told=False
+        elif ctx.delivered==sent and enabled(ctx):
+            # 尚未按下时给短闪的图标一次立即复查，随后按秒退避。只影响再找图标，不改变双击和梗概节拍。
+            self.icon_misses=min(self.icon_misses+1,5)
+            self.retry_icon=time.monotonic()+self.icon_misses-1
+            self.wait_until=self.retry_icon+.25
         return True
 
 

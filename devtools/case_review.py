@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 import vision
-from devtools import combat,duel,material_cards as cards,materials,panels,tiers
+from devtools import combat,duel,material_cards as cards,materials,panels,tiers,menu_recovery
 from devtools.feedback import reward as record_reward
 
 
@@ -90,10 +90,15 @@ def wait_entry(ctx,name):
         if frame is not None and (page:=entry_page(frame,name)):
             return page,frame
         ctx.wait(.10)
-    raise RuntimeError("未核实"+name+"的选阶和周次，未进入历练")
+    raise menu_recovery.Unreadable("未核实"+name+"的选阶和周次，未进入历练")
 
 
 def select(ctx,name,tier,*,preview):
+    """只允许重新定位同名周本的选阶页。进入、开战、领取和周次扣减不在可重试的片段内。"""
+    return menu_recovery.route(ctx,lambda:_select(ctx,name,tier,preview=preview),stage=name)
+
+
+def _select(ctx,name,tier,*,preview):
     """从空闲城市、主菜单、历练列表或同名选阶开始。选好后返回本帧报价，不点击进入。"""
     if name not in NAMES:
         raise ValueError("请选择重案回顾中的一个周本")
@@ -105,9 +110,11 @@ def select(ctx,name,tier,*,preview):
     if not page:
         page,frame=panels.start(ctx)
     if page.has("进入历练"):
+        if any(t.text in NAMES and t.text!=name and 80<=t.x<=231 and 20<=t.y<=92 for t in page.labels):
+            raise RuntimeError("当前选阶页与本次周本不符，未切换")
         page=entry_page(frame,name)
         if not page:
-            raise RuntimeError("当前选阶页与本次周本不符，未切换")
+            page,frame=wait_entry(ctx,name)
         if not preview and not combat.confirmed(ctx):
             from devtools import lineup
             page,frame=lineup.leave_preview(ctx,name,page,frame)
@@ -116,11 +123,29 @@ def select(ctx,name,tier,*,preview):
         page,frame=wait_entry(ctx,name)
     ctx.phase="material_enter"
     page,frame,chosen=tiers.select(ctx,name,tier,page,frame)
-    result=inspect(frame,name,tier=chosen)
-    if not result:
-        raise RuntimeError("周本次数、单价或精力未读清，未开始挑战")
-    ctx.log(result.describe())
-    return result,page,frame
+    # 选阶动画可能先显示标题，随后才显示次数和精力。只补读同一关同一档，绝不重新选阶或入场。
+    for image in vision.samples(ctx,initial=frame):
+        if image is None:
+            continue
+        result=inspect(image,name,tier=chosen)
+        if result:
+            current=entry_page(image,name)
+            if current:
+                ctx.log(result.describe())
+                return result,current,image
+    raise RuntimeError("多次核对后仍未读清周本次数、单价或精力，未开始挑战")
+
+
+def practice_target(ctx):
+    """无奖励战斗只接手已在场的指定首领。没有选阶、开战、付费或事后领用的权限。"""
+    data=vars(ctx)
+    name=data.get("practice_stage")
+    if (data.get("task_id")!="case_practice" or name not in NAMES or ctx.paid or ctx.claim_attempted
+            or any(data.get(k) is not None for k in ("case_entry","case_order","last_dungeon",
+                   "_dungeon_entry","_reward_quote","_payment","_reward_delivery","_monthly"))
+            or data.get("_sent") or data.get("_reward_opened")):
+        return None
+    return name
 
 
 def in_battle(frame,name):
@@ -147,6 +172,20 @@ def completed(frame):
         if a[0]==b[0]=="历练完成" and min(a[1],b[1])>=.65:
             return True
     return False
+
+
+def practice_exit_ready(ctx,frame):
+    """无奖励周本胜场只可按 Esc 查看离场询问。正式掉落、未完成战斗及已有弹窗均不适用。"""
+    if (not practice_target(ctx) or frame is None or not completed(frame)
+            or vars(ctx).get("_practice_exit_sent") or possible_prompt(frame) or prompt(frame)
+            or not vision.clear_frame(frame)):
+        return False
+    # 国服 1080p 胜场左上退出图标下方的 Esc 键帽。两次不同裁切都要读全。
+    keys=vision.words_at(frame,(48,80,97,107),(51,81,91,103))
+    if len(keys)!=2 or not all(text=="Esc" and conf>=.65 for text,conf in keys):
+        return False
+    overlay=vision.sections(frame,((692,368,1278,708),(985,482,1435,658))).safe()
+    return not overlay.has("确认","是否","奖励","消耗","退出","暂停","取消","战斗","复苏")
 
 
 def light(frame):
@@ -246,8 +285,8 @@ def widen_view(ctx):
     from devtools import screen_guard
     if ctx.phase!="case_seek":
         return False
-    frame=ctx.frame()
-    if not close_view(ctx,frame):
+    frame=duel.sample(ctx)
+    if frame is None or not close_view(ctx,frame):
         return False
     # 只持有这一帧的后退许可。寻路看护在发送前独立复核，绝无开面板或点击权限。
     ctx._case_back=frame
@@ -382,15 +421,20 @@ class Route:
         from devtools import screen_guard
         ctx=self.ctx
         previous=None
+        observed_epoch=self.epoch
         while True:
             self.check()
+            if self.epoch!=observed_epoch:
+                previous=None
+                observed_epoch=self.epoch
             frame=duel.sample(ctx)
-            if self.epoch!=ctx.focus_epoch or not completed(frame):
+            if self.epoch!=ctx.focus_epoch or self.epoch!=ctx.frame_epoch or not completed(frame):
                 previous=self.lane=None
                 record_reward(ctx,"rw_scene")
                 ctx.wait(.09)
                 continue
             if prompt(frame):
+                previous=None
                 if interaction(frame):
                     record_reward(ctx,"rw_prompt")
                     return None
@@ -513,24 +557,31 @@ def open_offer(ctx):
     record_reward(ctx,"rw_prompt_wait")
     # 背景粒子偶尔短暂盖住交互标题。最多等 16 秒、60 次，只有看护明确未按下才可重新取帧。
     opened=False
+    retries=0
     deadline=time.monotonic()+16
     for attempt in range(60):
         ctx.check()
         if time.monotonic()>=deadline:
             break
-        frame=ctx.frame()
+        frame=duel.sample(ctx)
         if attempt==4:
             ctx.log("周本领奖提示正在变化，原地重新确认")
-        if not interaction(frame):
+        if frame is None or not interaction(frame):
             ctx.wait(.10)
             continue
+        sent=ctx.delivered
         try:
             record_reward(ctx,"rw_open")
             ctx.key("interact",.06)
         except screen_guard.SeekChanged:
-            # 此异常仅由输入前检查抛出。F9、失焦、验证、已经按下及其余异常不进入重试。
+            # 如实际已按过则只等结果。只有计数未增加时才重读，不能把已按下当作一次未送达。
+            if ctx.delivered!=sent:
+                opened=True
+                break
             record_reward(ctx,"rw_retry")
-            ctx.wait(.12)
+            retries+=1
+            if not vision.wait_retry(ctx,retries,deadline=deadline):
+                break
             continue
         opened=True
         break
@@ -568,7 +619,8 @@ def balance(frame):
     dot=frame[474:481,1311:1318].mean(axis=(0,1))
     if dot[2]<155 or dot[1]<125 or not _empty_row(frame):
         return None
-    vision.check_timed_panel(frame)
+    if not vision.clear_frame(frame):
+        return None
     title,tip,price,number,a,b,yes,no,multiplier=vision.words_at(frame,*_QUOTATION)
     if (title[0]!=yes[0] or yes[0]!="领取奖励" or no[0]!="放弃奖励"
             or tip[0]!="可消耗精力领取对应奖励，请确认是否领取"
@@ -617,20 +669,27 @@ def report(frame):
 
 
 def exit_allowed(ctx,frame):
-    """只有已结清的周本凭据可以点成功页的确认，阶段间不保留第二次点击权限。"""
+    """只允许在已收到成功提示的原窗口关闭一次掉落页。收据保持待核，不能再次领取。"""
     from devtools import receipts
     token=vars(ctx).get("_case_received")
     return bool(ctx.task_id=="case_run" and isinstance(token,receipts.Ticket) and token.name=="case_run"
-                and token.owner==ctx.ledger.owner==ctx.energy_session.key and not vars(ctx).get("_payment")
+                and token.owner==ctx.ledger.owner==ctx.energy_session.key and vars(ctx).get("_payment") is token
+                and vars(ctx).get("_reward_success") is token and vars(ctx).get("_sent") is True
+                and receipts.same_delivery(ctx,token) and token in ctx.ledger.pending()
                 and not vars(ctx).get("_case_exited") and report(frame))
 
 
 def leave(ctx):
     """只点一次已到账页面的确认，返回时保留阶段以便复查是否还在场内。"""
     ctx.phase="case_exit"
-    for _ in range(16):
-        if exit_allowed(ctx,duel.sample(ctx)):
-            ctx.click(959,989)
+    from devtools import menu_recovery
+    # 先沿用周本掉落动画的短轮询，动画之后还有完整五次退避。每次都从本场收据与新帧重新定位。
+    for attempt in range(16+vision.MAX_RETRIES):
+        ctx.check()
+        if attempt>=16:
+            vision.wait_retry(ctx,attempt-15)
+        frame=duel.sample(ctx)
+        if frame is not None and exit_allowed(ctx,frame) and menu_recovery.try_exit(ctx,(959,989)):
             ctx._case_exited=True
             ctx.log("已确认周本掉落")
             return
@@ -681,10 +740,10 @@ def claim(ctx,entry):
         consecutive=consecutive+1 if result else 0
         if consecutive>=2 and receipts.same_delivery(ctx,token):
             ctx._reward_success=token
-            receipts.finish(ctx,token,token.before-PRICE)
+            # 成功页只证明收到掉落。此时不更新周次数或精力锁，保留原票至同关选阶实读。
             ctx._case_received=token
             record_reward(ctx,"rw_received")
-            ctx.log(f"周本成功领取一次，消耗 {PRICE} 点，按回执剩余 {token.before-PRICE}/240")
+            ctx.log("已见周本成功页，正在核对原关阶数、次数和精力")
             return token
     record_reward(ctx,"rw_unconfirmed")
     raise RuntimeError("未核实本场周本成功页，保留待核对记录，不再次领取")
@@ -771,8 +830,14 @@ def fight(ctx,name,tier):
     if not offer.remaining or offer.energy<PRICE:
         raise RuntimeError("周次数已用完或精力不足 60，未进本，不补充")
     ctx.case_entry=offer
-    if not verify_entry(ctx,frame,offer):
+    # 核号与同步周次可能比旧图有效期长。仅重读原场关联的两个新画面，不能再次授权或记账。
+    if not vision.steady_value(ctx,lambda current:verify_entry(ctx,current,offer) or None):
         raise RuntimeError("未能复核周本入场条件，未开战")
+    frame=ctx._frame
+    page=entry_page(frame,name)
+    if page is None:
+        raise RuntimeError("周本原报价的关卡或等阶已变化，未开战")
+    ctx._tier_read=(frame,page)
     button=page.only(("进入历练",),(1490,956,1810,1025))
     panels._enter(ctx,name,frame,button,tier=offer.tier)
     staging(ctx)
@@ -800,11 +865,23 @@ def observe_entry(ctx,entry):
         notify("case",(owner,entry))
 
 
+def verified_return(ctx,token):
+    """结算时再检查原票、同场入场信息和离场后的两帧读数。只返回是否可以结清一次周本。"""
+    entry=vars(ctx).get("case_entry")
+    state=vars(ctx).get("_case_recheck")
+    return bool(ctx.task_id=="case_run" and ctx.phase=="case_recheck" and vars(ctx).get("_case_exited")
+                and vars(ctx).get("_case_received") is token and vars(ctx).get("_reward_success") is token
+                and isinstance(entry,Entry) and isinstance(state,Entry)
+                and entry.name==state.name and entry.tier==state.tier==token.level
+                and entry.remaining-1==state.remaining and state.energy-token.before+token.cost in (0,1))
+
+
 def verify_return(ctx,entry,token):
     """确认掉落后会自动回到同名选阶。核对本周少一次及实际余额，不再寻找支付入口。"""
     ctx.phase="case_recheck"
     end=time.monotonic()+42
     previous=None
+    from devtools import receipts
     for _ in range(250):
         ctx.check()
         if time.monotonic()>=end:
@@ -812,6 +889,7 @@ def verify_return(ctx,entry,token):
         frame=duel.sample(ctx)
         # 加载时只找周次数栏附近的字，避免黑场反复调用选阶识别。
         if frame is None or (frame[94:139,28:276].min(2)>160).sum()<80:
+            previous=None
             ctx.wait(.16)
             continue
         state=inspect(frame,entry.name,tier=entry.tier)
@@ -819,6 +897,14 @@ def verify_return(ctx,entry,token):
             if (state.remaining!=entry.remaining-1 or
                     state.energy-token.before+token.cost not in (0,1)):
                 raise RuntimeError("周本已到账，复读次数或余额有变化，停在选阶页，不会重打")
+            # 原价整笔扣减与这段时间可能恢复的 1 点分别记录。先认证原号和连续前台，再解除费用锁。
+            if (not receipts.same_delivery(ctx,token) or ctx.energy_session.verify_account(ctx)!=token.owner
+                    or not receipts.same_delivery(ctx,token)):
+                raise RuntimeError("周本回读时窗口或账号有变化，保留待核对记录")
+            ctx._case_recheck=state
+            receipts.finish(ctx,token,token.before-token.cost)
+            # 同号周次数和余额已核清。后续展示快照写入失败不再把本次扣费描述成待核。
+            ctx.log("周本本次已核账 · 次数减少一次，当前精力 "+str(state.energy))
             observe_entry(ctx,state)
             ctx.log("周本复核完成 · "+state.describe())
             return state

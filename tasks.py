@@ -1,5 +1,6 @@
 """任务运行器。先验证本次选择和资源授权，再绑定一个游戏窗口执行。"""
 import threading
+import time
 from types import SimpleNamespace
 from dataclasses import dataclass
 
@@ -140,7 +141,7 @@ def estimate(ctx, plan):
     cost, reserve, limit = plan
     # 漏一帧只清空连续计数。已读到的另一份真实余额、行程或遮挡，不能用后来的多数覆盖。
     before=previous=None
-    for fresh in vision.samples(ctx,attempts=5,pause=.12,notify_after=2):
+    for fresh in vision.pairs(ctx,pause=.12):
         if fresh is None:
             previous=None
             continue
@@ -237,6 +238,13 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
         settings=Settings()
     if not isinstance(settings,Settings):
         raise ValueError("任务选项格式不正确")
+    if task_id!="estimate":
+        # 命令行直接调用本入口，图形端和分身则沿用用户确认时的原日。任务中途不重新签发额度。
+        today=energy_clock.day(int(time.time()))
+        if getattr(stop,"_maid49_day",None) is None:
+            stop._maid49_day=today
+        elif stop._maid49_day!=today:
+            raise RuntimeError("已跨游戏日，请重新确认本次任务")
     if trial_rows is not None:
         if task_id!="sequence" or case_order is not None or expected_account is not None:
             raise ValueError("日常试跑不得接入其他任务、周本或跨日重启")
@@ -286,11 +294,11 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
         raise ValueError("手动槽位仅可记账或做免费任务，消费须切到自动识别账号后重新确认")
     if task_id=="daily_plan":
         from devtools import daily_runner,full_daily
-        # 启动和执行分别在互斥区里核对一次旧收据，二者共享同一窗口和急停标志。
+        # 启动和执行在各自的互斥区内核对原窗口，共用本次急停标志。
         daily_runner.validate(plan,settings)
         if plan.cases:
             raise ValueError("请从今日计划先核对重案次数，再安排普通副本")
-        expected_game=full_daily._start(stop,log,settings,focus_wait,kinds=receipts.topics(task_id,plan),
+        expected_game=full_daily._start(stop,log,settings,focus_wait,kinds=receipts.preflight_topics(task_id,plan),
                                          on_update=on_update,bound_game=expected_game,expected_account=expected_account)
         # 只把正式预检已核实的窗口回交今日计划编排器。窗外日志开关不能决定原窗口绑定。
         if on_update is not None:
@@ -327,7 +335,7 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
     # 先校验连刷参数。普通任务与只读试算均不携带消费授权。
     quota = repeat.validate(plan,stage=settings.repeat_stage) if task_id == "repeat" else None
     active=task_id!="estimate"
-    kinds=receipts.topics(task_id,plan,settings.footprints,resume=settings.resume,refill_keep=settings.refill_keep)
+    kinds=receipts.preflight_topics(task_id,plan,settings.footprints,resume=settings.resume,refill_keep=settings.refill_keep)
     paid=bool(receipts.CHARGES.intersection(kinds))
     # 待机时插入的手动任务需要绑定原账号。正式入口同时交出本次窗口和账号，缺一不接。
     manual_owner=getattr(stop,"_maid49_owner",None)
@@ -347,12 +355,23 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
                                          bound_game=expected_game,expected_account=expected_account,
                                          task_key="sequence",task_plan=plan)
         full_daily._alive(stop)
-    with desktop.exclusive(),run_history.managed(task_id,active,paid,on_update,log,stop) as (prefs,history):
-        # 同一窗口锁中预读上轮尚无回执的领取。只有会领取的项目才访问本地核对文件。
+    elif task_id in ("energy_read","travel_read") and expected_game is None:
+        # 分身重接或主桌面已有窗口时也要检查开始页。冷启动已经交接原窗，不再执行第二次预检。
+        # 只使用刷新本身的权限，不运行日常项目，不代领其他奖励或继承消费额度。
+        from devtools import full_daily
+        expected_game=full_daily._start(stop,log,settings,focus_wait,kinds=kinds,on_update=on_update,
+                                         task_key=task_id,task_plan=plan)
+        full_daily._alive(stop)
+    # 分身手动启动先留出本人切窗的机会。已交接的原窗沿用交接结果，不再等待第二次。
+    manual=(stop,log,focus_wait) if active and not settings.focus_game and expected_game is None else None
+    with desktop.exclusive(manual_start=manual) as original,run_history.managed(task_id,active,paid,on_update,log,stop) as (prefs,history):
+        # 只为本次任务建立防重状态。新任务始终从游戏界面重新取证。
         ledger=receipts.Ledger() if kinds else None
         if ledger is not None:
             ledger.require_clear(kinds,preflight=True)
-        game=desktop.locate(restore=active and settings.focus_game,stop=stop,expected_game=expected_game)
+        game=desktop.locate(restore=active and settings.focus_game,stop=stop,expected_game=expected_game or original)
+        if original is not None:
+            original.verify()
         # 每段重新查找后必须匹配原进程、窗口位置和尺寸。交接不允许附着到用户另开的游戏。
         if expected_game is not None:
             if game!=expected_game:
@@ -407,7 +426,11 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
         ctx.preferences=prefs
         ctx.paid=paid
         ctx.task_id=task_id
-        # 红藤启动最多申请一次前台。局内续打有独立时限和空闲检测，绝不套用通用自动切回。
+        # 普通红藤只有明确选择手动或自动续局时，启动与选角才共用一个限时等待器。
+        # 此处已排除教学、行程领取和预览。地图传送、核号、领奖仍走原保护，不套通用自动切回。
+        if active and settings.vine_focus:
+            from engine.vine_focus import ReturnToTable
+            ctx.vine_lobby_focus=ReturnToTable(game,settings.focus_game)
         ctx.auto_focus=active and settings.focus_game and task_id not in ("vine","vine_reward")
         ctx.auto_monthly=active and monthly.enabled(task_id,settings,plan)
         ctx.run_record=history
@@ -562,10 +585,10 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
                 else:
                     result=coffee.run(ctx,modes[task_id],level=settings.level,resume=settings.resume)
                 if vars(ctx).get("coffee_ticket") is not None:
-                    # 制作完成不代表待核对的开局行程已结清。阻止成功状态覆盖持久锁。
+                    # 没有读清本局的领取结果时，不得把制作完成当成已经领到，也不能重开。
                     recovery.record(ctx,task_id,"itinerary_uncertain","locked")
                     log(result)
-                    raise RuntimeError("开局行程待核对，未重新扣费")
+                    raise RuntimeError("本局结果没有读清，未重复点击。行程以下次刷新为准")
             ctx.check()
             return result
 
@@ -584,7 +607,11 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
             try:
                 if active and settings.focus_game and expected_game is None and task_id!="daily_plan":
                     ctx.request_focus()
-                ctx.focus(focus_wait)
+                if active and settings.vine_focus and expected_game is None:
+                    from engine.vine_focus import start_focus
+                    start_focus(ctx,focus_wait)
+                else:
+                    ctx.focus(focus_wait)
             except (RuntimeError, OSError, desktop.pywintypes.error):
                 if active:
                     recovery.record(ctx, task_id, desktop.stop_event(ctx) if stop.is_set() else "no_focus", "stopped")
@@ -597,10 +624,15 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
             if active and prefs.show_progress and on_update is not None:
                 on_update("window",game)
             # 月卡可能在登录或换日时挡住编号。接管成功后优先检查，不在启动器或只读检测中点击。
+            # 仅正式计划和手动刷新体力的开局可补读换页。活动、周本、试跑、月卡与核销不自动跳转。
+            account_start=active and task_id in ("daily_plan","energy_read")
             if expected_account is not None:
                 from contextlib import closing
                 with closing(energy_clock.Book()) as check_book:
-                    if energy_clock.identify(ctx,check_book,warmup=True)!=expected_account:
+                    owner=energy_clock.identify(ctx,check_book,warmup=True,startup=account_start)
+                    if owner is None and account_start:
+                        raise RuntimeError("多次核对仍未读清账号编号")
+                    if owner!=expected_account:
                         raise RuntimeError("未核实同一账号，未继续计划")
             if ctx.auto_monthly:
                 ctx.guard_login_reward()
@@ -623,14 +655,16 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
                             if paid and not weekly:
                                 from devtools import task_timing
                                 task_timing.mark("verify_account")
-                                record.authorize(ctx,kinds,expected_account=expected_account)
+                                record.authorize(ctx,kinds,expected_account=expected_account,startup=account_start)
                             else:
                                 # 周本入口可能从主菜单进入。先绑定可见账号，最迟在同名选阶页强制验号和查锁。
                                 if expected_account is not None:
-                                    if record.verify_account(ctx)!=expected_account:
+                                    if record.verify_account(ctx,startup=account_start)!=expected_account:
                                         raise RuntimeError("本轮账号有变化，未继续")
                                 else:
-                                    record.bind(ctx)
+                                    # 未绑定的免费刷新仍可展示临时数值，绝不拿余额推断身份或套用上一次的号。
+                                    probe=account_start and record.profile==energy_clock.AUTO
+                                    record.bind(ctx,warmup=probe,startup=probe)
                             # 任务刚确认账号就切换整张概览，避免在新号运行期间继续显示旧号的余额和档位。
                             if tracks_daily and on_update is not None:
                                 on_update("dashboard",(record.key,None,None))
@@ -642,7 +676,7 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
                                 log(record.summary())
                             ctx.energy_session=None
                 except sqlite3.Error as exc:
-                    raise RuntimeError("本机精力记录暂不可用，已停止。若有待核对的领取请先检查") from exc
+                    raise RuntimeError("本机精力记录暂不可用，未重复操作") from exc
             if not active:
                 return operation()
             # 路线依赖起点和朝向，恢复后不能保证两者不变，故仅记录异常。

@@ -91,8 +91,9 @@ def reread(frame,items):
     if frame is None or frame.shape[:2]!=(1080,1920) or not items:
         return False
     words,_=vision.reader().text_recognizer([frame[y-h:y+h,x-w:x+w] for x,y,w,h,_ in items])
-    return len(words)==len(items) and all(
-        q>=.65 and t.strip() in choices for (t,q),(*_,choices) in zip(words,items))
+    # 大厅页名可模糊识别。回合数、角色、挑战及结算按钮仍要求相同文字和原分数。
+    return words is not None and len(words)==len(items) and all(
+        vision.page_word(t.strip(),q,choices) for (t,q),(*_,choices) in zip(words,items))
 
 
 # 四阶统计中“竞”会被全页识别成“竟”。只把实测的完整房名和进度作为同一处读数。
@@ -222,13 +223,99 @@ def report_close(page):
     return page.only(("点击空白处继续",),(863,981,1051,1027))
 
 
-def _roaming(page,frame):
-    """确认大厅左下漫游标题。通关后，紧邻标题的角标数字偶尔并入整行，裁掉角标再核实。"""
-    titles=[t for t in page.labels if abs(t.x-155)<=68 and 831<=t.y<=912 and "红藤漫游" in t.text]
+# 1080p 大厅固定标题、两个左下入口与右下通关数。沿用下方大厅校验框，交易框取原位文字的内外两圈。
+# 每项包含整页搜索范围、中心、两种半宽高与可接受的完整文字。局部结果只补原区域，不代替挑战按钮。
+_COUNTS=tuple(f"已通关{n}/{total}" for total in (8,3) for n in range(total+1))
+_LOBBY_TEXT=(
+    ((124,45,194,87),159,66,((55,18),(58,22)),NAMES),
+    ((87,831,223,912),155,873,((42,16),(45,18)),("红藤漫游",)),
+    ((105,940,235,1015),155,975,((45,17),(49,20)),("秘密交易",)),
+    ((1586,970,1773,1020),1684,992,((51,22),(58,22)),_COUNTS),
+)
+
+
+def room_title(page):
+    """仅用于引导补读，不能代替包厢角色、金框和档位。"""
+    return bool(page.has("关卡选择") or page.only(("关卡选择",),(94,66,224,106)))
+
+
+def lobby_title(page,*,guide=False):
+    """大厅的实测标题位置。左侧返回图案连读成 7 时保留原位置及高分限制。"""
+    titles=[t for t in page.labels if abs(t.x-159)<35 and abs(t.y-66)<21]
     if len(titles)!=1:
         return False
     title=titles[0]
-    if title.text=="红藤漫游" and title.confidence>=.65:
+    return bool(vision.page_word(title.text,title.confidence,NAMES)
+                or not guide and title.text in ("7红藤秘奔","7红藤秘弈")
+                and abs(title.x-143)<=8 and title.confidence>=.65)
+
+
+def lobby_titles(page,frame):
+    """只有大厅左上与左下两处同时成立才进入角色判断，编号、锁和进度各自实读。"""
+    return bool(frame is not None and lobby_title(page) and _roaming(page,frame)
+                and page.only(("秘密交易",),(105,940,235,1015)) and not room_title(page))
+
+
+def _lobby_word(text,score,names):
+    """两种实测的同名活动标题归一。通关数不在普通页名集合，必须原文且达到原阈值。"""
+    word=vision.page_word(text,score,names)
+    return NAMES[0] if names is NAMES and word else word
+
+
+def lobby_page(page,frame):
+    """按原页 page 与同一帧 frame 补读普通大厅。返回带实读标签的新页，位置冲突或证据不足时保留原页。"""
+    if (frame is None or frame.shape[:2]!=(1080,1920) or page.blocking_notice()
+            or room_title(page) or page.has("进入红藤","是否","取消","放弃","领取","退出","结算","确认","确定","消耗")):
+        return page
+    # 至少两个不同区域已有大厅文字才尝试补读。其他页面上的单个「挑战」不构成候选。
+    hints=0
+    missing=[]
+    for (left,top,right,bottom),x,y,sizes,names in _LOBBY_TEXT:
+        here=[a for a in page.labels if left<=a.x<=right and top<=a.y<=bottom]
+        matches=[a for a in here if a.text in names or _lobby_word(a.text,a.confidence,names)
+                 or (names is NAMES and a.text in ("7红藤秘奔","7红藤秘弈"))
+                 or (y==873 and re.fullmatch(r"红藤漫游[0-9]{1,2}",a.text))]
+        if len(matches)==1:
+            hints+=1
+            if matches[0].confidence>=.65 or matches[0].text not in names:
+                continue
+        # 不改变原位有其他文字、同名重复或旧局显示进行中的区域，避免将两种页面拼在一起。
+        if (here and (len(here)!=1 or len(matches)!=1)
+                or any(a.text in names and a not in here for a in page.labels)
+                or names is _COUNTS and page.has("进行中","难度","重新开始")):
+            continue
+        missing.append((x,y,sizes,names,matches[0] if matches else None))
+    if page.only(("挑战",),(1610,920,1750,970)):
+        hints+=1
+    if hints<2 or not missing:
+        return page
+    page.safe()
+    boxes=[(x-w,y-h,x+w,y+h) for x,y,sizes,_,_ in missing for w,h in sizes]
+    words=vision.words_at(frame,*boxes)
+    if len(words)!=len(boxes):
+        return page
+    labels=list(page.labels)
+    for i,(x,y,_,names,weak) in enumerate(missing):
+        # 两圈必须指向同一标题或同一精确数值。低分原文与新读数冲突时不更换原行。
+        (a,qa),(b,qb)=words[2*i:2*i+2]
+        word=_lobby_word(a,qa,names)
+        if (not word or word!=_lobby_word(b,qb,names)
+                or weak and word!=_lobby_word(weak.text,1.,names)):
+            continue
+        if weak:
+            labels.remove(weak)
+        labels.append(vision.Label(word,x,y,min(qa,qb)))
+    return vision.Page(tuple(labels))
+
+
+def _roaming(page,frame):
+    """确认大厅左下漫游标题。通关后，紧邻标题的角标数字偶尔并入整行，裁掉角标再核实。"""
+    titles=[t for t in page.labels if abs(t.x-155)<=68 and 831<=t.y<=912
+            and ("红藤漫游" in t.text or vision.page_word(t.text,t.confidence,("红藤漫游",)))]
+    if len(titles)!=1:
+        return False
+    title=titles[0]
+    if vision.page_word(title.text,title.confidence,("红藤漫游",)):
         return True
     return bool(re.fullmatch(r"红藤漫游[0-9]{0,2}",title.text)
                 and reread(frame,[(155,873,42,16,("红藤漫游",)),(155,873,45,18,("红藤漫游",))]))
@@ -276,11 +363,11 @@ def opponent(page,frame):
             or sum(t.text=="挑战" for t in page.labels)>1):
         return None
     # 第一牌组共八关，后续牌组在大厅显示三关。只用进度识别入口，不据此选择档位。
-    count=page.only(tuple(f"已通关{n}/{total}" for total in (8,3) for n in range(total+1)),(1586,970,1773,1020))
+    count=page.only(_COUNTS,(1586,970,1773,1020))
     if not count:
         # 已经进行中的挑战仍可进入对应的大关。这里只允许查看，不重新开局或结束原有进度。
         if (lobby_progress(page,frame) and _challenge_text(frame)
-                and page.has(*NAMES) and reread(frame,[(159,66,58,22,NAMES)])):
+                and lobby_title(page) and reread(frame,[(159,66,58,22,NAMES)])):
             return vision.Label("挑战",1680,948)
         return None
     if sum("已通关" in t.text for t in page.labels)!=1:
@@ -292,13 +379,7 @@ def opponent(page,frame):
     elif (not _roaming(page,frame)
             or not reread(frame,[(1684,992,51,22,(count.text,)),(1684,992,58,22,(count.text,))])):
         return None
-    # 整页标题偶尔会连读左侧返回图案为 7。仅接收实拍原位的这一个前缀，仍需双框核对干净标题。
-    titles=[a for a in page.labels if abs(a.x-159)<35 and abs(a.y-66)<21]
-    if len(titles)!=1:
-        return None
-    title=titles[0]
-    if title.text not in NAMES and not (not guide and title.text in ("7红藤秘奔","7红藤秘弈")
-            and abs(title.x-143)<=8 and title.confidence>=.65):
+    if not lobby_title(page,guide=guide):
         return None
     # 挑战图案缺失和识别到别的按钮分开处理。其他位置的同名按钮或原位冲突始终拦截。
     buttons=[a for a in page.labels if 1610<a.x<1750 and 920<a.y<970]
@@ -412,11 +493,16 @@ def room_candidate(frame):
     if any(tile.std()<8 for tile in tiles):
         return None
     rows,_=vision.reader().text_recognizer(tiles)
-    if len(rows)!=len(tiles) or any(score<.55 for _,score in rows):
+    # 前五框按普通页名和实际位置判别。最后一框仍由 room() 两个独立按钮框精读。
+    if rows is None or len(rows)!=len(tiles) or rows[-1][1]<.55:
         return None
     values=tuple(unicodedata.normalize("NFKC","".join(w.split())) for w,_ in rows)
-    if values[0] not in NAMES or values[1:]!=("关卡选择","常规回合数","首通奖励","竞秘奖励","开始竞秘"):
+    # 这五条均为关卡列表原位页签，首帧可容错。按钮文字、行数、角色与下一帧完整页仍分别核对。
+    expected=(NAMES,("关卡选择",),("常规回合数",),("首通奖励",),("竞秘奖励",))
+    titles=tuple(vision.page_word(word,q,names) for word,(_,q),names in zip(values,rows,expected))
+    if not all(titles) or values[-1]!="开始竞秘":
         return None
+    values=(*titles,values[-1])
     labels=[vision.Label(word,(l+r)//2,(t+b)//2,float(score))
             for word,(_,score),(l,t,r,b) in zip(values[:-1],rows,boxes)]
     button=vision.Label("开始竞秘",1668,990,float(rows[-1][1]))
@@ -485,6 +571,13 @@ def read_rows(frame,start):
                 # 即使 01 的下半栏在加载中也绝不会把第三关误判成它的最高难度。
                 values,_=vision.reader().text_recognizer([frame[791:896,357:489],frame[797:896,366:495]])
                 ids={int(t) for t,q in values if re.fullmatch("0[1-6]",t) and q>=.52}
+                if not ids:
+                    # 三档列表只在编号漏读时补读姓名。沿用 same_role 中心和范围，两框高分同名才补号。
+                    names={deck.role:k for k,deck in DECKS.items() if k!=1}
+                    words=vision.words_at(frame,(479,842,662,907),(491,846,651,903))
+                    if (len(words)==2 and words[0][0]==words[1][0] and words[0][0] in names
+                            and min(q for _,q in words)>=.65):
+                        ids.add(names[words[0][0]])
                 if len(ids)==1 and 1 not in ids:
                     return Room(selected,available,start,cleared,total=3,chapter=ids.pop())
             return None
@@ -510,7 +603,7 @@ def instruction(page):
     if hint and page.only(("点击任意处继续",),(1110,1026,1380,1066)):
         return hint
     if page.has("点击开始","任意处继续"):
-        raise RuntimeError("开局提示未完整出现，未开始")
+        raise Moving("开局提示未完整出现，未开始")
     return None
 
 
@@ -525,21 +618,80 @@ TIPS={
 }
 
 
-def shop_labels(page,frame):
-    """实机商店的下一回合按钮扫光时会降至 0.63，只对原位出现的完整同名逐一复核。"""
-    if frame is None or not page.has("桌边服务") or not page.has("下一回合"):
+def round_banner(page):
+    """横幅标题仅作提示。错字时必须另有原位回合编号和继续原文，不能走无按钮的旧版点击。"""
+    if page.has("回合开始") and page.has("对手得分"):
+        return True
+    return bool(page.has("点击空白处继续")
+                and (page.has("回合开始") or page.only(("回合开始",),(295,108,1640,700)))
+                and (page.has("对手得分") or page.only(("对手得分",),(280,190,1660,874)))
+                and sum(364<t.x<530 and 542<t.y<613 and t.confidence>=.65
+                        and bool(re.fullmatch(r"回合[0-9]{1,2}/[0-9]{1,2}",t.text)) for t in page.labels)==1)
+
+
+def banner_labels(page,frame):
+    """在回合横幅上补读同一处低分的继续文字，返回原页或已核实的新页，绝不合成缺失的按钮。"""
+    if (frame is None or not page.has("点击空白处继续")
+            or not (round_banner(page) or page.has("回合开始","竞秘成功","胜利奖励")
+                    and page.has("对手得分","秘密线索"))):
         return page
-    hits=[t for t in page.labels if t.text=="下一回合" and abs(t.x-1206)<25 and abs(t.y-968)<16]
-    if len(hits)==1 and hits[0].confidence<.65:
+    # 沿用小回合横幅底部的继续区。最终统计的提示位于更低处，不能只凭同名文字跨页点击。
+    hits=[t for t in page.labels if t.text=="点击空白处继续" and 870<=t.x<=1050 and 929<=t.y<=1002]
+    if len(hits)!=1 or hits[0].confidence>=.65:
+        return page
+    label=hits[0]
+    # 在实读中心分别取原按钮宽度的内外框。两个裁剪都须逐字命中并达到原 0.65 门槛。
+    if not reread(frame,[(label.x,label.y,w,h,(label.text,)) for w,h in ((82,18),(90,22))]):
+        return page
+    return vision.Page(tuple(vision.Label(t.text,t.x,t.y,.65) if t is label else t for t in page.labels))
+
+
+_SHOP_TITLE=(435,206,590,287)
+
+
+def shop_heading(page):
+    """仅作桌边服务的补读线索，不能用作忽略价格或操作的凭据。"""
+    return bool(page.has("桌边服务") or page.only(("桌边服务",),_SHOP_TITLE))
+
+
+def shop_labels(page,frame):
+    """标题错字只引导同帧双裁剪。下一回合与标题都要实读原文，拒绝同一位置的其他操作。"""
+    if frame is None or not shop_heading(page):
+        return page
+    title=page.only(("桌边服务",),_SHOP_TITLE)
+    if not title:
+        return page
+    if not page.exact(("桌边服务",),_SHOP_TITLE):
+        # 原位标题有误时先找独立的店内说明。任何资源提示均留在原页给后续校验。
+        if not page.has("知情者","火漆印章","更换","收买"):
+            return page
+        checks=vision.words_at(frame,*((title.x-w,title.y-h,title.x+w,title.y+h) for w,h in ((55,20),(61,23))))
+        if not all(text=="桌边服务" and q>=.65 for text,q in checks):
+            return page
+        original=[t for t in page.labels if (t.x,t.y)==(title.x,title.y)]
+        if len(original)!=1 or original[0].text!=title.text and not vision.page_word(
+                original[0].text,original[0].confidence,("桌边服务",)):
+            return page
+        page=vision.Page(tuple(vision.Label("桌边服务",t.x,t.y,min(q for _,q in checks))
+                               if t is original[0] else t for t in page.labels))
+    hits=[t for t in page.labels if t.text=="下一回合"]
+    if len(hits)>1 or hits and not (abs(hits[0].x-1206)<25 and abs(hits[0].y-968)<16):
+        return page
+    if not hits or hits[0].confidence<.65:
+        if (any(t.text!="下一回合" and abs(t.x-1206)<=76 and abs(t.y-968)<=25 for t in page.labels)
+                or not hits and not page.has("知情者","火漆印章","更换","收买")):
+            return page
         if not reread(frame,[(1206,968,49,18,("下一回合",)),(1206,968,53,21,("下一回合",))]):
             raise Moving("桌边服务的下一回合提示不稳定，未输入")
+        if not hits:
+            return vision.Page((*page.labels,vision.Label("下一回合",1206,968,.65)))
         return vision.Page(tuple(vision.Label(t.text,t.x,t.y,.65) if t is hits[0] else t for t in page.labels))
     return page
 
 
 def shop_transition(page):
     """识别桌边过渡帧。仅货架价签尚在、导航未恢复时原地等待，不据此继续或购买。"""
-    if not page.has("购买") or not page.has("知情者","桌边服务","火漆印章"):
+    if not page.has("购买") or not (shop_heading(page) or page.has("知情者","火漆印章")):
         return False
     # 完整导航出现时仍必须严格核对，弹窗、费项和其他位置的购买不得当成动画。
     others=shop_content(page)
@@ -567,7 +719,7 @@ def _price_tag(label,*,transition=False):
 
 def shop_content(page):
     """仅在桌边服务页排除四件商品下面的价格字样，保留其余购买、确认、支付及异常提示。"""
-    if not (page.has("桌边服务") and page.only(("下一回合",),table_fields.NEXT_ROUND)):
+    if not (page.exact(("桌边服务",),_SHOP_TITLE) and page.exact(("下一回合",),table_fields.NEXT_ROUND)):
         return page
     return vision.Page(tuple(t for t in page.labels if not _price_tag(t)))
 
@@ -964,13 +1116,13 @@ def crown_order(frame):
 
 def reorder(ctx):
     """最后核对一次图标。只拖一次，必须读到金蓝顺序的两帧回执才能继续。"""
-    if crown_order(ctx.frame())!="蓝金":
-        raise RuntimeError("两枚皇冠顺序有变，未拖动")
+    vision.require_view(ctx,lambda frame:crown_order(frame)=="蓝金","教学皇冠原始顺序")
     ctx.reorder_crowns()
     stable=0
     for _ in range(42):
         ctx.check()
-        stable=stable+1 if crown_order(ctx.frame())=="金蓝" else 0
+        frame=vision.observe(ctx)
+        stable=stable+1 if frame is not None and crown_order(frame)=="金蓝" else 0
         if stable>=2:
             ctx.log("已核实金月在前、默契在后")
             return
@@ -1079,14 +1231,12 @@ def guided_submit(ctx,frame,button,kind):
     if kind not in expected:
         return False
     # 弃牌与出牌都只取一次新帧，弃牌看原位按钮，出牌看金色扫光下的深色字形。
+    # 只重读当前手牌与同一按钮，不重选已举起的牌或再次出牌。
     if kind=="教学·弃掉末五张":
-        fresh=vision.unchanged(ctx,frame,button)
+        vision.unchanged(ctx,frame,button,accept=lambda fresh:marked(fresh,*expected[kind]))
     else:
-        fresh=ctx.frame()
-        if not ink(frame,fresh,button):
-            raise RuntimeError("出牌按钮已经变化，未点击")
-    if not marked(fresh,*expected[kind]):
-        raise RuntimeError("教学出牌时组牌或文字已变化，未提交")
+        vision.require_view(ctx,lambda fresh:ink(frame,fresh,button) and marked(fresh,*expected[kind]),
+                            "教学牌型及出牌按钮")
     return True
 
 

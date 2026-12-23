@@ -28,30 +28,56 @@ def collected(frame):
     return return_button(vision.scan(frame).safe())
 
 
-def _back_to_list(ctx,level):
-    """已核账的关卡只按一次左侧退出。等两帧相同星数后返回关卡列表，不点领取或重新挑战。"""
+def _back_to_list(ctx,level,*,failed=False):
+    """已核账才按左侧退出。失败页已经发过退出，只回读列表，不要求零星关得星。峰值无关号。"""
     import vision
-    if vars(ctx).get("coffee_ticket") is not None:
+    from devtools import menu_recovery
+    ticket=vars(ctx).get("_failed_coffee_ticket" if failed else "_coffee_delivered")
+    if (not ticket or ticket.level!=level or ticket.owner!=ctx.ledger.owner or ticket.owner!=ctx.energy_session.key
+            or vars(ctx).get("coffee_ticket") is not None or vars(ctx).get("_payment") is not None
+            or ticket in ctx.ledger.pending() or (level is None)!=(ticket.name=="peak")):
         return None
-    sent=False
+    sent=failed
+    changes=0
     until=time.monotonic()+22
     previous=None
+    epoch=ctx.focus_epoch
     while time.monotonic()<until:
         ctx.check()
-        frame=barista._read_frame(ctx,transition=True)
-        levels=barista.inspect_levels(frame)
-        if levels and barista.menu_label(frame):
-            if levels==previous and len(levels)>=level and levels[level-1]>0:
-                text=vision.words_at(frame,(83,96,273,153))
-                if text and "日常营业" in text[0][0] or vision.scan(frame).safe().has(barista.DAILY):
+        frame=vision.observe(ctx)
+        if frame is None or ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set():
+            epoch=ctx.focus_epoch
+            previous=None
+            ctx.wait(.09)
+            continue
+        levels=None
+        if level is None:
+            page=barista.menu_page(vision.recognized(frame),frame).safe()
+            if not page.blocking_notice():
+                levels=barista.peak_state(page,frame)
+        elif (rows:=barista.inspect_levels(frame)) and barista.menu_label(frame) and len(rows)>=level:
+            text=vision.words_at(frame,(83,96,273,153))
+            if (failed or rows[level-1]>0) and ((text and vision.page_word(*text[0],(barista.DAILY,)))
+                    or vision.recognized(frame).safe().only((barista.DAILY,),(80,92,252,164))):
+                levels=rows
+        if levels:
+            if levels==previous:
+                page=barista.menu_page(vision.recognized(frame),frame).safe()
+                ctx.check()
+                if (ctx.focus_epoch==epoch and not ctx.focus_pending.is_set() and not page.blocking_notice()
+                        and not page.has("领取奖励","重新挑战","跳过并退出","营业完成","营业失败")):
+                    ctx.log("已确认返回"+("峰值营业" if level is None else "日常营业")+"列表")
                     return levels
             previous=levels
         elif not sent:
             button=collected(frame)
             if button:
                 ctx.phase="coffee_report"
-                ctx.click(button.x,button.y)
-                sent=True
+                sent=menu_recovery.try_exit(ctx,(button.x,button.y))
+                if not sent:
+                    changes+=1
+                    if not vision.wait_retry(ctx,changes,deadline=until):
+                        return None
             previous=None
         else:
             previous=None

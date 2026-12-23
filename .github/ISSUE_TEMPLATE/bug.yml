@@ -9,7 +9,7 @@ body:
     id: environment
     attributes:
       label: 助手版本和游戏客户区分辨率
-      placeholder: 例如 v0.8.0-beta.6，1920 × 1080
+      placeholder: 例如 v0.8.0-beta.7，1920 × 1080
     validations:
       required: true
   - type: textarea
@@ -23,4 +23,4 @@ body:
     id: detail
     attributes:
       label: 相关步骤或故障分类（选填）
-      description: 在「安全与隐私」里预览一轮反馈记录，摘录有用的几行即可。局部图默认关闭。分享任何文字或图片前，请再次确认已脱敏。
+      description: 在「安全与隐私」点「导出最近一次失败…」，核对时间和任务后，从 ZIP 内的「运行步骤.txt」摘录相关步骤即可。简要诊断不含单次步骤。请勿直接上传未经检查的反馈包。

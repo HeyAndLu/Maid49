@@ -17,7 +17,7 @@ import pywintypes
 USER = ct.windll.user32
 from devtools.pixel_space import physical_pixels
 from devtools.input_release import KEYS
-from devtools import session_guard,task_timing
+from devtools import session_guard,task_timing,desk_lease
 
 # 必须在创建第一个窗口前设置坐标模式，失败时只允许离线检查。
 DPI_READY = physical_pixels()
@@ -56,6 +56,10 @@ class InputPending(Exception):
     """输入尚未发出，要求先退出按键托管锁，再等原窗口和人工按键恢复。"""
 
 
+class RefreshInput(InputPending):
+    """普通界面证据缺失或过期。只供尚未进入系统发送的动作，须在托管锁外重取画面。"""
+
+
 def note_focus_loss(ctx):
     """标记原窗口离开前台。看护先撤销输入，任务线程再恢复，绝不在通知线程里等待窗口。"""
     gate=vars(ctx).get("vine_focus")
@@ -63,7 +67,7 @@ def note_focus_loss(ctx):
         # 手动和自动续打都先撤销旧帧及持键。真正等候和可选的前台申请只在牌局线程内进行。
         ctx._watch.pause_focus()
         return True
-    if ((vars(ctx).get("auto_focus") or vars(ctx).get("story_wait") is True)
+    if ((vars(ctx).get("auto_focus") or vars(ctx).get("story_wait") is True or session_guard.desk is not None)
             and ctx.writable and type(ctx.game) is Game
             and not ctx.stop.is_set() and vars(ctx).get("_watch") is not None):
         ctx._watch.pause_focus()
@@ -79,12 +83,13 @@ class Obscured(RuntimeError):
 # 只保留第一个触发原因，避免监视线程和输入检查同时打断时互相覆盖。
 _STOP_LOCK=threading.Lock()
 STOP_MESSAGES={"hotkey":"无法注册 F9 或前台通知，未启用输入","f9":"已按 F9 停止", "focus_lost":"游戏已失去焦点，已停止",
+               "new_day":"已跨游戏日，旧任务已停止，请先核对已经发出的动作",
                "entry_lost":"便携启动器已退出，已停止","cancelled":"已按要求停止","sleep":"检测到休眠或唤醒，已停止",
                "locked":"检测到锁屏或输入桌面变化，已停止","watchdog":"输入监视中断，已停止",
                "release":"按键释放进程异常，已停止","build_changed":"客户端版本或身份变化，已停止",
                "manual_check":"出现更新或身份验证页面，请手动处理并核对上次操作，已停止",
-               "occluded":"画面被遮挡，已停止","unknown":"未核实当前操作界面，已停止",
-               "interference":"检测到人工操作，已停止","permission":"无法确认输入权限，已停止"}
+               "occluded":"画面被遮挡，已停止","unknown":"本次按键、位置或授权与已核实的目标不符，未发送",
+               "interference":"无法安全确认本次输入状态，已保留现场","permission":"无法确认输入权限，已停止"}
 # 急停只说明已撤销后续输入许可。清理失败必须另外提醒，不能仅显示“已停止”。
 RELEASE_WARNING="松键或看护退出未获确认，请立即检查键鼠状态。"
 
@@ -94,13 +99,17 @@ class ReleaseUnconfirmed(Stopped):
 
     def __init__(self,reason,*,pending=False):
         """仅接收已有停止代号和是否仍待核对，不保存回执、账号、异常原文或窗口信息。"""
+        if session_guard.desk is not None:
+            # 收尾失败不得通过后续重试改写成成功回执，保留人工核对标志。
+            session_guard.desk.unsafe=True
+            session_guard.desk.cancel("分身松键未确认")
         self.reason=reason if type(reason) is str and reason in STOP_MESSAGES else "release"
         self.pending=pending is True
         super().__init__(self.message())
 
     def message(self):
         """组合固定原因和检查事项，任何收尾警告均不得隐藏尚未核对的回执。"""
-        receipt="另有回执待核对，请勿重复操作。" if self.pending else ""
+        receipt="另有操作结果未读清，本次不会重复提交。" if self.pending else ""
         return STOP_MESSAGES[self.reason]+"。"+RELEASE_WARNING+receipt
 
 
@@ -169,8 +178,11 @@ def game_pids():
         found = set()
         while valid:
             if entry.exe.lower() == PROCESS:
+                desk_lease.require_here(entry.pid)
                 found.add(entry.pid)
             valid = kernel.Process32NextW(handle, ct.byref(entry))
+        if ct.get_last_error()!=18:  # ERROR_NO_MORE_FILES，枚举中断时禁止按空闲处理。
+            raise RuntimeError("未能完整确认游戏会话")
         return found
     finally:
         kernel.CloseHandle(handle)
@@ -205,6 +217,7 @@ class Game:
 
     def verify(self, foreground=True):
         """核对窗口身份、尺寸和可见性，输入或截屏前额外核对前台。"""
+        desk_lease.require_here(self.pid)
         if (not gui.IsWindow(self.hwnd) or not gui.IsWindowVisible(self.hwnd)
                 or gui.IsIconic(self.hwnd) or self != Game.inspect(self.hwnd)
                 or gui.GetClassName(self.hwnd) != "UnrealWindow"
@@ -224,6 +237,45 @@ class Game:
                      for start, length, v, limit in zip(self.origin, self.size, (x, y), SIZE))
 
 
+class WindowPending(RuntimeError):
+    """仅指已知游戏进程的主窗还未建好。窗口冲突、权限变化与失去原窗口使用原有错误。"""
+
+    def __init__(self,message,hwnd=None):
+        """首次看见窗口就保留句柄，禁止在后续等待中改为另一个窗口。"""
+        super().__init__(message)
+        self.hwnd=hwnd
+
+
+def locate_ready(stop,pid,*,restore=False,expected_game=None):
+    """接已有的同一游戏进程。只等主窗和非空客户区，不触发启动，不换 PID、启动时间或窗口。"""
+    from devtools import game_launcher
+    import vision
+    original=game_launcher._image(pid)
+    handle=expected_game.hwnd if expected_game is not None else None
+    for attempt in range(vision.MAX_RETRIES+1):
+        end=time.monotonic()+max(0,attempt-1)
+        while time.monotonic()<end:
+            game_launcher._check(stop)
+            stop.wait(min(.05,max(0.,end-time.monotonic())))
+        game_launcher._check(stop)
+        if game_pids()!={pid} or game_launcher._image(pid)!=original:
+            raise RuntimeError("等待主窗时原游戏进程发生变化，未继续接管")
+        try:
+            game=locate(expected_pid=pid,stop=stop,restore=restore,expected_game=expected_game)
+        except WindowPending as error:
+            if handle is not None and (not gui.IsWindow(handle) or error.hwnd not in (None,handle)):
+                raise RuntimeError("等待主窗时原窗口发生变化，未重新选择") from error
+            if error.hwnd is not None:
+                handle=error.hwnd
+            if attempt==vision.MAX_RETRIES:
+                raise
+            continue
+        if ((handle is not None and game.hwnd!=handle) or game_launcher._image(pid)!=original
+                or game_pids()!={pid}):
+            raise RuntimeError("核实主窗时原游戏进程或窗口发生变化")
+        return game
+
+
 def locate(*,restore=False,stop=None,expected_game=None,expected_pid=None):
     """返回唯一游戏窗口。仅开启聚焦且有本轮停止信号时允许还原，分段交接先比对原进程与句柄。"""
     # GUI 和启动任务的工作线程可能采用不同的 DPI 上下文，当前线程要在枚举前独立核对。
@@ -238,15 +290,20 @@ def locate(*,restore=False,stop=None,expected_game=None,expected_pid=None):
             if (gui.IsWindowVisible(hwnd) and gui.GetClassName(hwnd) == "UnrealWindow"
                     and win32process.GetWindowThreadProcessId(hwnd)[1] in pids):
                 candidates.append(Game.inspect(hwnd))
-        except pywintypes.error:
-            return
+        except pywintypes.error as error:
+            if error.winerror!=1400 or gui.IsWindow(hwnd):
+                raise
 
     gui.EnumWindows(collect, None)
     if not candidates:
-        raise RuntimeError("本桌面没有可见的游戏窗口。请进入游戏，启动器不能用于识别。")
+        raise WindowPending("本桌面没有可见的游戏窗口。请进入游戏，启动器不能用于识别。")
     if len(candidates) != 1:
         raise RuntimeError("检测到多个游戏窗口，无法确定唯一目标")
     game = candidates[0]
+    # 分身上的两种主动刷新先核实接入时交给本次任务的原窗，再申请还原或聚焦。
+    target=getattr(stop,"_maid49_read_window",None)
+    if target is not None and (game.pid,game.hwnd)!=target[:2]:
+        raise RuntimeError("分身内的原游戏窗口已变化，未请求还原")
     # 最小化窗口的位置是系统占位值，先比句柄和进程，正常还原后再由调用方比对位置和尺寸。
     if (expected_pid is not None and game.pid!=expected_pid or expected_game is not None
             and (game.hwnd,game.pid)!=(expected_game.hwnd,expected_game.pid)):
@@ -271,6 +328,10 @@ def locate(*,restore=False,stop=None,expected_game=None,expected_pid=None):
         if restored.pid!=game.pid:
             raise RuntimeError("还原期间游戏进程已改变")
         game=restored
+    if min(game.size)<=0 and not gui.IsIconic(game.hwnd):
+        raise WindowPending("游戏窗口正在建立客户区，尚未就绪",game.hwnd)
+    if target is not None and target[2]!=game.size:
+        raise RuntimeError("分身内游戏尺寸已变化，未执行本次刷新")
     game.verify(False)
     return game
 
@@ -404,23 +465,58 @@ def finish_protection():
     return None
 
 
+def _wait_desk_game(stop,log,seconds):
+    """在分身内等本人手动切回原游戏，返回核实过的窗口快照。stop、log 和 seconds 沿用本轮停止事件、日志与等待秒数。"""
+    # 本阶段持有两把互斥锁，尚未开放程序输入。只读取窗口归属和停止状态，禁止切窗、截图和操作游戏。
+    game=locate()
+    if input_mismatch(game):
+        raise RuntimeError("分身游戏窗口权限不匹配，未接管")
+    deadline=time.monotonic()+seconds
+    prompted=False
+    while time.monotonic()<deadline:
+        if USER.GetAsyncKeyState(wc.VK_F9)&0x8001:
+            session_guard.mark_f9(stop)
+        if stop.is_set() or not session_guard.launcher_alive():
+            raise Stopped("已取消分身内的手动切回")
+        game.verify(False)
+        if gui.GetForegroundWindow()==game.hwnd:
+            return game
+        if not prompted:
+            log(f"请在 {seconds} 秒内从分身任务栏切回原游戏。之后仍可直接操作。")
+            prompted=True
+        # 与 Controller.focus 的 50 毫秒轮询一致，停止事件能立即打断等待。
+        stop.wait(.05)
+    raise RuntimeError("等待分身内的原游戏回到前台超时，未操作")
+
+
 @contextmanager
-def exclusive():
-    """在同一桌面会话内互斥执行，退出时自动释放 Windows 句柄。"""
-    lock = win32event.CreateMutex(None, False, r"Local\SilverDesk.Player.01")
-    try:
-        if win32api.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            raise RuntimeError("已有运行中的任务，请先停止它")
+def exclusive(*,manual_start=None):
+    """互斥执行一段任务。manual_start 仅传入需要手动切回的 (停止事件、日志、秒数)，返回本次分身原窗或空。"""
+    with ExitStack() as stack:
+        for name in (r"Local\SilverDesk.Player.01",r"Global\Maid49.Player.Desk.v2"):
+            lock=win32event.CreateMutex(None,False,name)
+            exists=win32api.GetLastError()==183  # ERROR_ALREADY_EXISTS
+            stack.callback(lock.Close)
+            if exists:
+                raise RuntimeError("已有运行中的任务，请先停止它")
+        original=None
+        if session_guard.desk is not None:
+            # 先确认手动切回的原游戏，取得同一次执行编号后再验原窗口。查看器一直允许操作。
+            if manual_start is not None:
+                original=_wait_desk_game(*manual_start)
+            stack.enter_context(session_guard.desk.protected())
+            if original is not None:
+                original.verify()
+        elif not desk_lease.is_console():
+            raise Stopped("请从主桌面阿芙的工具页接入分身")
         _scope.active=True
         _scope.watch=None
         try:
-            yield
+            yield original
         finally:
             _scope.active=False
             # 正式任务已在记录最终状态之前主动收尾。单步入口或更早抛错的路径由这里兜底。
             finish_protection()
-    finally:
-        lock.Close()
 
 
 class Controller:
@@ -452,6 +548,12 @@ class Controller:
         self.claim_attempted = False
         self.end = time.monotonic() + timeout
         self.actions = 0
+        # actions 包含定位和按前检查，不能据此判断键鼠是否真的发出。仅在托管按下成功后递增。
+        self.delivered=0
+        # 仅记录受托管的进城左键成功按下的单调时刻，不能按移动、松手或日志的时间推算间隔。
+        self.entry_pressed=0.
+        # 每一小段转镜实际送出后递增。鼠标回中和目标重读不计在内，与点击、按键计数分开。
+        self.camera_segments=0
         # 按 180 秒每秒 5 次普攻加防御、切人和 UI 余量，历练每局硬上限 1150 次。
         # 只对显式创建的历练任务生效，不在循环内部重置上限，其他任务仍沿用原值。
         self.action_limit = 1150*batches if battles is True else (500 if batches == 1 else 530*batches)
@@ -472,9 +574,17 @@ class Controller:
             self.run_record.stage(value)
 
     def _check_stop(self):
-        """仅检查 F9 和共享停止事件。切回窗口前也可调用，不递归触发失焦恢复。"""
+        """检查 F9、共享停止事件和分身许可。切回窗口前也可调用，不递归触发失焦恢复。"""
         if USER.GetAsyncKeyState(wc.VK_F9) & 0x8001:
             latch_stop(self,"f9")
+        if session_guard.desk is not None and not session_guard.launcher_alive():
+            latch_stop(self,"entry_lost")
+        # 持键、滚轮和视角转动也经过这里。只收回旧游戏日的后续输入，保留已有票据和原始停止首因。
+        day=getattr(self.stop,"_maid49_day",None)
+        if day is not None and not self.stop.is_set():
+            from devtools import energy_clock
+            if energy_clock.day(int(time.time()))!=day:
+                latch_stop(self,"new_day")
         if self.stop.is_set():
             raise Stopped(STOP_MESSAGES[stop_event(self)])
 
@@ -493,12 +603,15 @@ class Controller:
         if foreground and self.focus_pending.is_set():
             self._resume_focus()
         # 牌局等待原窗口时只核对身份。手动续打不还原窗口，留给玩家自行切回。
-        if not foreground and (self.auto_focus or gate is not None) and type(self.game) is Game and gui.IsIconic(self.game.hwnd):
+        if not foreground and (self.auto_focus or gate is not None or session_guard.desk is not None) and type(self.game) is Game and gui.IsIconic(self.game.hwnd):
             self._bound_game()
             return
         try:
             self.game.verify(foreground)
         except FocusLost:
+            # 分身启动后的只读观察不会切窗或按键。短暂失焦仅作废该次样本，交其原 17 秒观察窗处理。
+            if not self.writable and self._watch is None and vars(self).get("_picture_only") is True:
+                raise
             if note_focus_loss(self):
                 if gate is not None:
                     raise FocusChange() from None
@@ -554,7 +667,8 @@ class Controller:
         if vars(self).get("story_wait") is True:
             # 独立小工具只在玩家自己切回后重建点击许可。绝不沿用切窗前的坐标或申请前台。
             raise FocusChange()
-        if not self.auto_focus or vars(self).get("vine_focus") is not None:
+        # 原桌面沿用用户设置。分身未启用自动切回时只等原窗口，不抢焦点、不向其他程序输入。
+        if (not self.auto_focus and session_guard.desk is None) or vars(self).get("vine_focus") is not None:
             latch_stop(self,"focus_lost")
             raise FocusLost(STOP_MESSAGES["focus_lost"])
         if self._committing:
@@ -565,7 +679,7 @@ class Controller:
         watch._release()
         # 松键失败会锁存停机。在获得确认前不提示已松键，也不申请恢复窗口。
         watch.verify(foreground=False)
-        self.log("游戏暂时失焦，已松键，正在切回原游戏。F9 可停止")
+        self.log("游戏暂时失焦，已松键，"+("正在切回原游戏" if self.auto_focus else "等原游戏回到前台")+"。F9 可停止")
         # 立即申请一次，其后拉开间隔，不向别的窗口发按键或点击。
         while self.focus_pending.is_set():
             watch.verify(foreground=False)
@@ -579,7 +693,7 @@ class Controller:
                 continue
             if not self._loading_position(watch):
                 continue
-            if time.monotonic()>=next_try:
+            if self.auto_focus and time.monotonic()>=next_try:
                 next_try=time.monotonic()+.65
                 try:
                     self._activate_game()
@@ -812,6 +926,12 @@ class Controller:
             self.check()
             if epoch==self.focus_epoch and self._cover() is None:
                 break
+        # 同一已核实进城组中的纯黑过场也是有效新帧。仅接受原尺寸的真实客户区，其他流程仍拒绝空帧。
+        if vars(self).get("_city_series") is not None:
+            from devtools import recovery
+            if recovery.entry_active(self) and pixels.shape==(SIZE[1],SIZE[0],3):
+                pixels[1035:,:420]=0
+                return pixels
         bgr = normalize(pixels)
         bgr[1035:, :420] = 0
         return bgr
@@ -835,7 +955,9 @@ class Controller:
         """取得新画面。可操作任务在正常页面识别前统一处理金边教学，不把覆盖层交给旧动作。"""
         frame=self._fresh_frame()
         # 只读、持键、拖动、消费和未建立看护的阶段均不能插入点击。松键后下一帧再处理。
+        # 开局核号的补读只允许受控导航，不在此期间插入剧情或教学点击。
         if (not self.writable or not self._watch or self._committing or vars(self).get("_reconnecting")
+                or vars(self).get("_account_pages")
                 or self.phase=="lesson_card" or vars(self).get("_monthly")
                 or self._watch.held.active or vars(self).get("_payment") or vars(self).get("_brewing")):
             return frame
@@ -894,8 +1016,8 @@ class Controller:
         finally:
             self.phase=start
 
-    def _fresh_frame(self):
-        """记录本次内存画面。更新像素即丢弃上一次战斗判定，不自动授予输入权限。"""
+    def _fresh_frame(self,*,observe_only=False):
+        """记录新画面并作废上次判定。observe_only 为原动作的补读，期间不自动插入任何其他输入。"""
         while True:
             epoch=self.focus_epoch
             self._frame=self._pixels()
@@ -908,10 +1030,38 @@ class Controller:
         self._seek_marker=None
         self._seek_prompt=None
         self.last_frame=time.monotonic()
+        if vars(self).get("_city_series") is not None:
+            # 进城连点期间只取图。若已出现月卡，先撤销余下点击，后续正式预检再按原授权独立核实。
+            return self._frame
         # 换日可能出现在导航中。领取模块正在回读时不能递归进入，返回的必须是处理后的新帧。
-        if self.writable and vars(self).get("_monthly") is None:
+        if self.writable and observe_only:
+            import vision
+            # 重建旧意图时不能插入月卡、教学或跳过。若此时页面已切换，先交原业务重新辨认。
+            if vision.login_reward_days(self._frame) is not None:
+                raise vision.ResourcePrompt("重新定位时已出现月卡页，未向旧位置输入")
+        elif self.writable and vars(self).get("_monthly") is None:
             self.guard_login_reward(self._frame)
         return self._frame
+
+    def _recheck_input(self,error,count,code=None,point=None):
+        """在托管锁外接收未发出的冲突或读图失败。返回本动作已重建次数，绝不回调业务或发送按键。"""
+        from devtools import recovery
+        import vision
+        self.check()
+        watch=self._watch
+        watch.proof=watch.confirmed=watch.target=None
+        # 普通输入冲突由玩家松手和本次时限约束。只有尚未发送的普通控件可以分轮重建证据。
+        if isinstance(error,RefreshInput):
+            name=recovery.STAGE_NAMES.get(self.phase,"操作入口")
+            count+=1
+            if not vision.wait_retry(self,count):
+                if self.phase=="mail_back":
+                    from devtools import menu_recovery
+                    raise menu_recovery.Unreadable("邮箱返回连续复核未通过，尚未按下") from error
+                raise RuntimeError(f"{name} · 连续复核仍未核实同一控件或定位，未按下") from error
+            self.log(f"{name} · 控件还在变化，第 {count}/{vision.MAX_RETRIES} 次重新定位，未按下")
+        self._retry_input(code,point)
+        return count
 
     def _retry_input(self,code=None,point=None):
         """只处理尚未按下的意图。参数为冲突键和原按钮中心，返回后必须重新走完整的输入入口。"""
@@ -923,7 +1073,7 @@ class Controller:
             import vision
             raise vision.ResourcePrompt("月卡领取结果待核对，未重复点击" if self.claim_attempted
                                         else "月卡领取页已变化，未继续")
-        if not watch.can_resume():
+        if not (watch.can_resume() or watch.same_foreground()):
             watch.fail("interference")
         # 收费落盘以及正在进行的拖动不具备重试条件。保留同一笔待核对记录。
         payment=vars(self).get("_payment")
@@ -941,8 +1091,25 @@ class Controller:
             raise FocusChange()
         # 切窗时暂时占用的 Alt、鼠标或游戏键只延后当前动作，不累计失败或吞掉急停。
         while watch.busy(code):
+            if vars(self).get("_city_series") and time.monotonic()>=self._city_series.until:
+                raise screen_guard.TitleChanged("本组进城点击已到时，未补发")
             self.stop.wait(.025)
             self.check()
+        if self.phase in ("menu_return","pass_chronicle","pass_book","pass_notice_close","coffee_recover"):
+            raise screen_guard.NavChanged("键鼠或前台已变化，未继续旧的返回或切页")
+        if self.phase in ("pass_experience","pass_items"):
+            from devtools import passbook
+            return passbook.restore_claim(self,point)
+        if any(vars(self).get(k) is not None for k in ("_vine_submit","_vine_store","_hand_step")):
+            raise screen_guard.NavChanged("牌桌或原店操作尚未发送，恢复后重读原目标")
+        if self.phase=="daily_claim" and vars(self).get("_daily_row") is not None:
+            from devtools import chores
+            return chores.restore_reward(self,point)
+        if vars(self).get("_selection_preview") and self.phase in ("vine_select","coffee_select"):
+            raise screen_guard.NavChanged("预览行刚被切换，重新核对原目标")
+        if screen_guard.entering(self):
+            # 开始页已绑定指针状态和焦点，不能把干扰前的按钮交给普通轮廓重试。
+            raise screen_guard.TitleChanged("开始页指针或焦点有变化，重新核实",button="_title_wake" not in vars(self))
         if self._combat is not None:
             raise screen_guard.CombatChanged("窗口或按键刚恢复，按新画面重新决定战斗动作")
         if self.phase in ("case_seek","case_open"):
@@ -952,13 +1119,23 @@ class Controller:
                                    or vars(self).get("_seek_camera") is not None):
             raise screen_guard.SeekRefocus("窗口或按键刚恢复，重新定位奖励")
         if vars(self).get("_brewing") is not None:
-            raise RuntimeError("计时操作已错过，未按旧提示制作")
+            raise screen_guard.BrewMoving("计时操作已错过，重新观察当前制作步骤")
+        if self.phase=="coffee_play" and vars(self).get("_coffee_choice") is not None:
+            # 选料证据与本杯原图绑定，必须由订单流程重建，不能给新帧复用上一次的点位。
+            raise screen_guard.OrderChanged("订单或选料画面已变化，重新核实本杯")
         if self.phase in screen_guard.PAID and payment is not None:
             # 仅尚未落盘的报价到达此处。切窗后同价界面不一定属于原号，先重新双帧验号。
             from devtools import receipts
             receipts.check_quote_owner(self,payment)
+            if self.phase in ("reward_claim","case_claim","refill_confirm","coffee_start"):
+                return screen_guard.refresh_quote(self,point)
+        # 传送专用凭据绑定原帧。鼠标冲突后不能仅拿新画面和旧按钮比轮廓，也不能沿用旧帧的关名。
+        if vars(self).get("_map_pending") is not None:
+            if code==wc.VK_LBUTTON and point is not None and screen_guard.pending_transfer(self):
+                raise screen_guard.TransferChanged("快速移动尚未按下，重读同名地图")
+            raise RuntimeError("传送目标或发送状态已变，未再次点击")
         # 入口和列表的点击仍未发出。交回发起它的循环读取新帧，可适应转场中的按钮位移。
-        if vars(self).get("_local_nav") is not None or (
+        if screen_guard.account_move(self) or vars(self).get("_local_nav") is not None or (
                 self.phase in ("material_list","gear_catalog") and point not in ((941,551),(1137,520),None)):
             raise screen_guard.NavChanged("焦点恢复，重新定位原入口")
         if vars(self).get("_tier_choice") is not None:
@@ -968,40 +1145,53 @@ class Controller:
         mark=vars(self).get("_menu_mark")
         prompt=vars(self).get("_seek_prompt") is previous
         # 仅在被打断时重新读目标。普通运行不增加截图或等待。
+        import vision
+        before=self.delivered
+        phase=self.phase
         self.wait(.04)
         if mark is not None and self.phase=="affairs":
             # 仅重试还没按下的事务入口。失焦后必须在原游戏上同时核实原目标、可用横条和三个棋子。
-            import vision
             from devtools import activity_marks
             if (point!=activity_marks.AFFAIRS_POINT or mark[1]!=self.phase or mark[2].text!="万能事务"
                     or mark[2].x!=activity_marks.HUB[1][0] or mark[2].y!=activity_marks.HUB[1][1]):
                 raise RuntimeError("城中动向原目标已变，未使用旧落点")
-            for frame in vision.samples(self,attempts=6,pause=.085,notify_after=2):
+            for frame in vision.samples(self,notify_after=2,observe_only=True):
                 if frame is not None and activity_marks.hub(frame) and activity_marks.affairs_bar(frame):
                     self.check()
                     if self.frame_epoch==self.focus_epoch and not self.focus_pending.is_set():
                         self._menu_mark=(frame,self.phase,mark[2])
                         return
             raise RuntimeError("未能重新核实城中动向入口，未重复点击")
-        fresh=self.frame()
-        if self.phase in screen_guard.PAID and payment is not None and self.energy_session.verify_account(self)!=payment.owner:
-            raise RuntimeError("切窗后账号有变化，未继续确认")
-        if prompt and self.phase=="seek":
-            from devtools import beacon
-            if not beacon.interaction(fresh):
-                raise screen_guard.SeekChanged("交互提示已经移开，重新观察")
-            self._seek_prompt=fresh
-        if mark is not None:
-            from devtools import activity_marks
-            action=activity_marks.probe(fresh,(self.phase,))
-            if not action or not action[1].near(mark[2]):
-                raise RuntimeError("切窗后原菜单入口已改变，未继续点击")
-            self._menu_mark=(fresh,*action)
-        if point and previous is not None:
-            # 防止同类页面已经翻页或切到别的按钮。同位置特征仍在，下一轮还会复核页面和报价。
-            from devtools.screen_guard import _button_visible
-            if not _button_visible(previous,fresh,point):
-                raise RuntimeError("切窗后原按钮已换位，未点击旧位置")
+        # 缺一帧时先留在原页。不能按已经变化的坐标，也不能把相似度当作支付、寻路或业务许可。
+        for fresh in vision.samples(self,notify_after=2,observe_only=True):
+            if self.delivered!=before or self.phase!=phase:
+                raise RuntimeError("重新定位时已进入其他步骤，未按原按钮")
+            if fresh is None or self.frame_epoch!=self.focus_epoch or self.focus_pending.is_set():
+                continue
+            if phase in screen_guard.PAID and payment is not None and self.energy_session.verify_account(self)!=payment.owner:
+                raise RuntimeError("切窗后账号有变化，未继续确认")
+            if prompt and phase=="seek":
+                from devtools import beacon
+                if not beacon.interaction(fresh):
+                    raise screen_guard.SeekChanged("交互提示已经移开，重新观察")
+                self._seek_prompt=fresh
+            if mark is not None:
+                from devtools import activity_marks
+                action=activity_marks.probe(fresh,(phase,))
+                if not action or not action[1].near(mark[2]):
+                    continue
+            if point and previous is not None and not screen_guard._button_visible(previous,fresh,point):
+                continue
+            self.check()
+            if self.frame_epoch!=self.focus_epoch or self.focus_pending.is_set() or fresh is not self._frame:
+                continue
+            if mark is not None:
+                self._menu_mark=(fresh,*action)
+            # 仅更新原目标。返回后还须由 guard、confirm 和托管线程逐项复核。
+            return
+        from devtools import recovery
+        name=recovery.STAGE_NAMES.get(phase,"当前操作")
+        raise RuntimeError(f"{name} · 连续六次未找回原入口，未点击旧位置")
 
     def guard(self):
         """拒绝只读模式下的输入，过期画面和超量动作同样停止。"""
@@ -1011,6 +1201,31 @@ class Controller:
         if self._watch is not None:
             self._watch.check_epoch()
         if not self.last_frame or time.monotonic() - self.last_frame > 5:
+            # 已核实的动态步骤可能在进入看护前过期。只交回尚未发出的决定，仍由原循环限时读新帧。
+            if self.last_frame and self._watch is not None and self._watch.ctx is self:
+                from devtools import screen_guard
+                if self.phase in ("menu_return","pass_chronicle","pass_book","pass_notice_close","coffee_recover"):
+                    raise screen_guard.NavChanged("返回或切页已过期，未重复发送")
+                if any(vars(self).get(k) is not None for k in ("_vine_submit","_vine_store","_hand_step")):
+                    raise screen_guard.NavChanged("本局操作凭据过期，重新确认原手牌或原货架")
+                if self.phase=="daily_claim" and vars(self).get("_daily_row") is not None:
+                    raise RefreshInput("本次漫游画面已过期，未按下")
+                if self.phase in ("pass_experience","pass_items") and vars(self).get("_pass_claim"):
+                    raise RefreshInput("本次行令画面已过期，未按下")
+                if screen_guard.entering(self):
+                    screen_guard.expired("enter",ctx=self)
+                if screen_guard.renewable(self):
+                    if screen_guard.account_move(self):
+                        raise screen_guard.NavChanged("核号导航画面已过期，未按下")
+                    raise RefreshInput("普通导航画面已过期，未按下")
+                if self.phase in screen_guard.COMBAT and self._combat is not None:
+                    raise screen_guard.CombatChanged("战斗动作已过期，重新核对目标")
+                if self.phase=="coffee_play" and vars(self).get("_brewing") is not None:
+                    raise screen_guard.BrewMoving("制作动作已过期，重新观察当前步骤")
+                if self.phase=="coffee_play" and vars(self).get("_coffee_choice") is not None:
+                    raise screen_guard.OrderChanged("选料画面已过期，重新核实本杯")
+                if self.phase in ("seek","case_seek","case_open") and not vars(self).get("_reward_opened"):
+                    raise screen_guard.SeekChanged("本次寻路方向已过期，重新观察")
             raise RuntimeError("画面已过期，请重新识别")
         if self.actions >= self.action_limit:
             raise RuntimeError(f"已达到本次 {self.action_limit} 个动作的上限")
@@ -1036,32 +1251,58 @@ class Controller:
             self._watch.before_move(point)
             win32api.SetCursorPos(point)
         except pywintypes.error as exc:
+            # 实机有过错误码为零的定位失败。仅在同一前台游戏且没有持键时重建坐标。
+            from devtools import screen_guard
+            self.check()
+            if (self._watch.same_foreground() and not self._watch.held.active
+                    and (self.phase in ("pass_chronicle","pass_book","pass_notice_close") or vars(self).get("_vine_submit")
+                         or vars(self).get("_vine_store") or vars(self).get("_hand_step"))):
+                raise screen_guard.NavChanged("鼠标尚未定位，重新核实原目标") from exc
+            if self._watch.same_foreground() and vars(self).get("_pass_claim") and not self._watch.held.active:
+                raise RefreshInput("行令一键收取鼠标尚未定位，未按下") from exc
+            if self._watch.same_foreground() and screen_guard.renewable(self):
+                raise RefreshInput("鼠标尚未定位，未发送按下") from exc
+            if screen_guard.entering(self):
+                raise screen_guard.TitleChanged("开始页定位未完成，重新核实",button="_title_wake" not in vars(self)) from exc
             raise RuntimeError("鼠标定位失败，未点击。请检查游戏和助手是否在同一前台桌面、权限是否一致") from exc
         return point
 
     @contextmanager
-    def _press(self,code,point=None):
-        """先完成准备和按下再交给调用者。重试范围截止于按下成功之前，等待及抬起绝不重放。"""
+    def _press(self,code,point=None,*,repeat_at=None):
+        """托管按下和松开。只有剧情复点和同组进城点击使用单调时刻，等待期间不持松键锁。"""
+        refreshes=0
+        entry=vars(self).get("_city_series") if self.phase=="enter" else None
         with ExitStack() as stack:
             while True:
                 try:
                     if point is not None:
                         self.move(*point)
-                        # 实机约 30 帧每秒，定位后给一帧悬停时间。最终落点在托管回执后核对。
-                        self.wait(.04)
+                        # 普通操作保留一帧悬停。已核实的首次进城和定时复点不额外等 40 毫秒。
+                        if entry is None and repeat_at is None and not (self.phase=="enter" and "_title_cursor" in vars(self)):
+                            self.wait(.04)
                     else:
                         self.guard()
                         if code in (wc.VK_LBUTTON,wc.VK_RBUTTON,wc.VK_MBUTTON):
                             self._play_pointer()
                         self._watch.target=None
                     self._watch.confirm_frame(self,point)
+                    if entry is not None:
+                        # 定位和新帧检查已经完成。锁外按绝对时刻补齐余量，短睡期间仍逐段核对 F9 和前台。
+                        while (left:=entry.due-time.monotonic())>0:
+                            time.sleep(min(.008,left))
+                            self.check()
+                    elif repeat_at is not None:
+                        self.wait(max(0.,repeat_at-time.monotonic()))
                     # 用户正按键时先等待，不向松键进程登记这个尚未由脚本按下的键。
                     if self._watch.busy(code):
                         self._watch.interrupted()
                     stack.enter_context(self._watch.held.press(code))
+                    self.delivered+=1
+                    if self.phase=="enter" and code==wc.VK_LBUTTON:
+                        self.entry_pressed=time.monotonic()
                     break
-                except InputPending:
-                    self._retry_input(code,point)
+                except InputPending as error:
+                    refreshes=self._recheck_input(error,refreshes,code,point)
             yield
 
     def _park_click(self,x,y):
@@ -1073,7 +1314,7 @@ class Controller:
         menu=self.phase in ("activity_hub","estate_card","pass_menu","stage_menu") and vars(self).get("_menu_mark") is not None
         # 地产倒计时也在原领取按钮上。只在松键后移开指针，绝不为重读补发领取。
         if not menu and self.phase not in ("estate_claim","coffee_select","coffee_start","coffee_intro","coffee_play","coffee_end",
-                              "coffee_claim","coffee_report","coffee_back","coffee_shop_exit","coffee_failure"):
+                              "coffee_claim","coffee_report","coffee_back","coffee_shop_exit","coffee_failure","coffee_recover"):
             return False
         watch=self._watch
         original=self.game.point(x,y)
@@ -1114,11 +1355,20 @@ class Controller:
         """移动并核实目标。按下后即使发生失焦也只松手，让调用方读取一次实际结果。"""
         # 新点击不得沿用之前某次自动停靠的坐标和前台代次。
         self._menu_park=None
+        # 读号的重试可能超过旧画面的有效期。只对当前尚未登记的报价重新核图，不能延长旧图时间。
+        from devtools import screen_guard
+        if (self.phase in ("reward_claim","case_claim","refill_confirm","coffee_start")
+                and vars(self).get("_reward_quote") is not None
+                and time.monotonic()-self.last_frame>=screen_guard.MAX_AGE/2):
+            screen_guard.refresh_quote(self,(x,y))
         sent=False
         try:
             with self._press(wc.VK_LBUTTON,(x,y)):
                 sent=True
                 self.wait(.045)
+            if self.phase=="enter" and not self._watch.held.active:
+                # 此击已完成，窗口随后若因加载平移，不让上一击坐标阻止原窗口的重新核实。
+                self._watch.proof=self._watch.confirmed=self._watch.target=None
             self.wait(.012)
             self._park_click(x,y)
         except FocusChange:
@@ -1128,6 +1378,7 @@ class Controller:
 
     def _wheel(self,x,y,ticks,delay,*,panel=False):
         """按已核实的落点滚动一次。仅在事件尚未发出时允许找回焦点并重读当前页。"""
+        refreshes=0
         while True:
             try:
                 point=self.move(x,y)
@@ -1135,8 +1386,8 @@ class Controller:
                 self._watch.confirm_frame(self,None if panel else (x,y))
                 self._watch.before_move(point,stationary=True)
                 break
-            except InputPending:
-                self._retry_input(point=(x,y))
+            except InputPending as error:
+                refreshes=self._recheck_input(error,refreshes,point=(x,y))
         # WHEEL_DELTA 为 120，一次事件发出后不自动补滚相同的格数。
         win32api.mouse_event(wc.MOUSEEVENTF_WHEEL,0,0,120*ticks,0)
 
@@ -1195,21 +1446,29 @@ class Controller:
             """每段都确认鼠标仍在脚本上一步的实际屏幕坐标。"""
             self.check()
             if self.frame_epoch!=self.focus_epoch or not self._watch.held.active:
-                raise RuntimeError("调整知情者时发生切窗，已松开鼠标")
+                raise InputPending("调整知情者时发生切窗，先核实调整结果")
             actual=win32api.GetCursorPos()
             if max(abs(a-b) for a,b in zip(current,actual))>4 or gui.WindowFromPoint(actual)!=self.game.hwnd:
-                raise RuntimeError("调整知情者时鼠标被移动或遮挡，已停止")
+                raise InputPending("调整知情者时鼠标被移动，先核实实际顺序")
 
         # 按下前走统一的聚焦和落点校验。已经开始拖动时不论切窗或中断，都不能重放拖动。
-        with self._press(wc.VK_LBUTTON,(x,190)):
-            self.wait(.10)
-            for y in range(196,269,6):
+        # 开始拖动后被打断只释放鼠标并回读当前顺序。F9、锁屏和托管异常仍直接传回。
+        before=self.delivered
+        try:
+            with self._press(wc.VK_LBUTTON,(x,190)):
+                self.wait(.10)
+                for y in range(196,269,6):
+                    track()
+                    current=self.move(x,y)
+                    self.wait(.025)
+                self.wait(.10)
                 track()
-                current=self.move(x,y)
-                self.wait(.025)
-            self.wait(.10)
-            track()
-        self.wait(.04)
+            self.wait(.04)
+        except InputPending:
+            self.check()
+            if before==self.delivered:
+                raise
+            self.log("调整过程被打断，已松开鼠标，只核对当前皇冠顺序")
 
     def parry(self):
         """仅在已核对的前台战斗画面短按一次右键。保持镜头，异常或失焦时释放右键。"""
@@ -1337,6 +1596,7 @@ class Controller:
                 return
             x,y=round(dx*index/steps),round(dy*index/steps)
             win32api.mouse_event(wc.MOUSEEVENTF_MOVE,x-sent_x,y-sent_y,0,0)
+            self.camera_segments+=1
             if self.phase=="seek" and vars(self).get("_seek_camera") is not None:
                 self._reward_pitch=vars(self).get("_reward_pitch",0)+(y-sent_y)
             sent_x,sent_y=x,y

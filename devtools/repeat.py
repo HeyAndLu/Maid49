@@ -4,6 +4,7 @@ import time
 import vision
 from devtools import beacon, combat, energy, field, supplies, frame_wait, receipts
 from devtools.quota import Quota
+from devtools import menu_recovery
 
 
 def validate(plan, *, stage="实战锻炼"):
@@ -53,11 +54,17 @@ def _after_claim(ctx):
             and token is data.get("_payment") and token.owner==getattr(data.get("ledger"),"owner",None))
 
 
-def open_training(ctx):
-    """从城市、主菜单或待办打开历练首页。仅观察可重试，每个成功输入只发一次。"""
+def open_training(ctx,*,sync=True):
+    """只在读取历练入口失败时回菜单。调用方的同一份精力和计划预算不因导航重新计算。"""
+    return menu_recovery.route(ctx,lambda:_open_training(ctx,sync=sync))
+
+
+def _open_training(ctx,*,sync=True):
+    """从城市、主菜单或待办打开历练。sync 只允许独立刷新时顺路同步漫游，补读返回时不重做概览。"""
     from devtools import duel
     # 短暂黑屏和刚进城时尚未出现的菜单都可以等。不能以未知页面为起点。
     recent=vision.recent(ctx)
+    # 免费刷新刚进城时，室内快捷键常比人物和小地图晚出现。与菜单导航共用最多六帧的观察预算。
     for start in vision.samples(ctx,initial=recent[0] if recent and energy.agenda_title(energy.navigation(recent[1])) else None):
         if start is None:
             continue
@@ -68,17 +75,20 @@ def open_training(ctx):
             if affairs.target(page,"coffee_back",start):
                 page,start=travel_clock.leave_listing(ctx,(page,start))
                 page=energy.navigation(page)
-        if (energy.agenda_title(page) or page.world() or page.main_menu()
-                or page.only(("待办事项",),(65,20,245,65)) and energy.roam_tabs(start)):
-            break
+        try:
+            if (energy.agenda_title(page) or page.world() or page.main_menu()
+                    or page.only(("待办事项",),(65,20,245,65)) and energy.roam_tabs(start)):
+                break
+        except vision.TimedOverlay:
+            continue
     else:
-        raise RuntimeError("未确认城中漫游、历练或主菜单，未输入")
+        raise menu_recovery.Unreadable("未确认城中漫游、历练或主菜单，未输入")
     # 免费更新已实测待办为 F2。日常每一局结算退出并确认空闲城市后，也可省去主菜单这一步。
     # 先冻结入口条件，后面的按钮会改变阶段代号。其他流程仍保留原先的操作顺序。
-    direct=_free_read(ctx) or _after_claim(ctx) or vars(ctx).get("reward_returned") is True
+    direct=(_free_read(ctx) and not page.indoors()) or _after_claim(ctx) or vars(ctx).get("reward_returned") is True
     if page.world() and not direct:
         field.step(ctx,"menu")
-        page=frame_wait.wait_for(ctx,lambda p:p.main_menu(),"主菜单")
+        page=frame_wait.wait_for(ctx,lambda p:p.main_menu(),"主菜单",missing=menu_recovery.Unreadable)
     opened=page.world() or page.main_menu()
     if opened:
         field.step(ctx,"todo" if page.world() else "agenda")
@@ -87,21 +97,30 @@ def open_training(ctx):
     # 最多一次菜单备用路径，仅当新画面连续两次证实仍在原地。不会再进入收费或奖励确认。
     shortcut=page.world() and direct
     last_origin=None
-    overview=_free_read(ctx) and vars(ctx).get("energy_session") is not None
-    for attempt in range(8):
+    overview=sync and _free_read(ctx) and vars(ctx).get("energy_session") is not None
+    # 头三张图给展开动画快速采样，后续五次按递增间隔重新核对。快捷键已经发出，不能补发。
+    for attempt in range(3+vision.MAX_RETRIES):
         ctx.check()
-        if attempt:
+        if attempt>=3:
+            if not vision.wait_retry(ctx,attempt-2):
+                break
+        elif attempt:
             ctx.wait(.085)
         if not opened and not attempt:
             # 起点已是漫游或历练时直接利用这一张图。既不再按 F2，也不再扫同一张整页。
             frame=start
-            title,button,observed=_tab_sample(frame,page)
+            observed=page
         else:
             frame=duel.sample(ctx)
             if frame is None:
                 last_origin=None
                 continue
-            title,button,observed=_tab_sample(frame)
+            observed=None
+        try:
+            title,button,observed=_tab_sample(frame,observed)
+        except vision.TimedOverlay:
+            last_origin=None
+            continue
         if title or button:
             # 已经看见待办就不再开菜单，即使动画中又出现城市场景。
             shortcut=False
@@ -114,7 +133,7 @@ def open_training(ctx):
                 ctx.log("待办快捷键未打开页面，改从主菜单进入")
                 if origin=="城市":
                     field.step(ctx,"menu")
-                    frame_wait.wait_for(ctx,lambda p:p.main_menu(),"主菜单")
+                    frame_wait.wait_for(ctx,lambda p:p.main_menu(),"主菜单",missing=menu_recovery.Unreadable)
                 field.step(ctx,"agenda")
                 ctx.wait(.24)
                 continue
@@ -144,9 +163,9 @@ def open_training(ctx):
                 ctx._local_nav=None
         else:
             ctx.click(*energy.TAB_POINT)
-        frame_wait.wait_for(ctx,lambda p:energy.agenda_title(p)=="历练","历练页")
+        frame_wait.wait_for(ctx,lambda p:energy.agenda_title(p)=="历练","历练页",missing=menu_recovery.Unreadable)
         return
-    raise RuntimeError("未确认城中漫游或历练页，未切换页签")
+    raise menu_recovery.Unreadable("未确认城中漫游或历练页，未切换页签")
 
 def _free_read(ctx):
     """仅独立读数且没有消费或悬账才可使用免费任务的局部快速路径。"""
@@ -154,26 +173,54 @@ def _free_read(ctx):
             and vars(ctx).get("cost_token") is None and not vars(ctx).get("_payment"))
 
 
-def balance(ctx):
-    """读取刚打开的历练页。一次有效读数即可记账，读不到才用固定小框等下一帧。"""
-    from devtools import energy_clock
+def _training_value(ctx):
+    """传入当前控制器，返回历练页实读体力。只读当前画面，不记账、不点加号。"""
     recent=vision.recent(ctx)
-    current=energy.training_balance(*recent) if recent else None
+    def reading(frame):
+        """同一张图读到冲突时作废整组。后续只重读历练页标题和右上角的实际精力。"""
+        if recent and frame is recent[0]:
+            energy.check_agenda_panel(frame)
+            return energy.training_balance(*recent)
+        return energy.followup(frame)
+    current=vision.steady_value(ctx,reading,initial=recent[0] if recent else None)
     if current is None:
-        for frame in vision.samples(ctx,attempts=6,pause=.07,notify_after=3):
-            if frame is None:
-                continue
-            current=energy.followup(frame)
-            if current is not None:
-                break
-    if current is None:
-        raise RuntimeError("未读清历练页右上角的精力数字，未记账")
+        raise menu_recovery.Unreadable("未读清历练页右上角的精力数字，未记账")
+    ctx.check()
+    return current
+
+
+def balance(ctx,*,opening=False):
+    """读取当前历练页并返回体力。opening 仅供正式日常开局，独立刷新可在查看时钟前重新核号。"""
+    from devtools import energy_clock
+    def refresh():
+        """首轮只读当前页；发生菜单纠错才重新打开历练，不重新做漫游、分配或补充。"""
+        nonlocal first
+        if not first:
+            open_training(ctx,sync=False)
+            ctx.phase="energy_meter"
+        first=False
+        return _training_value(ctx)
+    first=True
+    current=menu_recovery.route(ctx,refresh)
     # 这里只做计划分配和恢复时间记录。真正的单价、剩余份数由领奖页的报价决定。
     ctx.check()
-    if _free_read(ctx) and vars(ctx).get("energy_session") is not None:
+    if opening:
+        # 在原有双帧核对上允许一次换页补读。若原读数过期，直接交给日常开局重取，绝不回传旧值。
+        ctx.energy_session.read(ctx,current,opening=opening)
+    elif _free_read(ctx) and vars(ctx).get("energy_session") is not None:
         # 只由独立刷新校时。日常、周本、连刷与领后复核仍只读原余额，绝不额外打开面板。
         from devtools import refill
-        current,clock=refill.read_clock(ctx,current)
+        try:
+            current,clock=refill.read_clock(ctx,current)
+        except energy_clock.ReadBalanceAgain:
+            # 原先能读体力、编号难辨时，查看时钟前会尝试换页。返回后只读一次新余额，不重开预览。
+            from devtools import feedback
+            ctx.check()
+            feedback.detail(ctx,"ac_clock")
+            ctx.phase="training"
+            open_training(ctx,sync=False)
+            ctx.phase="energy_meter"
+            current,clock=_training_value(ctx),None
         ctx.energy_session.read(ctx,current,clock=clock)
     else:
         energy_clock.observe(ctx,current,pending=vars(ctx).get("cost_token") is not None)
@@ -187,9 +234,12 @@ def _leave_training(ctx):
     free = _free_read(ctx)
     recent=vision.recent(ctx)
     if not recent or energy.agenda_title(recent[1])!="历练":
-        for frame in vision.samples(ctx,attempts=5):
-            if frame is not None and energy.training_header(frame):
-                break
+        for frame in vision.samples(ctx):
+            try:
+                if frame is not None and energy.training_header(frame):
+                    break
+            except vision.TimedOverlay:
+                continue
         else:
             raise RuntimeError("没有读到历练页，未返回")
     ctx.check()
@@ -198,8 +248,7 @@ def _leave_training(ctx):
         # 免费读数到此已结束，返回后的固定快捷键或菜单只用于报告成功，不能给下一步授权。
         ctx.wait(.22)
         frame=duel.sample(ctx)
-        if frame is not None:
-            vision.check_timed_panel(frame)
+        if vision.clear_frame(frame):
             result=vision.exploration(frame) or panels.fixed(frame,"agenda")
             ctx.check()
             if result and (result.main_menu() or result.world()):
@@ -337,6 +386,11 @@ def _by_threshold(ctx,quota,current,tier,stock_plan):
         # 复用已确认回城后的待办入口，读实数时再双帧验号。下一段传入首次实选阶，不能重新选最高阶。
         ctx.ledger.require_clear(("repeat","refill"))
         open_training(ctx)
+        # 只有真实退城、再次核实历练、同号和最后收据都结清后，前一段的开页标志才能结束。
+        if (vars(ctx).get("_sent") is not True or not _row_clear(ctx) or ctx.ledger.owner!=owner
+                or session.key!=owner or session.completed!=total or quota.pending):
+            raise RuntimeError("上一段奖励仍待核对，未继续连刷")
+        ctx._reward_opened=False
         ctx.reward_returned=False
         ctx.phase="energy_meter"
         current=balance(ctx)
@@ -517,6 +571,13 @@ def _receive(ctx,quota):
             return current
         ctx.phase="reconcile"
         frame_wait.wait_for(ctx,lambda p:p.world() and not p.has("历练成功","领取奖励"),"返回城市",24)
+        # 后续免费日常、另一行副本和阈值续段共用这一处收尾。实际回到城市、同号且本轮无待核后才结束旧 F。
+        session=ctx.energy_session
+        if (ctx._sent is not True or not _row_clear(ctx) or quota.pending or not session.key
+                or session.key!=ctx.ledger.owner or not session.completed or not session.last or session.last.pending):
+            raise RuntimeError("回城后上场奖励仍待核对，未重进或领取")
+        ctx.ledger.require_clear(("repeat",))
+        ctx._reward_opened=False
         ctx.reward_returned=True
         return current
     # 兼容无实机消费凭据的旧调用，不授予再战。
@@ -531,7 +592,7 @@ def _receive(ctx,quota):
     quota.settle(current)
     # 精确相差 30 点才可结束之前的待核对记录。写回失败也不进入下一场。
     from devtools import energy_clock
-    # 先持久化这一笔的余额、剩余计划和周常，再解除消费锁。写回异常只能人工核对。
+    # 先提交余额、剩余计划和周常，再结束本次动作。缺结果不重放，余额以下次刷新为准。
     energy_clock.observe(ctx,current,settled=True)
     receipts.finish(ctx,vars(ctx).get("cost_token"),current)
     ctx.cost_token=None
@@ -552,14 +613,8 @@ def _play(ctx,quota,current,tier):
             again=vars(ctx).get("_again") is quota
             if not again and vars(ctx).get("reward_returned") is True:
                 open_training(ctx)
-                if ctx.task_id=="daily_plan" and vars(ctx).get("_reward_opened"):
-                    # 上一行已完成真实核账并从城市回到历练，旧奖励页不再打开。未结账时保留全部标记。
-                    session=ctx.energy_session
-                    if (not _row_clear(ctx) or not session.completed or not session.last or session.last.pending
-                            or vars(ctx).get("_sent") is not True or session.key!=ctx.ledger.owner):
-                        raise RuntimeError("上一行奖励仍待核对，未切换副本")
-                    ctx.ledger.require_clear(("repeat",))
-                    ctx._reward_opened=False
+                if vars(ctx).get("_reward_opened") or not _row_clear(ctx):
+                    raise RuntimeError("上一行奖励仍待核对，未切换副本")
                 ctx.reward_returned=False
             # 单局从确定有预算开始，核账和持久化都完成才能记作结束。计时不作为结算依据。
             task_timing.mark("begin_round")

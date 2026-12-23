@@ -1,10 +1,11 @@
 """红藤角色与逐关模式。操作只跨本角色的新关，不包含行程领取或加赛。"""
 import time
 import re
+import unicodedata
 
 import cv2
 import vision
-from devtools import activities, duel, field
+from devtools import activities, duel, feedback, field
 from engine import vine_ui
 from engine.gambit_rules import DECKS
 
@@ -22,6 +23,109 @@ def room_id(page,frame):
 # 1080p 红蔷薇实测，第二张小牌比两侧低 44 像素。只点竖牌中部，不触碰右下的挑战和解锁位置。
 COLUMNS=((1252,746),(1475,790),(1699,746))
 
+# 大厅展开位的两个原有编号框。右侧小牌顶部沿用进度锚点的偏移，内圈各收窄约四像素避开牌框。
+_LEFT=((127,294,277,424),(144,302,264,418))
+# 左侧姓名沿用 _current 的原位范围，两圈稍微外扩，以容纳不同长度的角色名。
+_ROLE_BOXES=((239,358,427,417),(248,364,418,412))
+_TOP=tuple((x-80,y-600) for x,y in COLUMNS)
+_SIDES=tuple((x-w,y-h,x+w,y+h) for x,y in _TOP for w,h in ((41,35),(37,31)))
+
+
+def _number(text):
+    """解析角色号 text，统一全角数字与边线尾点。不是完整 01 至 06 时返回零。"""
+    digits=unicodedata.normalize("NFKC",text).strip()
+    match=re.fullmatch(r"(0[1-6])[.。]?",digits)
+    return int(match[1]) if match else 0
+
+
+def _current(page,words):
+    """合并 page 中原位姓名、编号及两个左框 words。返回可信角色号、缺字零或读数冲突负一。"""
+    ids={key for key,name in ROLE_NAMES if any(a.text==name and a.confidence>=.55
+         and 248<=a.x<=417 and 365<a.y<411 for a in page.labels)}
+    ids.update(_number(a.text) for a in page.labels if a.confidence>=.55 and 144<=a.x<=264 and 302<=a.y<=418)
+    # 清晰框沿用 0.54。阿芙花瓣遮挡时，两个不同框曾同读到约 0.36，低分必须双框一致。
+    values=[(_number(t),q) for t,q in words]
+    ids.update(n for n,q in values if q>=.54)
+    if len(values)==2 and values[0][0]==values[1][0] and min(q for _,q in values)>=.35:
+        ids.add(values[0][0])
+    ids.discard(0)
+    if len(ids)>1:
+        return -1
+    return next(iter(ids),0)
+
+
+def _expanded(page,frame,left):
+    """合并左侧编号和姓名。缺字只在原位置补读两圈，冲突返回负一，不能用想去的角色填空。"""
+    direct=_current(page,left)
+    if direct<0:
+        return -1
+    if direct and any(t.text==DECKS[direct].role and t.confidence>=.65 and
+                      248<=t.x<=417 and 365<t.y<411 for t in page.labels):
+        return direct
+    names={name:key for key,name in ROLE_NAMES}
+    pair=vision.words_at(frame,*_ROLE_BOXES)
+    hits=[names[t] for t,q in pair if q>=.65 and t in names]
+    # 单圈姓名只作否决证据。已有完整读数、不同裁剪间任何冲突都要等新帧。
+    if len(set(hits))>1 or direct and any(key!=direct for key in hits):
+        return -1
+    if not direct and len(hits)==1 and hits[0]!=2:
+        # 只有一圈清楚时不能据此切换，更不能在实际姓名为别的角色时借邻牌进入阿芙列表。
+        return -1
+    if direct or len(hits)!=2:
+        return direct
+    if any(q>=.35 and _number(t) not in (0,hits[0]) for t,q in left):
+        return -1
+    return hits[0]
+
+
+def _afu_columns(page,words):
+    """在右边三张牌逐列核对局部 words 和整页 page 的真实编号。仅接受有两处读数支持的 03、04、05。"""
+    if len(words)!=len(_SIDES):
+        return False
+    for index,(x,y) in enumerate(_TOP):
+        expected=index+3
+        # 每一列内外框和原位整行取二。至少一票来自局部，整页同区即使重复检测也最多计一票。
+        # 普通控件的可信线为 0.65。出现其他可辨识编号时先等下一帧，不能用高分压过冲突。
+        pair=words[2*index:2*index+2]
+        here=[a for a in page.labels if abs(a.x-x)<=41 and abs(a.y-y)<=35 and _number(a.text)]
+        if (len(here)>1 or any(_number(a.text)!=expected for a in here)
+                or any(q>=.54 and _number(t) not in (0,expected) for t,q in pair)):
+            return False
+        count=sum(q>=.65 and _number(t)==expected for t,q in pair)
+        if count+int(bool(here and here[0].confidence>=.65))<2:
+            return False
+    return True
+
+
+def lobby_role(page,frame,wanted):
+    """仅在挑战入口已完整核实后调用。按 page、frame 和期望角色 wanted 返回大厅编号及是否借助邻牌。"""
+    left=vision.words_at(frame,*_LEFT)
+    current=_expanded(page,frame,left)
+    three=page.only(tuple(f"已通关{n}/3" for n in range(4)),(1586,970,1773,1020))
+    eight=page.only(tuple(f"已通关{n}/8" for n in range(9)),(1586,970,1773,1020))
+    # 大号字、姓名或关数相互矛盾，整帧作废。首组八关，其他角色三关，三关本身不能证明是阿芙。
+    if current<0 or (current==1 and three) or (current>1 and eight):
+        return 0,False
+    if current:
+        return current,False
+    # 左侧无字且确实选了阿芙才允许借邻牌进入列表。已有进度、教学、锁定页和其他角色均不走此路。
+    # 原位单个低分框若读成另一角色也先等下一帧，不用期望值覆盖实读。
+    if (wanted!=2 or not three or page.has("进行中","进入红藤","知名度","解锁")
+            or any(q>=.35 and _number(t) not in (0,2) for t,q in left)):
+        return 0,False
+    if _afu_columns(page,vision.words_at(frame,*_SIDES)):
+        return 2,True
+    return 0,False
+
+
+def unfolding(frame,target):
+    """动画期用 frame 的固定小块寻找目标 target 的线索。仅决定是否立即重读整页，不能授权任何点击。"""
+    boxes=_LEFT+(_SIDES if target==2 else ())
+    words=vision.words_at(frame,*boxes)
+    if any(_number(t)==target and q>=.35 for t,q in words[:2]):
+        return True
+    return target==2 and _afu_columns(vision.Page(()),words[2:])
+
 
 class LockedRole(RuntimeError):
     """仅代表实读到目标卡下方的锁。未得到条件时不能猜测可解锁或可购买。"""
@@ -29,7 +133,7 @@ class LockedRole(RuntimeError):
 
 def requirement(page,frame):
     """识别展开角色的锁定条件。返回实读编号与知名度要求，不把漫游等级当成账号知名度。"""
-    if (not page.has(*vine_ui.NAMES) or not page.has("红藤漫游") or not page.has("秘密交易")
+    if (not vine_ui.lobby_titles(page,frame)
             or page.has("挑战","是否","取消","支付","使用道具") or page.blocking_notice()):
         return None
     # 劳伦实机右下条件中心在 1678,950。动效有时把左框识别成【，仅去掉这一处边框。
@@ -42,11 +146,11 @@ def requirement(page,frame):
         matched={int(m[1]) for raw,q in words if q>=.64 and (m:=re.fullmatch(condition,raw.strip(" 【")))}
     if len(matched)!=1:
         return None
-    # 用与角色切换相同的编号识别。查找小于当前角色的目标，只取已展开编号，不发出点击。
-    info=_chapter_step(page,frame,1)
-    if not info or info[0] not in (3,4,5,6):
+    # 锁定页只认原位编号和姓名，不能通过邻牌反推解锁情况。
+    number=_expanded(page.safe(),frame,vision.words_at(frame,*_LEFT))
+    if number not in (3,4,5,6):
         return None
-    return info[0],matched.pop()
+    return number,matched.pop()
 
 
 def lock_text(number,rank):
@@ -56,27 +160,34 @@ def lock_text(number,rank):
 
 def _chapter_step(page,frame,wanted,*,inspect=False):
     """读取已展开编号、单步目标位置和实际要展开的编号。只走向目标，不触发角色解锁。"""
-    if (wanted not in DECKS or not page.has("秘密交易") or not page.has("红藤漫游") or page.blocking_notice()
-            or not page.has(*vine_ui.NAMES) or page.safe().has("确认","放弃","充值","是否","消耗","取消","退出")):
+    if (wanted not in DECKS or not vine_ui.lobby_titles(page,frame) or page.blocking_notice()
+            or page.safe().has("确认","放弃","充值","是否","消耗","取消","退出")):
         return None
-    # 只认大号字的头两位，紧邻的细横线会被读成小数点。
-    boxes=[(202,359,75,65),(204,360,60,58)]
-    boxes.extend((x-80,y-600,41,35) for x,y in COLUMNS)
-    boxes.extend((x,y,39,21) for x,y in COLUMNS)
-    words,_=vision.reader().text_recognizer([frame[y-h:y+h,x-w:x+w] for x,y,w,h in boxes])
-    ids=[int(t[:2]) if q>=.54 and re.fullmatch(r"0[1-6][.。]?",t.strip()) else 0 for t,q in words[:5]]
-    # 阿芙的 02 有花瓣穿过，实机两个框同时读到 02，单框最低约 0.36。
-    # 仅在两个框完全一致或原位姓名也一致时接纳，其他角色仍按清晰的编号核对。
-    current=set(ids[:2])-{0}
-    raw=[t.strip() for t,q in words[:2]]
-    if len(set(raw))==1 and re.fullmatch(r"0[1-6]",raw[0]):
-        current.add(int(raw[0]))
-    for key,title in ROLE_NAMES:
-        if any(t.text==title and 248<=t.x<=417 and 365<t.y<411 for t in page.labels):
-            current.add(key)
-    if len(current)!=1:
+    # 切卡仍须直接读到原角色，不能用推断结果切走。小牌编号和进度在同一帧读取。
+    boxes=(*_LEFT,*_SIDES[::2],*((x-39,y-21,x+39,y+21) for x,y in COLUMNS))
+    words=vision.words_at(frame,*boxes)
+    if len(words)!=len(boxes):
         return None
-    number=current.pop()
+    number=_expanded(page,frame,words[:2])
+    if number<=0:
+        return None
+    ids=[_number(t) if q>=.54 else 0 for t,q in words[2:5]]
+    # 竖牌扫光时外圈会掉字。只补同一列的内圈和整页编号，读到两种不同的编号不给切换许可。
+    for index,(x,y) in enumerate(_TOP):
+        marked={_number(a.text) for a in page.labels if a.confidence>=.65 and
+                abs(a.x-x)<=41 and abs(a.y-y)<=35 and _number(a.text)}
+        if ids[index]:
+            marked.add(ids[index])
+        else:
+            pair=vision.words_at(frame,_SIDES[2*index+1])
+            if pair and pair[0][1]>=.65 and _number(pair[0][0]):
+                marked.add(_number(pair[0][0]))
+            else:
+                # 只有整页编号，缺少该列原位复核。留空等待下一帧。
+                marked.clear()
+        if len(marked)>1:
+            return None
+        ids[index]=next(iter(marked),0)
     if number==wanted:
         return number,None,number
     if wanted<number:
@@ -85,11 +196,12 @@ def _chapter_step(page,frame,wanted,*,inspect=False):
         return number,vision.Label("上一个角色",71,531),number-1
     # 01 页面只能看到后面三张竖牌。远处目标先经过一个更近的、确有通关进度的角色。
     # 只走当前编号与目标之间的可见项，下一步必须读回那一张展开后的编号。
-    candidates=sorted({i for i in ids[2:] if number<i<=wanted},reverse=True)
+    candidates=sorted({i for i in ids if number<i<=wanted},reverse=True)
+    intermediate=None
     for target in candidates:
-        if ids[2:].count(target)!=1:
+        if ids.count(target)!=1:
             continue
-        index=ids[2:].index(target)
+        index=ids.index(target)
         x,y=COLUMNS[index]
         progress,confidence=words[5+index]
         # 锁位中央实拍约 530 个金色像素，未锁的 0/3 约 153。中间的锁可以略过，目标锁不点。
@@ -101,54 +213,45 @@ def _chapter_step(page,frame,wanted,*,inspect=False):
                 if inspect:
                     return number,vision.Label("查看条件",x,y-300),target
                 raise LockedRole(f"红藤角色 {wanted:02d} 尚未解锁，未点击或购买")
+            if inspect and intermediate is None and wanted not in ids:
+                # 预览更远的角色且中段都显示锁时，只查看牌面。仍需两帧核实实际条件才能向后移动。
+                intermediate=number,vision.Label("查看条件",x,y-300),target
             continue
         if confidence>=.58 and re.fullmatch(r"[0-3]/3",progress.strip()):
             return number,vision.Label(f"角色{target:02d}",x,y-300),target
         if target==wanted:
             return None
-    return None
+    return intermediate
 
 
-def chapter_target(page,frame,wanted,*,inspect=False):
-    """向末次输入核对仅提供当前编号和下一步落点；实际目标仍由角色选择过程读回。"""
-    step=_chapter_step(page,frame,wanted,inspect=inspect)
-    return step[:2] if step else None
+def next_card(page,frame,wanted,*,inspect=False):
+    """在原页 page 与帧 frame 选择通往 wanted 的下一张卡。inspect 仅供查看锁定条件，返回单步或空。"""
+    return _chapter_step(vine_ui.lobby_page(page,frame),frame,wanted,inspect=inspect)
 
 
-def select(ctx,page,frame,wanted,*,already=False):
-    """仅在角色大厅切换到目标竖牌，切换后读回展开编号。没有变更返回假。"""
-    marker=_chapter_step(page,frame,wanted,inspect=ctx.task_id=="vine_preview")
-    if not marker:
-        raise RuntimeError("未读清角色编号和解锁进度，未开始挑战")
-    current,button,target=marker
-    if current==wanted:
-        return False
-    if already:
-        raise RuntimeError("上次切换后仍未到指定角色，没有重复点击")
-    ctx.phase="vine_chapter"
-    ctx.vine_chapter_target=target
+def send_lobby(ctx,current,target,button):
+    """用 ctx 发送一次大厅导航。绑定原角色 current、实际目标 target 与按钮 button，返回是否已发送。"""
+    # 选择角色和点挑战都不是开局。控制器发出按下后只读结果，未发的过期帧才交还大厅重读。
+    ctx.phase="vine_chapter" if current!=target else "vine_intro"
+    from devtools import screen_guard
+    ctx.vine_lobby_order=(current,target,button)
     try:
-        ctx.click(button.x,button.y)
-    finally:
-        ctx.vine_chapter_target=None
-    # 预览锁定卡片与切换可用角色都必须等编号展开，不能把点击当成已达到目标。
-    ctx.log(f"红藤角色 · 从 {current:02d} 切换到 {target:02d}")
-    until=time.monotonic()+12
-    while time.monotonic()<until:
         ctx.check()
-        fresh=duel.sample(ctx)
-        if fresh is not None:
-            view=vision.scan(fresh).safe()
-            # 动画第一帧可能仍显示旧角色。仅读展开位，不能把旧竖牌上的锁当作切换失败。
-            # 取目标 01 会走“当前编号相等”或“只返回左箭头”分支，不会检测将要切换的牌。
-            expanded=_chapter_step(view,fresh,1)
-            if expanded and expanded[0]==target:
-                ctx.log(f"红藤角色 · 已展开 {target:02d}")
-                if target!=wanted:
-                    return select(ctx,view,fresh,wanted)
-                return True
-        ctx.wait(.07)
-    raise RuntimeError("未确认角色展开，已保留页面")
+        # 识别慢到原帧已近有效期时直接丢弃。只接收输入前专用的 NavChanged，任何已发动作都不重试。
+        if not ctx.last_frame or time.monotonic()-ctx.last_frame>=screen_guard.MAX_AGE-.1:
+            raise screen_guard.NavChanged("红藤大厅帧已过期")
+        ctx.click(button.x,button.y)
+    except screen_guard.NavChanged:
+        feedback.detail(ctx,"vl_retry")
+        return False
+    finally:
+        ctx.vine_lobby_order=None
+    if current!=target:
+        feedback.detail(ctx,"vl_switch")
+        ctx.log(f"红藤角色 · 已点 {current:02d} → {target:02d}，核对展开结果")
+    else:
+        feedback.detail(ctx,"vl_enter")
+    return True
 
 
 def _next(ctx,used,allowed,timeout):
@@ -163,9 +266,10 @@ def _next(ctx,used,allowed,timeout):
             page=vision.scan(frame).safe()
             if page.blocking_notice():
                 raise RuntimeError("竞秘结算有未识别的提示，保留当前页")
-            if page.has("秘密交易") and vine_ui.opponent(page,frame):
+            page=vine_ui.lobby_page(page,frame)
+            if page.only(("秘密交易",),(105,940,235,1015)) and vine_ui.opponent(page,frame):
                 return "lobby",None
-            if page.has("关卡选择") and vine_ui.room(page,frame):
+            if vine_ui.room_title(page) and vine_ui.room(page,frame):
                 return "room",None
             for name in allowed:
                 if name not in used and (button:=field.target(page,name,frame)):
@@ -181,8 +285,10 @@ def conclude(ctx,*,won=True):
              ("vine_report","vine_leave_offer"))
     labels={"vine_finish":"结算常规回合","vine_report":"查看本局结果","vine_skip":"跳过额外行程奖励",
             "vine_exit":"离开结算展示","vine_leave_offer":"退出本局报价"}
+    from devtools import menu_recovery
     used=set()
-    for _ in range(len(allowed)+1):
+    changes=0
+    for _ in range(len(allowed)+1+vision.MAX_RETRIES):
         name,button=_next(ctx,used,allowed,30)
         if name in ("lobby","room"):
             return name
@@ -190,7 +296,11 @@ def conclude(ctx,*,won=True):
         # 使用刚读到的同帧文字，发送前仍由输入层核实阶段、落点和新帧按钮轮廓。
         # 分叉按钮有持续扫光，连续三次整图识别只会扩大漏字概率。
         ctx.phase=name
-        ctx.click(button.x,button.y)
+        if not menu_recovery.try_exit(ctx,(button.x,button.y)):
+            changes+=1
+            if not vision.wait_retry(ctx,changes):
+                raise RuntimeError("竞秘结算多次变化，未继续切换角色或领取")
+            continue
         used.add(name)
         ctx.log("红藤推关 · "+labels[name])
     raise RuntimeError("本局结算未返回角色页，未再开局")

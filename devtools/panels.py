@@ -5,7 +5,7 @@ import re
 import numpy as np
 
 import vision
-from devtools import combat, duel, energy, field, supplies, tiers
+from devtools import combat, duel, energy, field, supplies, tiers, menu_recovery
 
 
 # 用标准 1080p 客户区的实测文字外框。每行是左、上、右、下、完整目标文字。
@@ -193,7 +193,26 @@ def regions(frame,kind):
         return vision.Page(())
     if world and (gate:=fixed_open(frame,world) or left_hero(frame,world) or fixed_gate(frame,world) or distance_book(frame,world)):
         return gate
-    return vision.sections(frame,parts,world).safe()
+    page=vision.sections(frame,parts,world).safe()
+    return _map_title(frame,page) if kind=="map" else page
+
+
+def _map_title(frame,page):
+    """只校正右栏关名前的图标串字。保留同帧真实按钮、费用和提示，供定位、临按和菜单退层共用。"""
+    from devtools import gear,material_cards
+    titles=[t for t in page.labels if 1390<=t.x<=1600 and 30<=t.y<=101]
+    if len(titles)!=1:
+        return page
+    header=titles[0]
+    names=(*material_cards.DESTINATIONS,HERO,*gear.NAMES)
+    # 实战锻炼图标位于文字左侧。整区会将图标连成“彩实战锻炼”，原标题框可读到完整原文。
+    # 仅允许一个多余前缀字，不能按相似度把其他关卡、错字或重复标题改成本次目标。
+    if header.text in names or header.text[1:] not in names:
+        return page
+    exact=vision.fixed_page(frame,(BOXES["map"][0],)).exact((header.text[1:],),(1390,35,1585,100))
+    if not exact or exact.confidence<.65:
+        return page
+    return vision.Page(tuple(exact if t is header else t for t in page.labels)).safe()
 
 
 def scene(frame,*,gate=True):
@@ -220,7 +239,8 @@ def scene(frame,*,gate=True):
         return gear.clean_page(regions(frame,"entry"))
     if header.has("快速移动","追踪"):
         return gear.clean_page(regions(frame,"map"))
-    if header.has("待办事项","历练","城中漫游"):
+    if (header.has("待办事项","历练","城中漫游")
+            or header.heading("待办事项","历练","城中漫游",region=(65,20,255,125))):
         return vision.sections(frame,((68,18,256,132),(240,169,899,270),(249,320,488,856),
                                       (521,278,1701,384),(538,420,957,504),(514,807,1679,872),
                                       (1457,27,1745,102))).safe()
@@ -242,6 +262,8 @@ def fixed(frame, kind):
     if any(part.std()<8 and not (kind=="entry" and i in (2,3)) for i,part in enumerate(pieces)):
         return None
     rows,_=vision.reader().text_recognizer(pieces)
+    if rows is None or len(rows)!=len(boxes):
+        return None
     if kind=="materials" and len(rows)==9:
         # 两处读数均须达到原有整行阈值。余额分歧直接停止，不允许在整页回退时只保留其中一项。
         a,b=(word.strip() for word,_ in rows[-2:])
@@ -268,9 +290,14 @@ def fixed(frame, kind):
         if len(labels)==2 and all(w.strip()=="进入历练" and v>=.65 for w,v in labels):
             rows=(*rows[:-1],min(labels,key=lambda item:item[1]))
     # 选阶页装饰性的敌人和奖励说明可能变行、缺字，保留关卡名、右栏档位和实际入口。
-    if len(rows)!=len(boxes) or any((score<.65 or not word.strip()) and not (kind=="entry" and i in (2,3))
-                                    for i,(word,score) in enumerate(rows)):
-        return None
+    expected={"materials":(TODO,TRAIN),"agenda":AGENDA,"mode":BATTLE}.get(kind,())
+    for i,(word,score) in enumerate(rows):
+        if kind=="entry" and i in (2,3):
+            continue
+        if i<len(expected) and vision.page_word("".join(word.split()),score,(expected[i][-1],)):
+            continue
+        if score<.65 or not word.strip():
+            return None
     labels=[]
     for (l,t,r,b),(word,score) in zip(boxes,rows):
         text="".join(word.split()).replace("：",":")
@@ -295,6 +322,13 @@ def shifted(action):
     return boxes,(x,y+delta if action=="hero_list" else y)
 
 
+def _panel_rows(frame,rows):
+    """按原框逐行核实同一版面。仅普通页名允许错一字，前往、费用、关名与模式值均须原文。"""
+    values=vision.words_at(frame,*(row[:4] for row in rows))
+    return all(vision.page_word(text.replace("·","-").replace("：",":"),score,(row[4],))==row[4]
+               for row,(text,score) in zip(rows,values,strict=True))
+
+
 def match(frame, action):
     """通过关键标题与图标识别固定界面。淡入时等待，缺字时只扩大相关位置。"""
     rows,(x,y)=PANELS[action]
@@ -307,16 +341,12 @@ def match(frame, action):
     if action=="battle":
         # 图像页标题和质量选项足以确认设置页，帧率与分辨率不参与识别。
         rows=rows[:2]
-    values=duel.read(frame,[box[:4] for box in rows])
-    if len(values)!=len(rows) or any(text.replace("·","-")!=row[4] for row,text in zip(rows,values)):
+    if not _panel_rows(frame,rows):
         if action not in ("hero_list","hero_card"):
             return None
         rows,(x,y)=shifted(action)
-        # 旧版不匹配才读新框。先确认完整的行装整顿，再用同一帧复读下方标题、说明及对应卡片。
-        boxes=[(287,600,420,639)]+[row[:4] for row in rows]
-        values=duel.read(frame,boxes)
-        if (len(values)!=len(boxes) or values[0]!="行装整顿"
-                or any(text.replace("·","-")!=row[4] for row,text in zip(rows,values[1:]))):
+        # 行装解锁会让手法标题向下移。必须同帧核实行装、下方标题、说明及所选卡片。
+        if not _panel_rows(frame,((287,600,420,639,"行装整顿"),*rows)):
             return None
     # 主菜单齿轮右边是退出按钮。单独复核实际齿轮图案，不能仅根据附近文字点击。
     if action=="settings":
@@ -369,11 +399,11 @@ def menu_ready(ctx,frame,anchor):
     # 专门给材料、行装、活动和普通历练入口。搭档、战斗、收费、寻路和领取仍用各自原有的校验。
     epoch=ctx.focus_epoch
     previous=frame
-    # 最多观察五帧，淡入和空帧不作为成功证据。只在第一次识别失败时追加观察，不重发任何输入。
-    for current in vision.samples(ctx,attempts=5,pause=.085,notify_after=3):
+    # 只为下一次未发送的菜单键补证。原轮盘或 Alt 尚未校准时不能按键。
+    for current in vision.samples(ctx,notify_after=3):
         if ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set():
             return False
-        if current is None:
+        if not vision.clear_frame(current):
             previous=None
             continue
         if previous is None:
@@ -388,11 +418,11 @@ def menu_ready(ctx,frame,anchor):
         if previous is not frame:
             page=scene(current,gate=False)
             # 重新找菜单仅适用于空闲，原本会单独处理的领奖或沙漏不继承旧证据。
-            if (page.blocking_notice() or page.has("对话","交谈","确认","确定","取消","是否","击败","挑战中",
-                    "领取","点击空白","放弃","重新挑战","进入历练","开启历练","消耗","暂停")
-                    or not page.world() or not field.target(page,"menu",current)):
+            if (page.blocking_notice() or page.battle_objective() or page.has("对话","交谈","确认","确定","取消","是否","挑战中",
+                    "领取","点击空白","放弃","重新挑战","进入历练","开启历练","消耗","暂停")):
                 return False
-            if exterior and not vision.exploration(previous):
+            if (not page.world() or not field.target(page,"menu",current)
+                    or exterior and not vision.exploration(previous)):
                 previous=current
                 continue
         ctx.check()
@@ -410,10 +440,17 @@ def verify(ctx, frame, target, action, *, fresh=None):
         return False
     x,y=target.x,target.y
     if fresh is None:
-        fresh=ctx.frame()
+        # 原图只用于比对，输入看护仍绑定本次新取的帧。切窗则让上层从原页重新定位。
+        epoch=ctx.focus_epoch
+        for latest in vision.samples(ctx):
+            if epoch!=ctx.focus_epoch:
+                return False
+            if latest is not None and ctx.frame_epoch==epoch and verify(ctx,frame,target,action,fresh=latest):
+                return True
+        return False
     if action=="menu":
         # 探索时菜单锚点可能是透明图标，识别右下角实际快捷栏即可。
-        return bool(vision.exploration(fresh))
+        return vision.clear_frame(fresh) and bool(vision.exploration(fresh))
     box=(max(0,x-62),max(0,y-20),min(1920,x+62),min(1080,y+21))
     return vision.same_feature(frame,fresh,box,.48) or bool(
         action in PANELS and target.near(match(fresh,action)))
@@ -434,6 +471,7 @@ def wait_click(ctx, action, *, timeout=9):
     # 返回主菜单时文字会早于输入开放。只允许本次刚点过待办、页面仍为原菜单时纠正一次。
     agenda=vars(ctx).get("_agenda_pending") if action=="training" else None
     ctx._agenda_pending=None
+    changes=0
     for _ in _polls(timeout):
         ctx.check()
         now=time.monotonic()
@@ -442,23 +480,18 @@ def wait_click(ctx, action, *, timeout=9):
         frame=duel.sample(ctx)
         if frame is not None:
             # 城中漫游已领完时，待办默认打开历练。此时不再强制先识别漫游或重复点击。
-            if action=="training" and energy.training_header(frame):
-                ctx.log("已在历练，跳过切页")
-                return
+            if action=="training":
+                try:
+                    if energy.training_header(frame):
+                        ctx.log("已在历练，跳过切页")
+                        return
+                except vision.TimedOverlay:
+                    # 只有中央轮廓不清时等原页。上层完整时限仍在，绝不重复已发的待办键。
+                    ctx.wait(.12)
+                    continue
             if agenda and now-start>1.05:
-                menu=fixed(frame,"agenda")
-                if menu and menu.main_menu() and menu_stable(ctx,menu,frame):
-                    # 连续两个独立画面核实菜单标题和同一按钮，不能从其他页面补点，更不重启整个流程。
-                    ctx.wait(.10)
-                    fresh=ctx.frame()
-                    check=fixed(fresh,"agenda")
-                    if check and check.main_menu() and menu_stable(ctx,check,fresh):
-                        ctx.log("待办尚未打开，已核实原主菜单，补点一次")
-                        wait_click(ctx,"agenda",timeout=1.6)
-                        ctx.phase="training"
-                        ctx._agenda_pending=None
-                        agenda=None
-                        continue
+                # 待办键已经发出，菜单退场期间只确认新页，不再递归发同一点击。
+                ctx.log("已请求打开待办，等页面显示后核对历练入口")
                 agenda=None
             button=match(frame,action)
             if not button and now>=local_at and action in ZONES:
@@ -481,26 +514,31 @@ def wait_click(ctx, action, *, timeout=9):
                 from devtools import screen_guard
                 point=None if action=="back" else energy.TAB_POINT if action=="training" else (button.x,button.y)
                 ctx._local_nav=(frame,action,point)
+                sent=ctx.delivered
                 try:
                     if point is None:
-                        ctx.key("esc",.06)
+                        # 战斗设置退出键跨过低帧率下的输入间隔，仍由可急停的按键器负责释放。
+                        ctx.key("esc",.12)
                     else:
                         ctx.click(*point)
                 except screen_guard.NavChanged:
-                    ctx.wait(.04)
+                    changes+=1
+                    if ctx.delivered!=sent or not vision.wait_retry(ctx,changes,deadline=start+timeout):
+                        break
                     continue
                 finally:
                     ctx._local_nav=None
                 if action=="agenda":
                     ctx._agenda_pending=True
-                ctx.log(f"{STAGES[action]}  ·  等待及操作 {(time.monotonic()-start)*1000:.0f} 毫秒")
+                label="已请求退出战斗设置，等待主菜单" if action=="back" else STAGES[action]
+                ctx.log(f"{label}  ·  等待及操作 {(time.monotonic()-start)*1000:.0f} 毫秒")
                 return
         ctx.wait(.012)
-    raise RuntimeError(f"等待{STAGES[action]}超时，未重复点击")
+    raise menu_recovery.Unreadable(f"等待{STAGES[action]}超时，未重复点击")
 
 
-def wait_page(ctx, detect, label, *, timeout=14, region=None):
-    """对文字位置不固定的页面至多识别一次成功帧。返回页面和原帧供下一步复用。"""
+def wait_page(ctx, detect, label, *, timeout=14, region=None, missing=menu_recovery.Unreadable):
+    """按给定检测器观察局部页面。只有耗尽观察次数才抛出 missing，冲突、急停和其他错误原样传递。"""
     started=time.monotonic()
     until=started+timeout
     fallback=started+(2.8 if region=="hourglass" else 1.65)
@@ -513,7 +551,9 @@ def wait_page(ctx, detect, label, *, timeout=14, region=None):
         if frame is not None:
             if region:
                 if region=="hourglass":
-                    check_earlier_reward(ctx,frame)
+                    if check_earlier_reward(ctx,frame):
+                        ctx.wait(.12)
+                        continue
                 if region in ("agenda","estate_hub") and (world:=vision.exploration(frame)) and detect(world):
                     ctx.log(f"{label}  ·  快捷键核对 {(time.monotonic()-started)*1000:.0f} 毫秒")
                     return world,frame
@@ -550,7 +590,7 @@ def wait_page(ctx, detect, label, *, timeout=14, region=None):
                 ctx.log(f"{label}  ·  扩大局部范围 {(time.monotonic()-started)*1000:.0f} 毫秒")
                 return page,frame
         ctx.wait(.025)
-    raise RuntimeError("未识别到"+label+"，停在当前页面")
+    raise missing("未识别到"+label+"，停在当前页面")
 
 
 def simple(ctx):
@@ -564,6 +604,104 @@ def simple(ctx):
     return battle_settings(ctx)
 
 
+def _simple_settings(frame):
+    """只读当前帧，返回没有弹窗且唯一选中简化模式的战斗设置页，其他页面返回空。"""
+    # 设置页左上角两行细字可能被合并。先用战斗设置固定框单独读标题及同一行的模式名。
+    direct=vision.fixed_page(frame,BOXES["mode"])
+    mode=combat.mode_row(direct)
+    if mode and mode.text=="简化模式":
+        # 行文字完整也要看下拉区域与中央交互。展开的其他模式、重复项及冲突不允许当作收起状态。
+        check=vision.sections(frame,((1450,330,1820,783),(636,373,1293,725))).safe()
+        choices=[item for item in check.labels if item.text.endswith("模式") and item.x>=1450]
+        if len(choices)>1 or any(item.text!="简化模式" or abs(item.y-mode.y)>20 for item in choices):
+            return None
+        page=direct
+    else:
+        # 列表滚动后重新定位左右两列，避免拿默认行高去操作滚动过的页面。
+        check=page=vision.sections(frame,ZONES["mode"]+((636,373,1293,725),)).safe()
+        mode=combat.mode_row(page)
+    if check.blocking_notice() or check.has("确认","取消","放弃","领取","补充精力","重新挑战"):
+        return None
+    if mode and mode.text=="简化模式":
+        vision.check_timed_panel(frame)
+        return page
+    return None
+
+
+def _confirm_settings_exit(ctx,precise):
+    """为本轮控制器复核战斗设置的退出结果。配队模式另核两项开关，读到主菜单才返回。"""
+    from devtools import screen_guard
+    # 留足原有九秒的页面切换时间。首按后至少等 1.2 秒，且连续两帧仍处于原设置才允许再按。
+    sent=time.monotonic()
+    until=sent+10
+    local_at=sent+.45
+    attempts=1
+    previous=epoch=None
+    for _ in _polls(10):
+        ctx.wait(.09)
+        ctx.check()
+        now=time.monotonic()
+        if now>=until:
+            break
+        frame=duel.sample(ctx)
+        if frame is None or ctx.frame_epoch!=ctx.focus_epoch:
+            previous=None
+            continue
+        # 标题和菜单第二行一起出现即为退出成功。缺字时扩大四个标签的区域，不以黑场或标题消失代替。
+        menu=vision.fixed_page(frame,BOXES["agenda"][:3])
+        if not menu.main_menu() and now>=local_at:
+            menu=regions(frame,"agenda")
+            local_at=time.monotonic()+.4
+        if menu.safe().main_menu():
+            if not vision.clear_frame(frame):
+                previous=None
+                continue
+            ctx.log(f"已核实返回主菜单  ·  返回键共 {attempts} 次")
+            return
+        if attempts>=3 or now-sent<1.2:
+            continue
+        try:
+            page=_simple_settings(frame)
+        except vision.TimedOverlay:
+            previous=None
+            continue
+        mode=combat.mode_row(page) if page else None
+        if not mode or not mode.near(previous) or epoch!=ctx.focus_epoch:
+            previous,epoch=mode,ctx.focus_epoch
+            continue
+        # 仅重试无消费的退出动作。配队设置滚动后使用本轮行高重读，绝不重做切换模式或开关。
+        if precise:
+            from devtools import precision
+            try:
+                values,_=precision._read(frame,rows=ctx._precision_rows)
+            except ValueError:
+                previous=None
+                continue
+            if not all(values.get(name)=="关" for name in precision.TARGETS):
+                previous=None
+                continue
+        ctx.check()
+        previous=None
+        if epoch!=ctx.focus_epoch or time.monotonic()>=until:
+            continue
+        if precise:
+            ctx._precision_read=frame
+        else:
+            ctx._local_nav=(frame,"back",None)
+        try:
+            # 使用原有按键前复核与松键机制，延长到 120 毫秒，跨过低帧率时的短输入间隙。
+            ctx.key("esc",.12)
+        except screen_guard.NavChanged:
+            continue
+        finally:
+            ctx._local_nav=None
+            ctx._precision_read=None
+        sent=time.monotonic()
+        attempts+=1
+        ctx.log(f"连续两帧仍在战斗设置，已第 {attempts} 次请求返回")
+    raise menu_recovery.Unreadable("战斗设置返回连续复核后仍未确认主菜单，未打开待办")
+
+
 def battle_settings(ctx):
     """从已打开的战斗页继续确认本次模式，支持接手中途滚动的列表。"""
     ctx.phase="battle"
@@ -572,11 +710,11 @@ def battle_settings(ctx):
     changed=current.text=="经典模式"
     if changed:
         # 仅允许从经典改为简化。下拉菜单选项位置跟随实际行高，不用固定坐标点开关。
-        vision.unchanged(ctx,frame,current)
+        vision.unchanged(ctx,frame,current,progressive=True)
         ctx.click(current.x,current.y)
         found,frame=wait_page(ctx,lambda p: combat.menu_option(p,current),"简化模式选项")
         option=combat.menu_option(found,current)
-        vision.unchanged(ctx,frame,option)
+        vision.unchanged(ctx,frame,option,progressive=True)
         ctx.click(option.x,option.y)
         ctx.log("已选择简化模式，保留该模式")
         page,frame=wait_page(ctx,lambda p:(m:=combat.mode_row(p)) and m.text=="简化模式",
@@ -588,13 +726,18 @@ def battle_settings(ctx):
         from devtools import precision
         # 模式文字有时先于开关完成淡入，只有缺字时才在原位置补读。
         ctx.check()
-        updated=precision.configure(ctx,page,ctx.frame())
+        settings=vision.require_view(ctx,lambda current:True,"战斗设置")
+        updated=precision.configure(ctx,page,settings)
         ctx.log("配队设置 · "+("已关闭"+"、".join(updated) if updated else "自动切人和自动大招均已关闭"))
         ctx.check()
-        ctx.key("esc",.06)
-        ctx._precision_read=None
+        try:
+            ctx.key("esc",.12)
+        finally:
+            ctx._precision_read=None
     else:
         wait_click(ctx,"back")
+    # 只有看见目标页面后才能缓存这次设置，不能让下一阶段在错误页面上空等。
+    _confirm_settings_exit(ctx,precise)
     combat.remember(ctx,precision=precise)
     ctx.log("本轮已确认简化模式，仅同一账号和窗口复用")
     return changed
@@ -607,7 +750,7 @@ def _gate_shortcuts(page,frame):
     # 不能从缺字、其他交互、多个候选或部分被路标覆盖的提示生成一个新按钮。
     weak=[t for t in page.labels if t.text=="开启历练" and abs(t.x-1102)<=8 and abs(t.y-564)<=7]
     if (len(weak)==1 and .5<=weak[0].confidence<.65 and frame.shape==(1080,1920,3)
-            and not page.has("领取","交谈","确认","取消","放弃","击败","对话")):
+            and not page.battle_objective() and not page.has("领取","交谈","确认","取消","放弃","对话")):
         crops=(frame[546:584,1051:1153],frame[544:582,1052:1152])
         words,_=vision.reader().text_recognizer(list(crops))
         if len(words)==2 and all(w.strip()=="开启历练" and v>=.65 for w,v in words):
@@ -630,7 +773,18 @@ class EarlierReward(RuntimeError):
     """同一落点仍是前一场的领奖点，不属于本轮的入场或结算。"""
 
 
-def check_earlier_reward(ctx,frame,*,distant=False):
+def check_earlier_reward(ctx,frame,*,distant=False,observe_only=False):
+    """检查上一场奖励。返回真表示交互仍有漂移，调用方须丢掉本帧；确认旧奖励时仍抛出专用信号。"""
+    from devtools import beacon
+    try:
+        _probe_earlier_reward(ctx,frame,distant=distant,observe_only=observe_only)
+    except (beacon.PromptDrift,vision.TimedOverlay):
+        # 候选消失不会授权继续，调用方按传送或等沙漏的原时限重新观察。
+        return True
+    return False
+
+
+def _probe_earlier_reward(ctx,frame,*,distant,observe_only):
     """核实快速移动后仍占着沙漏的旧奖励。distant 只在确认没有同名沙漏后检查远处光圈，不按键。"""
     from devtools import beacon
     if (vars(ctx).get("_replay_stage") or vars(ctx).get("_reward_opened")
@@ -644,7 +798,8 @@ def check_earlier_reward(ctx,frame,*,distant=False):
     if not label and (not old or beacon.ring_center(frame,old) is None):
         return
     ctx.wait(.12)
-    fresh=duel.sample(ctx)
+    # 试跑等待期间仅补一张当前帧，不能触发教学、跳过、月卡或任何操作。
+    fresh=next(vision.samples(ctx,attempts=1,observe_only=True)) if observe_only else duel.sample(ctx)
     if fresh is None or epoch!=ctx.frame_epoch or epoch!=ctx.focus_epoch or not vision.exploration(fresh):
         return
     current=beacon.locate(fresh) if old else None
@@ -652,6 +807,96 @@ def check_earlier_reward(ctx,frame,*,distant=False):
             and beacon.ring_center(fresh,current) is not None):
         ctx.check()
         raise EarlierReward("落点仍有上一场奖励，未代领或重新入场")
+
+
+def _same_trial_gate(frame,name):
+    """在当前探索画面核对原关卡沙漏。只用于结束原地等待，不能直接据此走路、按键或选择难度。"""
+    from devtools import gear,materials
+    page=regions(frame,"hourglass")
+    if not page or not page.safe().world() or page.has("领取","确认","取消","放弃","交谈","对话","挑战失败","进入历练"):
+        return False
+    if name in (HERO,BOOK):
+        walk,enter=("hero_walk","hero_open") if name==HERO else ("book_walk","book_open")
+        return bool(field.target(page,walk) or field.target(page,enter))
+    if name in gear.NAMES:
+        return bool(gear._front(frame,name))
+    return bool(materials.landing(page,name,frame))
+
+
+def _wait_trial_gate(ctx,name):
+    """仅在无奖励试跑传送后观察上一场遗留的奖励。原地等同名沙漏回来，不触发交互或补发传送。"""
+    data=vars(ctx)
+    row=data.get("_trial_row")
+    if (not row or row.stage!=name or ctx.task_id!="sequence" or ctx.paid or ctx.claim_attempted
+            or data.get("_replay_stage") or data.get("_reward_opened") or data.get("last_dungeon")
+            or any(data.get(k) is not None for k in ("_payment","_monthly","cost_token"))):
+        return
+    trip=ctx._travel_read
+    # 传送后先等探索快捷键和标志淡入。40 秒沿用材料落点的加载区间，超时仍由原导航复核。
+    until=min(ctx.end,time.monotonic()+40)
+    visible=None
+    held=None
+    phase=ctx.phase
+    epoch=ctx.focus_epoch
+    delivered=ctx.delivered
+    stable=0
+    try:
+        # 首局实测上次战斗结束后约五分钟才恢复入口，额外十五秒覆盖淡入和两次复读。
+        # 只在双帧确认旧奖励后延长观察一次，不延长整单时限。每次等待仍立即响应停止与 F9。
+        for _ in _polls(40+315):
+            ctx.check()
+            now=time.monotonic()
+            if now>=until:
+                break
+            if trip is not ctx._travel_read or trip[2]!=name or ctx.delivered!=delivered:
+                raise RuntimeError("等待沙漏时原传送状态改变，未自动移动")
+            frame=next(vision.samples(ctx,attempts=1,observe_only=True))
+            if epoch!=ctx.focus_epoch:
+                epoch=ctx.focus_epoch
+                stable=0
+                visible=None
+            if frame is not None and vision.exploration(frame):
+                if visible is None:
+                    visible=now
+                try:
+                    if check_earlier_reward(ctx,frame,distant=True,observe_only=True):
+                        stable=0
+                        visible=None
+                        ctx.wait(.8 if held is not None else .13)
+                        continue
+                except EarlierReward:
+                    if held is None:
+                        held=now
+                        until=min(ctx.end,now+315)
+                        ctx.phase="trial_gate_wait"
+                        ctx.log(name+" · 上一场奖励还在，原地等沙漏恢复，不领取、不重传")
+                    stable=0
+                else:
+                    # 不因光圈短暂变暗而继续。恢复后的新帧仍交还原落点识别和入场前的全部检查。
+                    if held is None:
+                        if now-visible>=2 or _same_trial_gate(frame,name):
+                            return
+                    else:
+                        ready=frame is ctx._frame and epoch==ctx.frame_epoch and _same_trial_gate(frame,name)
+                        stable=stable+1 if ready else 0
+                        if stable>=2:
+                            ctx.check()
+                            if epoch==ctx.focus_epoch:
+                                ctx.log(f"{name} · 等待 {int(now-held)} 秒后已连续核实同名沙漏，继续本项")
+                                return
+                            stable=0
+            else:
+                stable=0
+            # 正常传送每 130 毫秒看一次。已确定在等旧奖励时降频到每秒约一次。
+            ctx.wait(.8 if held is not None else .13)
+        if held is not None:
+            # 等待期满重新核实；只有旧奖励确实仍在时才走原有的“上次奖励仍在”跳过分支。
+            frame=next(vision.samples(ctx,attempts=1,observe_only=True))
+            check_earlier_reward(ctx,frame,distant=True,observe_only=True)
+            raise RuntimeError("多次观察仍未核实沙漏恢复，未自动移动")
+    finally:
+        if ctx.phase=="trial_gate_wait":
+            ctx.phase=phase
 
 
 class TravelUnavailable(RuntimeError):
@@ -678,12 +923,9 @@ def leave_map(ctx,name):
         raise RuntimeError("正在核对原场奖励，未退出地图")
     # 首帧已经识别地图。在新帧再核对一次，读不清只补图，不按返回。
     sent=0
-    for _ in range(6):
-        ctx.wait(.075)
-        frame=duel.sample(ctx)
-        if frame is None:
+    for frame in vision.samples(ctx):
+        if not vision.clear_frame(frame):
             continue
-        vision.check_timed_panel(frame)
         page=regions(frame,"map")
         if _no_travel(page,frame)!=name:
             continue
@@ -706,9 +948,8 @@ def leave_map(ctx,name):
             if time.monotonic()>until:
                 break
             returned=duel.sample(ctx)
-            if returned is None:
+            if not vision.clear_frame(returned):
                 continue
-            vision.check_timed_panel(returned)
             title=vision.fixed_page(returned,(TODO[:4],TRAIN[:4])).safe()
             if field.target(title,"agenda_back"):
                 ctx.log("已返回历练列表，未点追踪")
@@ -724,22 +965,47 @@ def leave_map(ctx,name):
     raise RuntimeError(name+"地图返回后未能确认位置，未继续按键")
 
 
-def start(ctx):
-    """识别起始页面，不从战斗、领取、消费、暂停或对话弹窗继续导航。"""
+def start(ctx,*,resume_settings=False):
+    """识别控制器的起点并返回页面和帧。只有明确允许的试跑可识别上次保留的简化模式页。"""
+    from devtools import beacon
+    # 普通起点与接续都保留初读和五次渐进补读。选阶页先出现按钮时不把缺失的左上关名当作错关。
     for frame in vision.samples(ctx):
         if frame is None:
             continue
-        page=scene(frame,gate=ctx.phase!="seek")
-        ctx.check()
-        if page.blocking_notice() or page.has("确认","取消","放弃奖励","击败所有敌人","挑战失败","暂停中","补充精力","开启对话"):
-            raise RuntimeError("有未结束的交互，未进行历练导航")
-        if page.world() or page.main_menu() or page.has("待办事项","历练","快速移动","追踪","设置","操作模式"):
-            break
-    else:
-        raise RuntimeError("历练起点仍未读清，未操作")
-    # 上次停在未开通的地图时先返回，不能把“追踪”当成“快速移动”。
-    if ctx.task_id in ("hero","books","gear","sequence","repeat","single","daily_plan") and (name:=_no_travel(page,frame)):
+        try:
+            page=scene(frame,gate=ctx.phase!="seek")
+            ctx.check()
+            if page.blocking_notice() or page.has("确认","取消","放弃奖励","击败所有敌人","挑战失败","暂停中","补充精力","开启对话"):
+                raise RuntimeError("有未结束的交互，未进行历练导航")
+            agenda=page.heading("待办事项","历练","城中漫游",region=(65,20,255,125))
+            settings_hint=page.heading("设置","操作模式","操作模式选择",region=(30,20,325,810))
+            if resume_settings and not (page.world() or page.main_menu() or agenda or page.has("待办事项","进入历练","快速移动","追踪")):
+                # 未读到大区标题也可直接核实固定小框。仅有“设置”二字不能作为起点送给地图导航。
+                settings=_simple_settings(frame)
+                if settings:
+                    return settings,frame
+                if combat.battle_header(page) or settings_hint or page.has("设置","操作模式"):
+                    continue
+            if not (page.world() or page.main_menu() or agenda or settings_hint
+                    or page.has("待办事项","历练","快速移动","追踪","设置","操作模式")):
+                continue
+            if page.has("进入历练"):
+                from devtools import material_cards,gear
+                names=(HERO,BOOK,*material_cards.DESTINATIONS,*gear.NAMES,*material_cards.CASES)
+                if not any(t.text in names and 65<=t.x<=344 and 20<=t.y<=110 for t in page.labels):
+                    continue
+            name=_no_travel(page,frame) if ctx.task_id in ("hero","books","gear","sequence","repeat","single","daily_plan") else None
+            if not name:
+                return _reward_page(page,frame),frame
+        except (beacon.PromptDrift,vision.TimedOverlay):
+            # 仅未发送输入的读图阶段允许补帧。已决定返回地图的动作在本异常处理之外执行。
+            continue
         return leave_map(ctx,name)
+    raise menu_recovery.Unreadable("历练起点仍未读清，未操作")
+
+
+def _reward_page(page,frame):
+    """复核探索中的奖励提示，返回同帧页面。文字或位置暂未稳定时抛出可补读的提示。"""
     from devtools import beacon
     if page.has("领取奖励"):
         # 探索态 F 的文字会随背景变化。低分时只接受同一帧两组独立裁剪的精确结果。
@@ -750,20 +1016,62 @@ def start(ctx):
             raise RuntimeError("有未结束的奖励交互，未进行历练导航")
         if not beacon.prompt(frame,page):
             label=beacon.interaction(frame)
+            if not label:
+                raise beacon.PromptDrift("奖励提示正在显现，未打开菜单")
             if not labels[0].near(label):
-                raise RuntimeError("奖励提示无法复核，未进行历练导航")
+                raise beacon.PromptDrift("奖励提示正在移动，未进行历练导航")
             page=vision.Page(tuple(label if t is labels[0] else t for t in page.labels))
             if not beacon.prompt(frame,page):
-                raise RuntimeError("未确认探索中的奖励提示，未进行历练导航")
-    return _gate_shortcuts(page,frame),frame
+                raise beacon.PromptDrift("未确认探索中的奖励提示，未进行历练导航")
+    return _gate_shortcuts(page,frame)
+
+
+def reward_exit_ready(ctx):
+    """仅在前一场已结束、要交接下一项时核实战后菜单。返回前不发送动作，也不调用含地图返回的起点导航。"""
+    from devtools import beacon
+    # 三对候选帧覆盖互动条和白标交替显现。短时轮廓遮挡只撤销候选，真实确认、战斗或费用文字立即上交。
+    for frame in vision.samples(ctx):
+        if frame is None:
+            continue
+        epoch=ctx.frame_epoch
+        try:
+            page=scene(frame,gate=False)
+            if page.blocking_notice() or page.has("确认","取消","放弃奖励","击败所有敌人","挑战失败",
+                    "暂停中","补充精力","开启对话","进入历练","历练成功","重新挑战","交谈","对话","点击空白区域","消耗"):
+                raise RuntimeError("前一场结束状态不清，未进入下一场")
+            if not page.world():
+                continue
+            vision.check_timed_panel(frame)
+            page=_reward_page(page,frame)
+            if not field.target(page,"menu",frame):
+                continue
+            if not (beacon.prompt(frame,page) or beacon.locate(frame) and vision.exploration(frame)):
+                continue
+        except (beacon.PromptDrift,vision.TimedOverlay):
+            continue
+        ctx.check()
+        if epoch==ctx.focus_epoch and not ctx.focus_pending.is_set():
+            return
+    raise RuntimeError("战后连续核对仍未读到明确的奖励标记和菜单入口，未尝试切换副本")
 
 
 def material_card(ctx,*,quota=None):
     """进入实战锻炼地图。第一张卡的标题和前往按钮已定位，只有付费计划才需要余额。"""
     ctx.phase="books"
     page,frame=wait_page(ctx,supplies.cards,"日常筹备列表",region="materials")
-    button=supplies.books(frame,page,quota=quota)
-    if not button:
+    # 首帧卡名完整时副标题或扣费数仍可能没亮。只看同三张卡和原额度，不据临时余额换材料。
+    for current in vision.samples(ctx,initial=frame,observe_only=True):
+        if current is None:
+            continue
+        view=page if current is frame else fixed(current,"materials")
+        if not view or not supplies.cards(view):
+            view=regions(current,"materials")
+        vision.clear_navigation(view)
+        button=supplies.books(current,view,quota=quota)
+        if button and current is ctx._frame and ctx.focus_epoch==ctx.frame_epoch:
+            frame,page=current,view
+            break
+    else:
         raise RuntimeError("实战锻炼卡片或本次预算不符，未前往")
     ctx._list_read=(frame,page)
     ctx.click(button.x,button.y)
@@ -775,7 +1083,7 @@ def _menu_gate(page,frame):
     from devtools import gear
     if (frame.shape!=(1080,1920,3) or not page.safe().world() or page.indoors()
             or page.has("奖励","放弃","是否","确定","点击空白","已获得","再来一次","退出历练",
-                        "历练成功","历练失败","战斗","击败","花费","挑战成功")
+                        "历练成功","历练失败","战斗","花费","挑战成功") or page.battle_objective()
             or sum("开启历练" in t.text for t in page.labels)!=1):
         return None
     # 复用沙漏的唯一交互核对，包括左侧叠加任务距离时的判定，不按副本名称猜测交互。
@@ -785,7 +1093,25 @@ def _menu_gate(page,frame):
 def _gate_switch(ctx,page,frame,anchor):
     """沙漏旁只按菜单快捷键。当前页已有唯一交互时，复用探索栏，避免再扫整张场景。"""
     ctx.check()
-    return bool(anchor and _menu_gate(page,frame) and verify(ctx,frame,anchor,"menu"))
+    if not anchor:
+        return False
+    epoch=ctx.focus_epoch
+    # 沙漏前的 Esc 只用于开菜单。整组原位读数失败才重试，不能复用被对话或领奖替换的交互。
+    for current in vision.samples(ctx,initial=frame):
+        if epoch!=ctx.focus_epoch:
+            return False
+        if not vision.clear_frame(current):
+            continue
+        view=page if current is frame else scene(current,gate=False)
+        if view.blocking_notice() or view.has("对话","交谈","领取","取消","确认","消耗","挑战中","放弃"):
+            return False
+        if not _menu_gate(view,current):
+            continue
+        fresh=duel.sample(ctx)
+        if (vision.clear_frame(fresh) and ctx.frame_epoch==ctx.focus_epoch==epoch
+                and _menu_gate(scene(fresh,gate=False),fresh) and verify(ctx,current,anchor,"menu",fresh=fresh)):
+            return True
+    return False
 
 
 def to_map(ctx, name, *, settings=True, initial=None, quota=None):
@@ -815,7 +1141,7 @@ def to_map(ctx, name, *, settings=True, initial=None, quota=None):
         wait_click(ctx,"training")
     elif not field.target(page,"agenda_back"):
         if not field.target(page,"training"):
-            raise RuntimeError("请从城市、主菜单或待办开始")
+            raise RuntimeError("历练起点未确认城市、主菜单或待办入口")
         wait_click(ctx,"training")
     if name==HERO:
         wait_click(ctx,"hero_list")
@@ -840,39 +1166,111 @@ def travel(ctx, name):
     transfer(ctx,name,page,frame)
 
 
+def transfer_target(frame,name):
+    """仅从这帧的历练地图重建原关卡和快速移动按钮。返回同帧页面及按钮，缺字、错页或遮挡时返回空。"""
+    from devtools import gear
+    try:
+        vision.check_timed_panel(frame)
+    except vision.TimedOverlay:
+        return None
+    # 只读地图右栏。避开整张地图的地名，保留同一栏中的追踪、前往、领取和确认等否决信息。
+    page=gear.clean_page(regions(frame,"map"))
+    if page is None or page.has("确认","取消","领取","前往","追踪","是否","放弃","进入历练","重新挑战"):
+        return None
+    button=supplies.teleport(page,stage=name)
+    if button:
+        return page,button
+    # 固定框补读只用于漏字，不能盖过已读到的不同地图名或其他操作。行装沿用它自己的地图判定。
+    if name in gear.NAMES or any(1390<=t.x<=1600 and 30<=t.y<=101 and t.text!=name for t in page.labels):
+        return None
+    if any(1480<=t.x<=1750 and 958<=t.y<=1025 and t.text!="快速移动" for t in page.labels):
+        return None
+    page=fixed(frame,"map")
+    button=supplies.teleport(page,stage=name) if page else None
+    return (page,button) if button else None
+
+
+def _locate_transfer(ctx,name,previous=None):
+    """在同一个传送动作内取新帧。上一帧可作为首个候选，冲突后必须用两张全新的地图核对落点。"""
+    from devtools import screen_guard
+    # 沿用六帧导航预算和八像素按钮容差。只观察，不处理教学或弹窗，也不在此移动指针。
+    last=previous
+    epoch=ctx.frame_epoch
+    for frame in vision.samples(ctx,notify_after=2,observe_only=True):
+        if not screen_guard.pending_transfer(ctx):
+            raise RuntimeError("传送目标或发送状态已变，未再次点击")
+        found=transfer_target(frame,name) if frame is not None else None
+        ctx.check()
+        if not found or frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
+            last=None
+            continue
+        page,button=found
+        if epoch==ctx.frame_epoch and button.near(last):
+            return frame,page,button
+        last,epoch=button,ctx.frame_epoch
+    raise menu_recovery.Unreadable("快速移动连续六帧未核实同名地图与按钮，未点击")
+
+
 def transfer(ctx,name,page,frame):
-    """免费传送优先直接点。只在同名地图仍显示同一个快速移动按钮时补点，不把加载慢当成漏点。"""
-    from devtools import dungeon_recovery
-    for attempt in range(3):
-        button=supplies.teleport(page,stage=name)
-        if not button:
-            return
-        ctx._travel_read=(frame,page,name)
-        ctx.click(button.x,button.y)
-        # 实机地图的按钮可能在开场动画结束前已能读到，首次点击没有生效。离开地图后不再发出输入。
-        ctx.wait(.78 if not attempt else 1.2)
+    """只向已核实的同名地图发出一次免费传送。未送出的冲突可重读，传送发出后只观察离图结果。"""
+    from devtools import dungeon_recovery,screen_guard
+    button=supplies.teleport(page,stage=name)
+    if not button:
+        return
+    ctx._travel_read=(frame,page,name)
+    # 元组仅覆盖本次快速移动的按下前阶段。发送计数随托管按下递增，已发、身份变化和收据一律不重试。
+    ctx._map_pending=(ctx.game.hwnd,ctx.game.pid,ctx.phase,name,ctx.delivered)
+    try:
+        # 正常路径多用一帧核实按钮已经落稳。带有其他业务凭据的场景沿用原流程，不授予额外操作。
+        if screen_guard.pending_transfer(ctx):
+            frame,page,button=_locate_transfer(ctx,name,previous=button)
+        for attempt in range(4):
+            ctx.check()
+            ctx._travel_read=(frame,page,name)
+            try:
+                ctx.click(button.x,button.y)
+                break
+            except screen_guard.TransferChanged:
+                ctx.check()
+                if not screen_guard.pending_transfer(ctx):
+                    raise RuntimeError("传送目标或发送状态已变，未再次点击")
+                # 同普通导航首轮加三次重定位。只拦截专用的未按下回执，不吞急停、验证或资源提示。
+                if attempt==3:
+                    raise RuntimeError("快速移动连续四轮定位变化，未点击")
+                ctx.log(f"{name} · 快速移动尚未按下，第 {attempt+1}/3 次重读同名地图")
+                vision.wait_retry(ctx,attempt+1)
+                frame,page,button=_locate_transfer(ctx,name)
+    finally:
+        ctx._map_pending=None
+    # 原三次等待合计约三秒。保留前段加载时间，之后只在地图尚未消退时追加短间隔观察。
+    for index in range(10):
+        ctx.wait(.78 if not index else .30)
         frame=duel.sample(ctx)
-        if frame is None:
-            return dungeon_recovery.check_return(ctx,name)
-        page=fixed(frame,"map")
+        page=fixed(frame,"map") if frame is not None else None
         if not page or not supplies.teleport(page,stage=name):
-            return dungeon_recovery.check_return(ctx,name)
-        if attempt<2:
-            ctx.log(f"传送纠错 · {name}仍在地图，补点快速移动 {attempt+1} 次")
-    raise RuntimeError(name+"的快速移动未响应，未在地图上按移动键")
+            dungeon_recovery.check_return(ctx,name)
+            _wait_trial_gate(ctx,name)
+            return
+        if index==2:
+            ctx.log(f"{name} · 已请求快速移动，等待离开地图，不重复点击")
+    raise RuntimeError(name+"的快速移动已发送，十次观察仍在原地图，未重复点击")
 
 
 def menu_stable(ctx,menu,image):
     """给设置返回时的主菜单最多六次短暂重读。核对四组标签和新帧，按键仍由调用者只发一次。"""
-    for attempt in range(7):
+    for attempt in range(vision.MAX_RETRIES+1):
         if attempt:
-            ctx.wait(.04)
-            image=ctx.frame()
+            vision.wait_retry(ctx,attempt)
+            image=duel.sample(ctx)
+            if image is None:
+                continue
             menu=fixed(image,"agenda")
             if menu is None:
                 continue
-        if not menu.safe().main_menu() or menu.has("确认","取消","领取","放弃","点击空白区域"):
+        if menu.safe().blocking_notice() or menu.has("确认","取消","领取","放弃","点击空白区域"):
             return False
+        if not menu.main_menu():
+            continue
         target=menu.only(("待办事项",),(480,440,615,510))
         if target and verify(ctx,image,target,"agenda"):
             return True
@@ -901,46 +1299,140 @@ def gate_mode(ctx,page,frame,name):
                      name+"沙漏复查",region="hourglass")
 
 
-def reach(ctx, name, initial=None,*,preview=False):
-    """从地图或刚传送的实测沙漏起点到选择页。传送、前进与交互均最多各一次。"""
+def book_marker(frame):
+    """双框核对四米书形，并检查实测交互列。出现新 F、关名或其它提示时禁止按旧方向移动。"""
+    vision.check_timed_panel(frame)
+    page=distance_book(frame,vision.exploration(frame))
+    if not tracked(page):
+        return False
+    # 同一帧的交互文字有时先于键帽出现，列范围沿用 tracked 对沙漏交互的排除区。
+    return not vision.sections(frame,((1000,475,1540,705),)).safe().labels
+
+
+def _book_step(ctx,frame,travel,epoch):
+    """核实本次传送后的沙漏，最多走一次。提示先出现就交给开启逻辑，未发的旧意图才可再判断。"""
+    from devtools.screen_guard import NavChanged
+    seen=0
+    sent=ctx.delivered
+    # 同一次观察最多六帧。四米替代路标只在原焦点和本次传送中有效，换焦后只认明确关名。
+    for current in vision.samples(ctx,initial=frame,notify_after=3):
+        if current is None or ctx.frame_epoch!=ctx.focus_epoch or current is not ctx._frame:
+            seen=0
+            continue
+        try:
+            view=regions(current,"hourglass")
+            if field.target(view,"book_open"):
+                return view,current
+            named=field.target(view,"book_walk")
+            valid=(not named and epoch==ctx.focus_epoch and travel is vars(ctx).get("_travel_read")
+                   and travel and travel[2]==BOOK and book_marker(current))
+            seen=seen+1 if valid else 0
+            if not named and seen<2:
+                continue
+            # 标志只覆盖这一次按键，看护会在临按时独立复核，禁止走普通探索兜底。
+            ctx.phase="book_walk"
+            ctx._book_step=(current,ctx.focus_epoch,None if named else travel)
+            ctx.log("实战锻炼 · 已核对沙漏名称" if named else "实战锻炼 · 已双帧核对四米书形")
+            ctx.key("forward",.72)
+            break
+        except (NavChanged,vision.TimedOverlay):
+            if ctx.delivered!=sent:
+                break
+            seen=0
+        finally:
+            ctx._book_step=None
+    else:
+        raise menu_recovery.Unreadable("多次核对仍未找到实战锻炼书形、名称或开启提示，未移动")
+    return wait_page(ctx,lambda p:field.target(p,"book_open"),"实战锻炼名称和开启提示",timeout=8,region="hourglass")
+
+
+def reach(ctx,name,initial=None,*,preview=False):
+    """从当前页面到选阶。仅英雄入口没有发出 F 时，允许从已核实的城市重新定位一次。"""
+    from devtools import gear
+    try:
+        return _reach_once(ctx,name,initial,preview=preview)
+    except gear.GatePromptMissing:
+        if name!=HERO:
+            raise
+    # 走到圈边、角色滑过沙漏等情况，都放弃旧方向。必须从实时探索页重新确认，不能重发已按过的交互。
+    page,frame=start(ctx)
+    if not page.world() or page.has("领取","交谈","对话","调查","消耗","挑战中","放弃"):
+        raise RuntimeError("当前不在空闲探索页，未再次前进")
+    if field.target(page,"hero_open") and gear.opening_text(frame):
+        return gear.open_gate(ctx,name,page,frame)
+    ctx.log("英雄沙漏未等到开启提示，正在从待办重新定位，不重复按 F")
+    to_map(ctx,name,settings=not preview,initial=(page,frame))
+    return _reach_once(ctx,name,(None,None),preview=preview)
+
+
+def _reach_once(ctx,name,initial,*,preview):
+    """执行一段明确的历练导航。前进只按一次，等待开启和等待选阶严格分开。"""
+    from devtools import gear,screen_guard
     walk,activate=("hero_walk","hero_open") if name==HERO else ("book_walk","book_open")
     advanced=False
     page,frame=initial if initial is not None else start(ctx)
+    # 战斗返回或中断后人物可能站在圈外，标题可见不代表方向和距离与传送落点相同。
+    # 仅在同名交互已出现时直接使用。否则从待办核实目标，传送到已测起点再走。
+    if (name==HERO and page is not None and page.world() and field.target(page,walk)
+            and not field.target(page,activate)):
+        ctx.log("已看见英雄的道路，未在交互范围，从待办重新定位")
+        to_map(ctx,name,settings=not preview,initial=(page,frame))
+        page=None
     if page is not None and name==HERO and field.target(page,"hero_list") and page.only((HERO,), (780,300,890,347)):
         wait_click(ctx,"hero_card")
         page=None
     if page is None or supplies.teleport(page,stage=name):
+        epoch=ctx.focus_epoch
+        previous_trip=vars(ctx).get("_travel_read")
         travel(ctx,name)
+        trip=vars(ctx).get("_travel_read")
         # 只有当前函数刚刚复核过实战锻炼和快速移动，才允许用替代路标走一步。外部传入的四米提示无效。
-        allow_track=name==BOOK and (preview or combat.confirmed(ctx))
+        allow_track=(name==BOOK and trip is not None and trip is not previous_trip and trip[2]==BOOK
+                     and ctx.focus_epoch==epoch and (preview or combat.confirmed(ctx)))
         page,frame=wait_page(ctx,lambda p: field.target(p,walk) or field.target(p,activate) or allow_track and tracked(p),
                              name+"沙漏",timeout=35,region="hourglass")
         if allow_track and tracked(page):
-            current=ctx.frame()
-            if not (tracked(distance_book(frame,vision.exploration(frame))) and
-                    tracked(distance_book(current,vision.exploration(current)))):
-                raise RuntimeError("四米材料指示与探索栏未能双帧核实，未移动")
-            ctx.phase=walk
-            ctx.log("实战锻炼落点只显示四米书形标记，已双帧核对，靠近后复读名称")
-            ctx.key("forward",.72)
+            page,frame=_book_step(ctx,frame,trip,epoch)
             advanced=True
-            page,frame=wait_page(ctx,lambda p:field.target(p,activate),"实战锻炼名称和开启提示",timeout=8,region="hourglass")
     if not preview:
         page,frame=gate_mode(ctx,page,frame,name)
-    if not advanced and field.target(page,walk):
+    if not advanced and name==BOOK and field.target(page,walk):
+        page,frame=_book_step(ctx,frame,None,ctx.focus_epoch)
+    elif not advanced and field.target(page,walk):
         ctx.phase=walk
-        vision.unchanged(ctx,frame,field.target(page,walk))
-        ctx.key("forward",.72)
-        page,frame=wait_page(ctx,lambda p:field.target(p,activate),"开启历练",timeout=8,region="hourglass")
+        sent=ctx.delivered
+        # 同一地点最多三组定位，确认前已出现交互就省去走路。发过 W 后只等新提示。
+        for attempt in range(3):
+            if attempt:
+                vision.wait_retry(ctx,attempt)
+                page,frame=wait_page(ctx,lambda p:field.target(p,walk) or field.target(p,activate),
+                                     name+"重新定位",timeout=4,region="hourglass",missing=gear.GatePromptMissing)
+                if field.target(page,activate):
+                    break
+            try:
+                vision.unchanged(ctx,frame,field.target(page,walk))
+                ctx.key("forward",.72)  # 仅本次传送落点，沿用已实测的前进时长。
+                break
+            except (screen_guard.NavChanged,vision.FrameChanged):
+                if ctx.delivered!=sent:
+                    break
+        if ctx.delivered!=sent or not field.target(page,activate):
+            page,frame=wait_page(ctx,lambda p:field.target(p,activate),"开启历练",timeout=8,
+                                 region="hourglass",missing=gear.GatePromptMissing)
     button=field.target(page,activate)
     if not button:
         raise RuntimeError("沙漏名称不符，未按交互键")
     # 手法和实战锻炼使用与其他副本相同的「开启历练」文字，不再要求 F 键帽颜色稳定。
-    from devtools import gear
     return gear.open_gate(ctx,name,page,frame)
 
 
 def navigate(ctx, name, *, from_city=False, tier=None, quota=None, preview=False):
+    """仅对入场前的当前关卡重找入口。已入场的战斗和奖励由上层接管，沿用原预算和指定阶数。"""
+    return menu_recovery.route(ctx,lambda:_navigate(ctx,name,from_city=from_city,tier=tier,
+                                quota=quota,preview=preview),stage=name)
+
+
+def _navigate(ctx, name, *, from_city=False, tier=None, quota=None, preview=False):
     """支持从城市、地图、沙漏或选阶页接入。预览到选阶即停，实际进本复查阶数与余额。"""
     if name not in (HERO,BOOK):
         raise ValueError("不支持的历练")
@@ -951,7 +1443,14 @@ def navigate(ctx, name, *, from_city=False, tier=None, quota=None, preview=False
     if quota is not None and quota.tier is not None:
         tier=quota.tier
     ctx.log("正在定位"+name+"  ·  "+tiers.title(1 if tier is None else tier))
-    page,frame=start(ctx)
+    # 仅不领奖的简化试跑可从先前保留的原设置页继续。重新核对模式，既不接管战局也不重复进本。
+    resume=(not preview and quota is None and not ctx.paid and not combat.precise(ctx)
+            and ctx.task_id in ("sequence","hero","books") and bool(combat._identity(ctx)))
+    page,frame=start(ctx,resume_settings=resume)
+    if resume and (mode:=combat.mode_row(page)) and mode.text=="简化模式":
+        ctx.log("试跑从原战斗设置页继续，先重新核对简化模式和主菜单")
+        battle_settings(ctx)
+        page,frame=wait_page(ctx,lambda p:p.main_menu(),"接续主菜单",region="agenda")
     # 试跑或单次挑战可能紧接日常，从待办返回后仍核对本轮简化模式。
     if not preview and not combat.confirmed(ctx) and tier is not None:
         from devtools import lineup
@@ -970,7 +1469,7 @@ def navigate(ctx, name, *, from_city=False, tier=None, quota=None, preview=False
             old=field.target(page,entry,frame)
             if not old or page.has("放弃","再来一次","退出历练","领取"):
                 raise RuntimeError("不在可返回的一阶选择页，未退出")
-            vision.unchanged(ctx,frame,old)
+            vision.unchanged(ctx,frame,old,progressive=True)
             # 从上次演示留下的选阶页接手时，按同一选阶页复核，随后才回到主菜单。
             ctx.phase=entry
             ctx.key("esc",.06)

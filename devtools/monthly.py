@@ -98,7 +98,7 @@ def _corners(frame):
 def _start_page(frame,days):
     """复核花章、天数和唯一领取文字。空值允许补读原位缺字，假值表明页面冲突，不能再试。"""
     if not _corners(frame) or not vision.login_emblem(frame[282:330,814:862]):
-        return False
+        return None
     observed=vision.login_reward_days(frame)
     if observed is None:
         return None
@@ -106,10 +106,13 @@ def _start_page(frame,days):
         return False
     page=vision.scan(frame).safe()
     # 实机只有顶部天数、下方一个领取提示和角落装饰。正文出现报价或其他选择就不操作。
-    return bool(not page.blocking_notice() and not page.has("续费","订购","前往","开通","消耗","购买","支付",
-                "充值","取消","确定","确认","兑换","领取奖励","选择奖励","点击空白","¥","￥")
-                and page.only(("点击领取",),(915,831,1005,870))
-                and sum("领取" in t.text for t in page.labels)==1)
+    if page.blocking_notice() or page.has("续费","订购","前往","开通","消耗","购买","支付",
+                "充值","取消","确定","确认","兑换","领取奖励","选择奖励","点击空白","¥","￥"):
+        return False
+    candidates=[t for t in page.labels if "领取" in t.text]
+    if len(candidates)>1 or any(t.text!="点击领取" for t in candidates):
+        return False
+    return True if page.only(("点击领取",),(915,831,1005,870)) else None
 
 
 def prize_days(frame):
@@ -248,7 +251,11 @@ def _result(ctx,state):
                 raise vision.ResourcePrompt("月卡回执出现其他选择，待核对，未继续")
         if elapsed<.55 or (not world and page is None):
             continue
-        current=_returned(frame,page)
+        try:
+            current=_returned(frame,page)
+        except vision.TimedOverlay:
+            previous=None
+            continue
         if current and previous==current and page is not None:
             ctx.check()
             if _intact(ctx,state) and state.ticket and state.ticket in ctx.ledger.pending():
@@ -303,9 +310,16 @@ def collect(ctx,days):
         ctx.phase="monthly_claim"
         ctx.log("检测到月卡 · 核对当日免费领取页")
         # 原帧与新帧必须相隔一次动画刷新。取消、切窗或已经由本人处理时不再点旧位置。
-        for _ in range(3):
-            ctx.wait(.09)
-            frame=ctx._fresh_frame()
+        ctx.wait(.09)
+        for number in range(vision.MAX_RETRIES+1):
+            if number:
+                vision.wait_retry(ctx,number)
+            try:
+                frame=ctx._fresh_frame()
+            except RuntimeError as error:
+                if not vision.dark_frame(error):
+                    raise
+                continue
             if not _intact(ctx,state):
                 raise vision.ResourcePrompt("月卡领取页变化，未操作")
             # 动效可能遮住局部字形。缺字只等原位重读，天数冲突或出现其他控件时直接退出。

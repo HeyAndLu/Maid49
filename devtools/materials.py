@@ -7,6 +7,7 @@ import cv2
 import vision
 from devtools import beacon,combat,duel,field,gear,lineup,material_cards as cards,panels,supplies,tiers
 from devtools.feedback import reward as record_reward
+from devtools import menu_recovery
 
 
 def _gate_name(frame,page,name):
@@ -16,7 +17,8 @@ def _gate_name(frame,page,name):
         return title
     # 1080p 传送落点首行常在 (816,365)。分类名完整或只剩前三字时以其实际列、行补读。
     group=cards.tab_for(name)
-    centers=[(t.x,t.y-29) for t in page.labels if t.text.startswith(group[:3]) and 540<t.x<1160 and 65<t.y<540]
+    centers=[(t.x,t.y-29) for t in page.labels if 540<t.x<1160 and 65<t.y<540
+             and (cards.section_word(t)==group or t.text.startswith(group[:3]))]
     centers.append((816,365))
     tiles=[]
     for x,y in centers:
@@ -55,8 +57,7 @@ def landing(page,name,frame=None):
     if not title or any(t.text in (*cards.DESTINATIONS,*gear.NAMES,panels.HERO) and t.text!=name for t in page.labels):
         return None
     # 动机分析实拍落点为 (816,330)，下方分类相距 30 像素，向前走后相距 40 像素。
-    if any(t.text in ("潜质探索","日常筹备","手法积累","行装整顿","重案回顾") and t.text!=section and
-           abs(t.x-title.x)<70 and 12<t.y-title.y<77 for t in page.labels):
+    if any(abs(t.x-title.x)<70 and 12<t.y-title.y<77 and cards.other_section(t,section) for t in page.labels):
         return None
     # 关名在各入口间唯一。分类描述被场景高光盖住时，不以缺字否决已读到的副本名。
     if not _empty_interaction(page,frame) and not gear.prompt(page):
@@ -98,6 +99,7 @@ def _list(ctx,name,page,frame,preview):
     # 不沿用固定的第几行。新增行装和重案回顾后左栏可滚动，标题与说明成对核实。
     previous=page if field.target(page,"agenda_back") else None
     chosen=scrolled=False
+    changes=0
     until=time.monotonic()+14
     # 最快的扫光重读间隔为 45 毫秒，不能让快速空帧提前耗尽十四秒的列表观察期。
     for i in range(int(14/.045)+2):
@@ -112,9 +114,7 @@ def _list(ctx,name,page,frame,preview):
                 ctx.wait(.08)
                 continue
             # 周本的前往在竖卡最下方。普通三列的第二排按钮也要完整纳入局部识别。
-            zones=(((531,292,1095,380),(540,803,1094,862)) if name in cards.CASES else
-                   ((741,272,949,797),(1119,272,1345,715),(1498,272,1715,715)))
-            current=vision.sections(frame,((66,17,260,125),(255,300,492,856),*zones)).safe()
+            current=cards.list_page(frame,name)
         if current.has("领取奖励","取消","是否","确认","放弃","进入历练","消耗精力"):
             raise RuntimeError("材料列表遇到其他操作，未继续")
         tab=cards.category(frame,current,section)
@@ -122,12 +122,19 @@ def _list(ctx,name,page,frame,preview):
         if tab and not cards._active(frame,tab) and not chosen:
             ctx.check()
             from devtools import screen_guard
+            sent=ctx.delivered
+            ctx._material_target=(name,tab)
             try:
                 ctx.click(tab.x,tab.y)
             except screen_guard.NavChanged:
-                ctx.wait(.06)
+                changes+=1
+                if ctx.delivered!=sent or not vision.wait_retry(ctx,changes,deadline=until):
+                    break
                 continue
+            finally:
+                ctx._material_target=None
             chosen=True
+            changes=0
             ctx.wait(.18)
             continue
         if tab and cards._active(frame,tab):
@@ -142,15 +149,21 @@ def _list(ctx,name,page,frame,preview):
                 # 卡名和右下方前往出自当前同一张图，地图会显示完整目的地。
                 ctx.check()
                 from devtools import screen_guard
+                sent=ctx.delivered
+                ctx._material_target=(name,button)
                 try:
                     ctx.click(button.x,button.y)
                 except screen_guard.NavChanged:
-                    ctx.wait(.06)
+                    changes+=1
+                    if ctx.delivered!=sent or not vision.wait_retry(ctx,changes,deadline=until):
+                        break
                     continue
+                finally:
+                    ctx._material_target=None
                 ctx.log(f"{section} · {name} · 已点击前往")
                 return
         ctx.wait(.09)
-    raise RuntimeError("未读清"+section+"中的"+name+"，没有点击其他副本")
+    raise menu_recovery.Unreadable("未读清"+section+"中的"+name+"，没有点击其他副本")
 
 
 def _arrival(ctx,name):
@@ -173,13 +186,15 @@ def _arrival(ctx,name):
                 ctx.log(f"{name} · 传送落点耗时 {time.monotonic()-start:.1f} 秒")
                 return page,frame
             # 实战锻炼个别落点仅显示书形四米标记。该证据只能用于刚刚确认过同名传送的场次。
-            panels.check_earlier_reward(ctx,frame,distant=name!=panels.BOOK)
+            if panels.check_earlier_reward(ctx,frame,distant=name!=panels.BOOK):
+                ctx.wait(.13)
+                continue
             if name==panels.BOOK and panels.tracked(panels.distance_book(frame,world)):
-                fresh=ctx.frame()
-                if panels.tracked(panels.distance_book(fresh,vision.exploration(fresh))):
+                fresh=duel.sample(ctx)
+                if fresh is not None and panels.tracked(panels.distance_book(fresh,vision.exploration(fresh))):
                     return page,fresh
         ctx.wait(.13)
-    raise RuntimeError("未核实"+name+"对应的沙漏落点，未自动移动")
+    raise menu_recovery.Unreadable("未核实"+name+"对应的沙漏落点，未自动移动")
 
 
 def _move_marker(ctx,name,page,frame):
@@ -188,8 +203,8 @@ def _move_marker(ctx,name,page,frame):
         return False
     def obscured(p):
         """只接受唯一同名近处沙漏和实测“开启m”残字，任何其他动作都不能引发视角变化。"""
-        if (not p.safe().world() or p.indoors() or p.has("对话","交谈","放弃","领取","取消","确认","是否",
-                "击败","进入历练","宝箱","点击空白","暂停","调查","购买","兑换")):
+        if (not p.safe().world() or p.indoors() or p.battle_objective() or p.has("对话","交谈","放弃","领取","取消","确认","是否",
+                "进入历练","宝箱","点击空白","暂停","调查","购买","兑换")):
             return False
         words=[v for v in p.labels if 1000<v.x<1540 and 475<v.y<705]
         return bool(p.only((name,),(560,104,1060,356)) and len(words)==1
@@ -197,7 +212,9 @@ def _move_marker(ctx,name,page,frame):
     if not obscured(page):
         return False
     ctx.check()
-    fresh=ctx.frame()
+    fresh=duel.sample(ctx)
+    if fresh is None:
+        return False
     if not beacon._key_visible(fresh) or not vision.exploration(fresh) or not obscured(panels.regions(fresh,"hourglass")):
         return False
     # 辐射实验 960m 路标实测，水平 480 + 460 计数使路标从 x=1138 移至 884，露出完整提示。
@@ -213,7 +230,7 @@ def _after_walk(ctx,name):
     # 电激实验松键后仍有滑步，首帧标题从 y=302 继续移至 266 才会出现 F。
     ctx.wait(.29)
     turned=False
-    for attempt,frame in enumerate(vision.samples(ctx,attempts=5,pause=.07,notify_after=2)):
+    for frame in vision.samples(ctx,notify_after=2):
         if frame is None:
             continue
         page=gear.gate_page(panels.regions(frame,"hourglass"),frame)
@@ -228,7 +245,7 @@ def _after_walk(ctx,name):
             continue
         if gear.prompt(page) or (not beacon._key_visible(frame) and landing(page,name,frame)):
             return page,frame
-    raise RuntimeError("靠近后未读清同名沙漏或开启提示，已停步")
+    raise menu_recovery.Unreadable("靠近后未读清同名沙漏或开启提示，已停步")
 
 
 def _entry(ctx,name,page,frame,*,just_arrived=False):
@@ -252,7 +269,8 @@ def _entry(ctx,name,page,frame,*,just_arrived=False):
                     break
                 except vision.FrameChanged:
                     if attempt==2:
-                        raise
+                        raise menu_recovery.Unreadable("靠近前多次未核实同名沙漏，未继续移动") from None
+                    vision.wait_retry(ctx,attempt+1)
                     page,frame=_after_walk(ctx,name)
                     title=landing(page,name,frame)
                     if gear.prompt(page) or not title:
@@ -271,7 +289,7 @@ def _entry(ctx,name,page,frame,*,just_arrived=False):
         page,frame=_after_walk(ctx,name)
         title=landing(page,name,frame)
     if not gear.prompt(page):
-        raise RuntimeError("三次短步仍未出现唯一的开启历练，已停步")
+        raise menu_recovery.Unreadable("三次短步仍未出现唯一的开启历练，已停步")
     if any(t.text in (*cards.DESTINATIONS,*gear.NAMES,panels.HERO) and t.text!=name for t in page.labels):
         raise RuntimeError("已到达另一处沙漏，没有按 F")
     return gear.open_gate(ctx,name,page,frame)
@@ -336,7 +354,9 @@ def _entry_button(ctx,name,chosen,page,frame,quota):
         if frame is None or frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
             previous=None
             continue
-        vision.check_timed_panel(frame)
+        if not vision.clear_frame(frame):
+            previous=None
+            continue
         state=tiers.inspect(frame,page,name)
         if state and (state.selected!=chosen or chosen not in state.available):
             raise RuntimeError("选中档位已变化，未点击进入历练")
@@ -362,6 +382,11 @@ def _entry_button(ctx,name,chosen,page,frame,quota):
 
 
 def navigate(ctx,name,*,tier=0,preview=False,quota=None):
+    """只把入场前的同名材料导航交给两轮纠错。战斗、领取和预算控制仍在各自原入口。"""
+    return menu_recovery.route(ctx,lambda:_navigate(ctx,name,tier=tier,preview=preview,quota=quota),stage=name)
+
+
+def _navigate(ctx,name,*,tier=0,preview=False,quota=None):
     """仅普通副本可按份进入。有预算时固定首次读到的实际阶数，周本禁止从这里进入。"""
     if name not in cards.NAVIGABLE:
         raise ValueError("请选择已适配的材料或手法副本")
@@ -414,7 +439,14 @@ def reward_visible(ctx):
             record_reward(ctx,"rw_focus")
         if frame is not None and vars(ctx).get("frame_epoch",epoch)==epoch and vision.exploration(frame):
             # 交互栏只有完整的领取文字才可直接通过，否则仍需相邻两帧白标方向一致、位置相近。
-            target=beacon.interaction(frame)
+            try:
+                target=beacon.interaction(frame)
+            except (beacon.PromptDrift,vision.TimedOverlay):
+                # F 文字刚显现或中央轮廓一闪时，先断开白标连续计数。仍用本次七秒窗口，绝不改成按 F。
+                # 明确的其他交互、资源弹窗、账号异常和手动接管保持原异常，不能按遮挡处理。
+                previous=None
+                ctx.wait(.11)
+                continue
             current=None if target else beacon.locate(frame)
             if target or (current and previous and current.close(previous,radius=12)):
                 ctx.check()

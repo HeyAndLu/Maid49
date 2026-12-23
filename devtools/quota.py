@@ -84,8 +84,8 @@ class Quota:
         """返回首次检查时冻结的总次数，尚未检查时返回 None。"""
         return self._planned
 
-    def remaining(self, balance: int) -> int:
-        """按当前余额 balance 返回还可领取的次数，核账未完成或读数异常时拒绝计算。"""
+    def preview(self, balance: int) -> int:
+        """只估算候选帧可付份数，不修改原计划和剩余预算。待核账或锁定时仍拒绝。"""
         if self._locked:
             raise RuntimeError("精力核账异常，本次挑战已锁定")
         if self.pending:
@@ -93,9 +93,13 @@ class Quota:
 
         # 以先前的剩余次数为上限。即使精力先下降后恢复，也不增加可用次数。
         try:
-            self._remaining = budget(balance, _COST, self._reserve, self._remaining)
+            return budget(balance, _COST, self._reserve, self._remaining)
         except ValueError as error:
             raise RuntimeError(f"精力余额异常，必须是 0 到 {MAX_ENERGY} 的整数") from error
+
+    def remaining(self, balance: int) -> int:
+        """对已核实的余额提交单向缩额，首次提交冻结计划次数。"""
+        self._remaining=self.preview(balance)
         if self._planned is None:
             self._planned = self._remaining
         return self._remaining

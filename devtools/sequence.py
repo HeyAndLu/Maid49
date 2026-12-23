@@ -1,6 +1,5 @@
 """把能核实交接页面的免费项目编成一趟。不能从这里发起领奖消费、充值或连刷。"""
-import vision
-from devtools import beacon,chores,city,field,gear,hero,lineup,materials,panels,profiles,tiers
+from devtools import chores,city,field,gear,hero,lineup,materials,panels,profiles,tiers
 from devtools import daily_plan,footprints,job_catalog,material_cards
 
 
@@ -70,24 +69,45 @@ def _home(page):
             and (page.main_menu() or page.world()))
 
 
+def leave_mail(ctx):
+    """仅交接一项已经结束的邮件任务。按键和回读分开，纠错不回调领取或重开整单。"""
+    from devtools import feedback,menu_recovery
+    sent=ctx.delivered
+    try:
+        field.step(ctx,"mail_back")
+    except menu_recovery.Unreadable:
+        if ctx.delivered!=sent:
+            raise
+    else:
+        if ctx.delivered!=sent+1:
+            raise RuntimeError("邮箱返回按键结果未确认，未重复操作")
+        feedback.detail(ctx,"mail_exit_wait")
+        try:
+            panels.wait_page(ctx,_home,"返回城市或主菜单",region="agenda")
+            return
+        except menu_recovery.Unreadable:
+            # 已按过一次。等完整返回时限后，只允许从重新确认的邮箱退层，不重放领取。
+            pass
+    ctx.check()
+    feedback.detail(ctx,"mail_exit_retry")
+    menu_recovery.to_menu(ctx,mail_only=True)
+
+
 def handoff(ctx,previous,upcoming):
     """核实一对相邻任务的边界。未知画面、费用、奖励或战斗不能按通用返回键跳过。"""
     ctx.check()
-    if previous in DAILY:
-        # 日常以文字与按钮的回读结果为终态。只从刚核实的邮箱或漫游顶层原路返回。
-        field.step(ctx,"daily_back" if previous=="daily" else "mail_back")
+    if previous in ("mail","chores"):
+        leave_mail(ctx)
+        return
+    if previous=="daily":
+        field.step(ctx,"daily_back")
     elif previous in CITY:
         # 城市日常结束时已经核实了返回页，不再发送第二次返回。
         return
     elif previous in DUNGEONS:
         # 单场切换到下一项时从已核实的奖励点退到菜单，不触碰 F 或放弃按钮。
-        page,frame=panels.start(ctx)
-        anchor=field.target(page,"menu",frame)
-        if not anchor or page.has("进入历练","历练成功","重新挑战","交谈","暂停中","对话","点击空白区域","消耗"):
-            raise RuntimeError("前一场结束状态不清，未进入下一场")
-        # 奖励提示与白标任一清楚就能安全返回。终止寻路阶段后再发菜单键，不能把 Esc 当成移动键。
-        if not (beacon.prompt(frame,page) or beacon.locate(frame) and vision.exploration(frame)):
-            raise RuntimeError("未读到本场战后标记，未切换副本")
+        # 只在按键之前补读标记。返回后再切菜单阶段，Esc 只发一次，已发送后只等主菜单回执。
+        panels.reward_exit_ready(ctx)
         ctx.phase="menu"
         ctx.check()
         ctx.key("esc",.06)
@@ -146,6 +166,29 @@ def city_step(ctx,key):
         return "跳过"+title+" · 菜单多次未切页，未进入领取"
 
 
+def item_caption(value):
+    """核对执行端发来的当前项，返回右栏标题和项目名。只允许任务目录中的名称，不解析日志或恢复计划。"""
+    if type(value) not in (tuple,list) or len(value)!=6:
+        raise ValueError("当前项目格式不完整")
+    index,total,trial,key,stage,tier=value
+    # 一次试跑至多有八行普通副本和勾选的免费项目。序号包含跳过项，不代表已经完成的场次。
+    limit=daily_plan.MAX_RUNS+len(CITY)+len(DAILY) if trial else len(ORDER)
+    if (type(index) is not int or type(total) is not int or not 1<=index<=total<=limit
+            or type(trial) is not bool or type(key) is not str or key not in ORDER):
+        raise ValueError("当前项目编号不正确")
+    if key in DUNGEONS:
+        if type(stage) is not str or stage not in daily_plan.STAGES or _group(stage)!=key:
+            raise ValueError("当前关卡与项目不符")
+        # 零阶只显示下单时选择的最高已解锁，实际阶数仍以选阶后的游戏回执为准。
+        name=stage+" · "+tiers.title(tier)
+    else:
+        if stage is not None or tier is not None:
+            raise ValueError("非副本项目没有选阶")
+        name=job_catalog.lookup(key).name
+    title="日常试跑" if trial else "连续执行"
+    return f"{title}  ·  第 {index}/{total} 项",name
+
+
 def run(ctx,plan,settings,tasks,*,trial_rows=None):
     """共享窗口与急停标志，按确认时的顺序执行。没开通快速移动的试跑项退回后单独跳过。"""
     from devtools import feedback,run_history
@@ -178,6 +221,14 @@ def run(ctx,plan,settings,tasks,*,trial_rows=None):
             name=settings.material_stage
         else:
             name=tasks(key).name
+        # 交接成功后才公布当前项。只传本项的显示信息，不传计划、额度、账目和后续指令。
+        notify=vars(ctx).get("on_update")
+        if notify is not None:
+            stage=tier=None
+            if key in DUNGEONS:
+                stage=row.stage if row is not None else settings.gear_stage if key=="gear" else name
+                tier=row.tier if row is not None else settings.tier
+            notify("sequence_item",(i+1,len(steps),trial_rows is not None,key,stage,tier))
         ctx.log(f"第 {i+1}/{len(steps)} 项  ·  {name}")
         if key in DAILY:
             result=chores.run(ctx,key,footprints=settings.footprints and key!="mail")

@@ -3,8 +3,7 @@ import re
 
 import cv2
 import numpy as np
-from vision import scan, unchanged
-from devtools import field, frame_wait
+
 
 # 既有图文资料显示任务列表在右，奖励进度在左。未标文字的图标留给实测标定。
 ROWS = (975, 125, 1890, 1035)
@@ -74,7 +73,7 @@ def candidates(page, kind):
         return "进入待办事项", [page.only(("待办事项",), (480, 440, 615, 510))]
     if not page.daily():
         entry = page.only(("城中漫游",), NAV)
-        if entry and page.has("待办事项"):
+        if entry and (page.has("待办事项") or page.only(("待办事项",),(65,20,245,65))):
             return "进入城中漫游", [entry]
         raise RuntimeError("请打开待办事项中的城中漫游，未确认任务页")
     bulk = page.only(BULK, FOOTER)
@@ -86,57 +85,9 @@ def candidates(page, kind):
     return "领取档位奖励", page.buttons(("领取奖励", "领取", "可领取"), MILESTONES)
 
 
-def run(ctx, kind):
-    """最多处理十条任务、五档奖励及三步导航，按钮没有变化时不重复点击。"""
-    clicks = 0
-    last = None
-    for index in range(18):
-        ctx.check()
-        initial = ctx.frame()
-        first = scan(initial).safe()
-        if kind == "daily" and first.world():
-            # 只在启动的第一步允许从城市按 Esc。弹窗、未完成材料结算和误退后均不能重进。
-            if index or first.has("领取奖励", "确认", "取消", "对话", "击败所有敌人", "暂停中"):
-                raise RuntimeError("当前不是空闲城市画面，未进入城中漫游")
-            field.step(ctx, "menu")
-            frame_wait.wait_for(ctx, lambda p: p.main_menu(), "主菜单")
-            continue
-        if kind == "daily" and finished(first, initial):
-            # 已领取状态同样需要另一帧复查，避免把过渡画面当成当天已完成。
-            ctx.wait(.18)
-            again = ctx.frame()
-            if finished(scan(again).safe(), again):
-                return "城中漫游已满 100 分，五档均已领取，不再点击"
-            raise RuntimeError("漫游档位状态尚未稳定，未点击")
-        action, choices = candidates(first, kind)
-        if not choices:
-            if clicks:
-                return f"已点击 {clicks} 次领取，当前未发现可识别的领取按钮，请核对图标奖励"
-            return "未找到带文字的领取按钮，没有执行领取"
-        target = choices[0]
-        if target.near(last):
-            raise RuntimeError("领取按钮仍在原位，未重复点击，请检查领取结果")
-        ctx.wait(.18)
-        frame = ctx.frame()
-        second = scan(frame)
-        action2, again = candidates(second, kind)
-        if action != action2 or not again or not target.near(again[0]):
-            raise RuntimeError("两次识别的按钮不一致，未点击")
-        unchanged(ctx, frame, again[0])
-        ctx.log(action)
-        ctx.click(again[0].x, again[0].y)
-        ctx.wait(1.1)
-        last = target
-        if action in ("进入城中漫游", "进入待办事项"):
-            continue
-        clicks += 1
-        # 领取后只做只读核对。弹窗没有明确的安全退出方法时交还用户。
-        result = scan(ctx.frame())
-        if result.has("获得物品", "获得奖励", "领取成功", "恭喜获得"):
-            return f"检测到奖励提示，已点击 {clicks} 次领取，请核对并关闭提示"
-        if target.text in BULK:
-            _, remaining = candidates(result, kind)
-            if any(target.near(other) for other in remaining):
-                raise RuntimeError("一键领取仍在原位，未能确认结果，不重复点击")
-            return "已点击一次，原领取按钮已消失，请核对奖励"
-    raise RuntimeError("已到本轮操作上限，请核对剩余任务")
+def run(ctx,kind):
+    """旧单项调用沿用正式任务的日常控制器，统一补读与回执。旧参数不含足迹选项，不自动扩大领取。"""
+    from devtools import chores
+    if kind not in ("mail","daily") or ctx.task_id!=kind or not ctx.writable:
+        raise ValueError("旧日常入口与当前任务不符，未操作")
+    return chores.run(ctx,kind,footprints=False)

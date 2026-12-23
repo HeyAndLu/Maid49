@@ -189,7 +189,10 @@ class Session:
     def __init__(self,ctx,*,owner=None):
         """仅为绑定至自动匿名键和原游戏窗口的控制器启用本地进度记录。"""
         self.disabled=True
+        # 从未启用存档时仍允许局内记账。已经启用却遇到写入故障时，不能降级绕过原记录。
+        self.memory_only=True
         self.last=None
+        self.candidate=None
         self.change_pending=False
         self.profile={}
         if type(owner) is not str or not OWNER.fullmatch(owner):
@@ -201,6 +204,7 @@ class Session:
         self.game=game
         self.ctx=ctx
         self.file=Storage()
+        self.memory_only=False
         self.disabled=False
 
     def _bound(self):
@@ -217,6 +221,8 @@ class Session:
     def latest(self):
         """只读最后一行。同窗、有效期、类型和数值均通过才返回候选，损坏时不采纳任何历史。"""
         self.profile={}
+        self.candidate=None
+        self.last=None
         self.change_pending=False
         if not self._bound():
             return None
@@ -236,14 +242,28 @@ class Session:
             if record is not None:
                 # 候选资料仅在调用者用眼前手牌或交易回执核对成功后采纳。
                 self.profile={k:data[k] for k in ("chapter","tier","round") if k in data}
+                # 不复制旧的时间、窗口和账号。只有原局画面核准后，才可作为未发送时的回退记录。
+                self.candidate=(record,{k:v for k,v in data.items() if k not in ("owner","game","when","version")})
             return record
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             return None
 
+    def adopt(self,record):
+        """调用者核准原桌后，接纳同一个候选对象供一次预登记撤回。返回是否仍属同窗同局。"""
+        if not self._bound() or not self.candidate or self.candidate[0] is not record:
+            return False
+        self.last=self.candidate[1]
+        self.candidate=None
+        return True
+
     def _save(self,data):
         """写之前用相同的规则验证一次，保存失败不进入付费或重试分支。"""
-        if not self._bound() or data==self.last:
-            return
+        if self.memory_only:
+            return True
+        if not self._bound():
+            return False
+        if data==self.last:
+            return True
         try:
             _decode(data)
             now=int(time.time())
@@ -254,16 +274,22 @@ class Session:
             if len(raw)>LINE:
                 raise ValueError("记录过长")
             self.file.append(raw)
+            # 回读刚追加的末行，写入失败或出现交叉写入时不开下一笔选购。
+            if not self.file.read().endswith(raw):
+                raise OSError("竞秘进度写入后未能回读")
             self.last=data
+            self.candidate=None
             self.change_pending=data["kind"]=="changing"
+            return True
         except (OSError,ValueError,TypeError,KeyError):
             self.disabled=True
-            self.ctx.log("本次无法保存竞秘进度，仍会继续出牌，未改变线索额度")
+            self.ctx.log("竞秘进度未能保存，暂停选购，继续出牌")
+            return False
 
     def remember(self,record):
         """保存一手牌或一店进度。每店只记第一次购买前的余额和每件的实际标价。"""
         if self.disabled:
-            return
+            return self.memory_only
         if isinstance(record,market.HandRecord):
             data={"kind":"hand","turn":list(record.turn),"cards":list(record.cards),"money":record.money}
             if record.badges:
@@ -289,12 +315,16 @@ class Session:
             if value and (key!="round" or data["kind"]=="shop"):
                 data[key]=value
         data["items"]=[[o.slot,o.name,o.price,o.trait] for o in items]
-        self._save(data)
+        return self._save(data)
+
+    def unsent(self,prior):
+        """仅在本轮临按前失焦且未发送时追加先前快照。没有可归还的快照时明确作废，不删除历史。"""
+        return self.end() if prior is None else self._save(prior)
 
     def hold_change(self):
         """更换前停用旧货架。只有核实新货架后才能保存新记录，重进期间不自动再按更换。"""
-        self._save({"kind":"changing"})
+        return self._save({"kind":"changing"})
 
     def end(self):
         """开新局或来到结算时写失效标记。历史保留以便排错，但不可继承。"""
-        self._save({"kind":"end"})
+        return self._save({"kind":"end"})

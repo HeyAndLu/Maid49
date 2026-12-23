@@ -140,12 +140,22 @@ def verify(ctx,token):
         raise RuntimeError("没有这笔竞秘待核对记录")
     expected=token.before-receipts.VINE_COSTS[token.name]
     previous=False
+    epoch=ctx.focus_epoch
     # 动画可能先显示原值。最多等待 24 次，每次间隔约四分之一秒，任意一帧失配就重新计数。
     for _ in range(24):
         ctx.wait(.24)
-        now=balance(ctx.frame())
+        # 已有本笔票据，短暂暗场只撤回连续读数，在原有二十四次内观察。不能再次进入领取。
+        frame=vision.observe(ctx)
+        if ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch:
+            epoch=ctx.focus_epoch
+            previous=False
+            continue
+        now=balance(frame) if frame is not None else None
         if previous and now==expected:
             ctx.check()
+            if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set() or frame is not ctx._frame:
+                previous=False
+                continue
             receipts.finish(ctx,token,now)
             return f"竞秘已核账 · 空闲行程 {token.before}/300 → {now}/300"
         previous=now==expected
@@ -160,22 +170,48 @@ def run(ctx,amount):
     ctx.ledger.require_clear((topic,))
     if ctx.claim_attempted:
         raise RuntimeError("当前任务已经尝试过领取")
-    frame=ctx.frame()
-    button=offer(vision.scan(frame),frame,amount)
-    before=balance(frame)
-    if not button or before is None or before<amount:
-        raise RuntimeError("未核实竞秘胜局奖励及充足的空闲行程余额，没有领取")
-    # 全页识别有延迟，扫光期间跨两张全页的亮度差会超过 24 级。此处比较内容和位置。
-    fresh=ctx.frame()
-    if not button.near(offer(vision.scan(fresh),fresh,amount)) or balance(fresh)!=before:
-        raise RuntimeError("竞秘奖励或行程读数有变化，没有领取")
+    # 先核实相同额度、余额及完整按钮两帧，漏一帧只重建连续证据。已读出的冲突不能靠等待覆盖。
+    button=before=None
+    epoch=ctx.focus_epoch
+    for frame in vision.pairs(ctx):
+        if ctx.focus_epoch!=epoch:
+            raise RuntimeError("竞秘报价核实期间切窗，没有领取")
+        if frame is None:
+            button=None
+            continue
+        page=vision.recognized(frame).safe()
+        if page.has("确认","取消","放弃","行程不足","竞秘失败"):
+            raise RuntimeError("竞秘胜局奖励出现其他选项，未领取")
+        found=offer(page,frame,amount)
+        value=balance(frame)
+        if value is not None and (value<amount or before is not None and value!=before):
+            raise RuntimeError("竞秘行程不足或余额变化，未领取")
+        if not found or value is None:
+            button=None
+            continue
+        if button and button.near(found):
+            button=found
+            break
+        button,before=found,value
+    else:
+        raise RuntimeError("竞秘胜局报价多轮双帧仍未读清，未领取")
     # 最后在同一轮短间隔采样中复读价格、按钮和余额。仅此处允许重新取帧，绝不重试点击。
-    for _ in range(4):
-        probe=ctx.frame()
-        if not vine_ui.reread(probe,checks(amount)) or balance(probe)!=before:
+    for attempt in range(vision.MAX_RETRIES+1):
+        if attempt and not vision.wait_retry(ctx,attempt):
+            break
+        probe=vision.observe(ctx)
+        if probe is None:
+            ctx.wait(.06)
+            continue
+        now=balance(probe)
+        if ctx.focus_epoch!=epoch or now is not None and now!=before:
             raise RuntimeError("竞秘奖励或行程读数有变化，没有领取")
+        if now is None or not vine_ui.reread(probe,checks(amount)):
+            ctx.wait(.06)
+            continue
         try:
-            vision.unchanged(ctx,probe,button)
+            vision.unchanged(ctx,probe,button,accept=lambda latest:ctx.focus_epoch==epoch
+                             and balance(latest)==before and vine_ui.reread(latest,checks(amount)))
             break
         except vision.FrameChanged:
             ctx.wait(.06)
@@ -195,9 +231,17 @@ def run(ctx,amount):
 def _next(ctx,target,limit):
     """等待同一导航按钮在两帧原位出现，至多检查 limit 次。仅用于统计继续和已到账退出。"""
     previous=None
-    for _ in range(limit):
+    epoch=ctx.focus_epoch
+    for attempt in range(limit):
         ctx.check()
-        frame=ctx.frame()
+        if attempt>=limit-vision.MAX_RETRIES and previous is None:
+            vision.wait_retry(ctx,attempt-limit+vision.MAX_RETRIES+1)
+        frame=vision.observe(ctx)
+        if frame is None or ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch:
+            epoch=ctx.focus_epoch
+            previous=None
+            ctx.wait(.09)
+            continue
         page=vision.scan(frame).safe()
         button=target(page,frame)
         if button and button.near(previous):
@@ -207,8 +251,14 @@ def _next(ctx,target,limit):
                 previous=None
                 continue
             ctx.check()
-            ctx.click(button.x,button.y)
-            return True
+            if ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set():
+                previous=None
+                continue
+            from devtools import menu_recovery
+            if menu_recovery.try_exit(ctx,(button.x,button.y)):
+                return True
+            previous=None
+            continue
         previous=button
         ctx.wait(.09)
     return False
@@ -224,25 +274,51 @@ def complete(ctx,amount,report=None):
         raise RuntimeError("本次任务已发出领取，不再操作结算")
     ctx.phase="vine_result"
     # 独立入口允许从手动打完的统计开始。由正常打牌流程调用时，必须传入本局最后一手之后的统计。
-    # 开始前仅观察一次，真正点击仍须两帧复核同一页。在已经显示报价时复用这帧，不额外等一轮。
+    # 统计的胜负标题可能先于包厢进度出现。只能补齐缺失字段，明确冲突不等下一帧来覆盖。
     initial=None
-    if report is None:
-        ctx.check()
-        frame=ctx.frame()
-        page=vision.scan(frame).safe()
-        report=vine_ui.report(page)
-        if report is None:
-            initial=(page,frame)
+    if report is None or REPORTS[amount] not in report.split(" · "):
+        original=set(report.split(" · ")) if report else set()
+        for frame in vision.samples(ctx,observe_only=True):
+            if frame is None:
+                continue
+            page=vision.recognized(frame).safe()
+            if page.blocking_notice() or page.has("取消","确认","是否","放弃","竞秘失败","行程不足"):
+                return "结算内容与本次授权不符，保留当前页，未用行程"
+            now=vine_ui.report(page)
+            if not now:
+                if not original and offer(page,frame,amount):
+                    initial=page,frame
+                    break
+                continue
+            fields=set(now.split(" · "))
+            if ("竞秘成功" not in fields or any(name in fields and name!=REPORTS[amount] for name in REPORTS.values())
+                    or any(name in original and name!=REPORTS[amount] for name in REPORTS.values())):
+                return "胜局规格与本次定额不符，保留结算，未用行程"
+            if REPORTS[amount] in fields and original<=fields:
+                report=now
+                break
+        else:
+            return "未核实本次胜局统计或原报价，保留当前页，未用行程"
     if report is not None:
         # 首通统计与本轮确认额对应才可打开下一页。尚未实测的高档胜局保留统计，不猜测报价。
         if "竞秘成功" not in report or REPORTS[amount] not in report.split(" · "):
             return "胜局规格与本次定额不符，保留结算，未用行程"
 
+        known=set(report.split(" · "))
         def next_report(page,frame):
-            """本次统计的包厢、分数及进度全部一致才允许关闭。"""
-            if vine_ui.report(page)==report:
-                return vine_ui.report_close(page)
-            return None
+            """只接受原来缺失的字段。新字段出现后再等完整一致的双帧，不接受原先已读数值变化。"""
+            latest=vine_ui.report(page)
+            if not latest:
+                return None
+            fields=set(latest.split(" · "))
+            if not known<=fields:
+                if fields-known:
+                    raise RuntimeError("竞秘统计出现不同的回合或得分，未继续")
+                return None
+            if fields!=known:
+                known.update(fields)
+                return None
+            return vine_ui.report_close(page)
 
         ctx.log(f"已核对 {REPORTS[amount]}，查看本次胜局报价")
         if not _next(ctx,next_report,7):
@@ -250,12 +326,17 @@ def complete(ctx,amount,report=None):
     # 等待报价完整出现。不能通过循环重新发送实际付费动作。
     ctx.phase="vine_quote"
     ctx.log(f"核对 {amount//5} 份奖励、{amount} 点空闲行程和当前余额")
-    for _ in range(8):
+    for attempt in range(8):
         ctx.check()
+        if attempt>=3:
+            vision.wait_retry(ctx,attempt-2)
         if initial:
             (page,frame),initial=initial,None
         else:
-            frame=ctx.frame()
+            frame=vision.observe(ctx)
+            if frame is None:
+                ctx.wait(.10)
+                continue
             page=vision.scan(frame).safe()
         if offer(page,frame,amount):
             break
@@ -275,11 +356,11 @@ def complete(ctx,amount,report=None):
     ctx.log(result)
     if not _next(ctx,lambda page,frame:exit_target(page,frame,amount),9):
         return result+" · 已领，未核实退出按钮，保留到账页"
-    # 退出动作已经发出，不再点击。两包厢通关后的大厅都有唯一挑战与八档战绩。
-    for _ in range(9):
-        ctx.wait(.13)
-        frame=ctx.frame()
-        page=vision.scan(frame).safe()
+    # 只观察退出后的新画面。等加载和大厅文字到齐，不向上一页重复发送退出。
+    for frame in vision.samples(ctx,observe_only=True):
+        if frame is None:
+            continue
+        page=vine_ui.lobby_page(vision.scan(frame).safe(),frame)
         if vine_ui.opponent(page,frame):
             return result+" · 已退回竞秘大厅"
     return result+" · 已点击退出，尚未核实大厅"

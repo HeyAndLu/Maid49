@@ -2,7 +2,7 @@
 
 # 正式版把 BETA 设为 None；数字按十进制比较，不以 Windows 的第四段判定稳定性。
 CORE=(0,8,0)
-BETA=6
+BETA=7
 BASE=".".join(map(str,CORE))
 PRODUCT=BASE+(f"-beta.{BETA}" if BETA is not None else "")
 TAG="v"+PRODUCT

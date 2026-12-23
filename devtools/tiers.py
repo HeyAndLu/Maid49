@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import time
 import cv2
 import numpy as np
+import vision
+from devtools import menu_recovery
 
 
 # 1080p 英雄的道路实测六行，首行中心 145，相邻行差 81。0 表示选择最高已解锁。
@@ -186,8 +188,8 @@ def stable(ctx,name,requested,page,frame,*,trial_epoch=None):
             return state,page,frame
         previous=state
     if not requested:
-        raise RuntimeError("未能连续读清最高已解锁难度，未选阶或进本")
-    raise RuntimeError("未读清"+name+"的"+title(requested)+"与选中行，未进入历练")
+        raise menu_recovery.Unreadable("未能连续读清最高已解锁难度，未选阶或进本")
+    raise menu_recovery.Unreadable("未读清"+name+"的"+title(requested)+"与选中行，未进入历练")
 
 
 def trial_balance(ctx,name,tier,frame,epoch):
@@ -218,6 +220,7 @@ def _sync_trial(ctx,session,row,tier,frame,epoch):
     for attempt in range(3):
         ctx.check()
         if attempt:
+            vision.wait_retry(ctx,attempt)
             # 窗口、账号、行和阶段必须仍是原对象。已发过入场或有任何收费、领奖凭据时不能重试。
             if (not ctx.auto_focus or ctx.focus_pending.is_set() or ctx.game is not game or ctx.phase!=phase
                     or ctx.energy_session is not session or session.key!=owner or ctx._trial_row is not row

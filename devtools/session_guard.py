@@ -18,6 +18,14 @@ UNLOCKED=1
 
 # 只在便携启动器启动的界面进程中保留一个只读等待句柄，随进程一同释放。
 _launcher=None
+# 只有经过便携入口、管理员权限、主端路径和实名管道核对的分身才设置此引用。
+# 一旦绑定永不降级。撤销后必须由本人重新从主桌面发起。
+desk=None
+
+
+def portable():
+    """判断是否由本包的便携入口启动，源码运行没有跨桌面投递能力。"""
+    return _launcher is not None and launcher_alive()
 
 
 def creation_time(handle):
@@ -52,7 +60,9 @@ def bind_launcher():
 
 
 def launcher_alive():
-    """仅检查已绑定进程对象是否仍在运行。零毫秒等待不阻塞急停和界面，查询失败也要求停止。"""
+    """核实实际启动器仍在运行。已接入的子端还须持续持有这一轮的主端许可。"""
+    if desk is not None and not desk.alive():
+        return False
     if _launcher is None:
         return True
     import win32event
@@ -171,9 +181,19 @@ _owner_lock=threading.Lock()
 _owner=None
 
 
+def emergency_ready(stop):
+    """确认这次前台任务仍持有原急停线程，不能借其他任务的 F9 看护实施残留处理。"""
+    with _owner_lock:
+        return bool(_owner is not None and _owner.stop is stop and not stop.is_set() and _owner._healthy())
+
+
 def _register(user):
     """为调用线程建立消息队列，独占登记 F9。其他程序已占用时拒绝启动，不撤销他人的注册。"""
     user.PeekMessageW(ct.byref(wt.MSG()),None,0,0,0)
+    if desk is not None:
+        # 分身已由常驻的本轮管道线程独占 F9。必须健康，不能重复注册或降级成普通轮询。
+        desk.check()
+        return
     if not user.RegisterHotKey(None,_F9_ID,_NO_REPEAT,_F9):
         raise RuntimeError("无法注册 F9")
 
@@ -181,6 +201,8 @@ def _register(user):
 def mark_f9(stop):
     """把真正的热键来源记在本轮共享事件上。只置位，切换窗口和执行段均不得清除。"""
     stop._maid49_f9=True
+    if desk is not None:
+        desk.cancel("子桌面 F9")
     stop.set()
 
 
@@ -206,6 +228,9 @@ def _pump(user,stop,*,owns):
 
 def _unregister(user,stop):
     """在登记线程先停止接收新热键，再排空已经投递的短按。任何注销故障都要报告。"""
+    if desk is not None:
+        _pump(user,stop,owns=False)
+        return
     removed=user.UnregisterHotKey(None,_F9_ID)
     _pump(user,stop,owns=True)
     if not removed:
@@ -265,6 +290,8 @@ class Emergency:
             try:
                 while True:
                     _pump(user,self.stop,owns=True)
+                    if desk is not None and not desk.alive():
+                        self.stop.set()
                     # 兼顾按住修饰键和游戏捕获鼠标的情况。只读取 F9，保留各输入段原来的同步检查。
                     if user.GetAsyncKeyState(_F9)&0x8001:
                         mark_f9(self.stop)
@@ -293,6 +320,10 @@ class Emergency:
         self._thread.join(2.)
         if self._thread.is_alive() or self._error is not None:
             self.stop.set()
+            if desk is not None:
+                # 上层可能只显示原有的错误提示，跨桌面的释放回执仍须独立锁存失败。
+                desk.unsafe=True
+                desk.cancel("分身急停线程退出未确认")
             message="急停看护退出或 F9 注销未确认" if self._pulse else "无法注册 F9 或启动急停看护"
             raise RuntimeError(message) from self._error
 
@@ -340,6 +371,10 @@ class Hotkey:
     def pressed(self):
         """处理本线程的前台通知，返回本轮 F9 状态。外层线程消失不能降级为仅轮询键态。"""
         local=_pump(self.user,self.stop,owns=self.registered)
+        if desk is not None and not desk.alive():
+            if self.stop is not None:
+                self.stop.set()
+            return desk.reason=="子桌面 F9"
         if self.owner is None:
             return local
         if not self.owner._healthy():
@@ -360,6 +395,9 @@ class Hotkey:
                     _unregister(self.user,self.stop)
         except BaseException:
             # 子线程的异常不会自动转给调用方。先阻断下一段，原线程仍收到详细清理失败。
+            if desk is not None:
+                desk.unsafe=True
+                desk.cancel("分身焦点看护退出未确认")
             if self.stop is not None:
                 self.stop.set()
             raise

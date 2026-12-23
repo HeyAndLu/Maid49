@@ -22,8 +22,12 @@ def open_refill(ctx):
     """从实际历练页打开补充弹窗，返回打开前的余额。此处不选择物品或确认兑换。"""
     import vision
     ctx.phase="refill_open"
-    for frame in vision.samples(ctx,attempts=6,pause=.08):
-        if frame is not None and followup(frame) is not None:
+    for frame in vision.samples(ctx):
+        try:
+            amount=followup(frame) if frame is not None else None
+        except vision.TimedOverlay:
+            continue
+        if amount is not None:
             # 由输入看护把实际按下前最后一次读数带回来，不复用移动前的旧值。
             ctx._refill_opening=None
             ctx.click(*REFILL_BUTTON)
@@ -52,7 +56,7 @@ def navigation(page):
     import vision
     # 1920×1080 国服待办实读：旅馆名称在左上角，下方积分兑换只是一张卡片的进度标签。
     # 同时要求待办标题、同页房名、漫游和历练两枚页签，不能用这条规则进入旅馆或操作兑换。
-    if (page.only(("待办事项",),(65,20,245,65)) and page.only(("希尔伯特旅馆",),(65,61,272,125))
+    if (page.exact(("待办事项",),(65,20,245,65)) and page.exact(("希尔伯特旅馆",),(65,61,272,125))
             and any(t.text.endswith("城中漫游") and 300<t.x<470 and abs(t.y-240)<22 for t in page.labels)
             and any(t.text.endswith("历练") and 610<t.x<728 and abs(t.y-240)<22 for t in page.labels)):
         return vision.Page(tuple(t for t in page.labels if not
@@ -85,7 +89,7 @@ def roam_tabs(frame):
     import vision
     from devtools import panels
     # 国服漫游页扫光经过时，整页“城中漫游”曾落到 0.648，小框仍有 0.76。
-    # 三块沿用 1080p 导航定义，通过 Page.only 保留 0.65 阈值，禁止把右侧的“前往”用作切页。
+    # 三块沿用 1080p 导航定义。普通标题按 60 分以上的局部匹配复核，不用右侧“前往”切页。
     if getattr(frame,"shape",None)!=(1080,1920,3):
         return None
     rows,_=panels.PANELS["training"]
@@ -128,14 +132,14 @@ def available(page: "Page", capacity: int = MAX_ENERGY) -> int | None:
 
 
 def training_balance(frame, page):
-    """仅核对当前历练页，漏读可等下一帧，同帧冲突则直接中止。"""
+    """仅核对当前历练页。漏读或同帧出现矛盾数字时不采信任何一处，调用方须重新取证。"""
     if agenda_title(page) != "历练":
         return None
     values={value for value, _ in _readings(page, MAX_ENERGY)}
     values.update(int(m[1]) for t in page.labels if abs(t.x-1634)<=30 and abs(t.y-62)<=24
                   and (m:=_LEFT_EDGE.fullmatch(t.text)))
     if len(values) > 1:
-        raise RuntimeError("同一帧精力读数冲突，未记账")
+        return None
     return on_page(frame, page, strict=True)
 
 
@@ -165,9 +169,8 @@ def training_header(frame):
     boxes = (panels.TODO, panels.TRAIN)
     if any(frame[t:b,l:r].std() < 8 for l,t,r,b,_ in boxes):
         return False
-    rows, _ = vision.reader().text_recognizer([frame[t:b,l:r] for l,t,r,b,_ in boxes])
-    return len(rows) == 2 and all(word.strip() == box[4] and .65 <= score <= 1
-                                  for (word,score),box in zip(rows,boxes))
+    rows=vision.words_at(frame,*(box[:4] for box in boxes))
+    return all(vision.page_word(word,score,(box[4],)) for (word,score),box in zip(rows,boxes))
 
 
 def followup(frame):
@@ -176,7 +179,7 @@ def followup(frame):
     from devtools import panels
     check_agenda_panel(frame)
     words=vision.words_at(frame,panels.TODO[:4],panels.TRAIN[:4],BALANCE_BOX)
-    if len(words)!=3 or [s for s,q in words[:2] if q>=.58]!=["待办事项","历练"]:
+    if not all(vision.page_word(s,q,(name,)) for (s,q),name in zip(words[:2],("待办事项","历练"))):
         return None
     return _meter_value(*words[2])
 

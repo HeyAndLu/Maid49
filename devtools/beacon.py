@@ -12,6 +12,7 @@ import numpy as np
 import vision
 from devtools import field
 from devtools.feedback import reward as record_reward
+from devtools.screen_guard import SeekChanged
 
 # 从四个不同站位的实测图标取平均亮度，压成十级轮廓。720 宽下图标含边缘约 17×13。
 # 只保留亮暗关系。不能用场景的白色光效、金色菱形任务指引或小地图作为移动目标。
@@ -351,7 +352,10 @@ def _read_interaction(frame):
     target=_unique_reward(page)
     anchor=vision.Label("领取奖励",1102,564)
     if not anchor.near(target):
-        raise RuntimeError("当前领取提示不唯一或有遮挡，已停止寻路，未按 F")
+        if page.blocking_notice() or page.has(*_CONFLICTS):
+            raise RuntimeError("领取处出现其它提示，已停止寻路，未按 F")
+        # 局部两次看到了奖励文字，整行正漂移。既不能退回白标继续走，也不能在半帧上按 F。
+        raise PromptDrift("奖励交互仍在显现，停在原地核对")
     return vision.Label(anchor.text,anchor.x,anchor.y,min(target.confidence,strength))
 
 
@@ -466,7 +470,7 @@ def advance(ctx,key,duration):
                 return
 
 
-class PromptDrift(RuntimeError):
+class PromptDrift(SeekChanged):
     """角色还在滑行，交互文字已离开。只允许在尚未按 F 时回到本场白标重新定位。"""
 
 
@@ -498,6 +502,7 @@ def _finish(ctx,frame,label,steps,open_options,*,budget=None):
     # 鹰身女妖场地侧移松键后会继续滑出交互圈。等两帧提示和小地图停稳，文字消失不追按。
     previous=frame
     previous_epoch=vars(ctx).get("frame_epoch",0)
+    unsent=0
     for attempt in range(12):
         ctx.wait(.12 if not attempt else .08)
         frame=duel.sample(ctx)
@@ -525,6 +530,7 @@ def _finish(ctx,frame,label,steps,open_options,*,budget=None):
             continue
         ctx._seek_marker=None
         ctx._seek_prompt=frame
+        sent=ctx.delivered
         try:
             # 如按下或松开期间被打断，最后记录停留在待核实，不能据此判定未发或补按。
             record_reward(ctx,"rw_open")
@@ -533,13 +539,27 @@ def _finish(ctx,frame,label,steps,open_options,*,budget=None):
             record_reward(ctx,"rw_opened")
             break
         except SeekChanged:
+            if ctx.delivered!=sent:
+                # 已实际按下时只检查原结果，不重新寻路或发送第二次 F。
+                ctx._reward_opened=True
+                break
+            previous=None
             record_reward(ctx,"rw_retry")
+            unsent+=1
+            if unsent>vision.MAX_RETRIES:
+                break
+            if budget is not None:
+                budget.retry(ctx,unsent)
+            else:
+                vision.wait_retry(ctx,unsent)
             continue
         finally:
             ctx._seek_prompt=None
     else:
         record_reward(ctx,"rw_shift")
         raise PromptDrift("奖励交互已移出范围，未打开领取页")
+    if not vars(ctx).get("_reward_opened"):
+        raise PromptDrift("多次未核实奖励交互，未打开领取页")
     # 领取和寻路共用同一次价签识别，避免按 F 后连续读两遍。
     from devtools import supplies
     supplies.wait_offer(ctx)
@@ -556,14 +576,17 @@ def _late_prompt(ctx,budget,open_options,*,recover_marker=False):
     record_reward(ctx,"rw_prompt_wait")
     # 走路动画会让近处标记短暂淡出。只在刚到光圈且丢标时多看一秒，正常交互立即返回。
     end=time.monotonic()+(2.45 if recover_marker else 1.35)
+    epoch=ctx.focus_epoch
     for _ in range(24 if recover_marker else 13):
         budget.check(ctx)
         if time.monotonic()>=end:
             break
         ctx.wait(.065)
-        from devtools import duel
-        frame=duel.sample(ctx)
-        if frame is None:
+        frame=vision.observe(ctx)
+        if ctx.focus_epoch!=epoch:
+            # 切窗后让主循环重新建立同一前台的证据，不拼接旧方向和新提示。
+            return None
+        if frame is None or ctx.frame_epoch!=epoch:
             continue
         target=interaction(frame)
         if target:
@@ -627,6 +650,15 @@ class SeekBudget:
             record_reward(ctx,"rw_time_limit")
             raise Unreachable("寻找奖励已到时间上限，停止移动，没有交互")
 
+    def retry(self,ctx,number):
+        """在同一场剩余时限内等第 number 次纠错。只等待和检查，不延长寻路时钟或重新授权输入。"""
+        self.check(ctx)
+        paused=vars(ctx).get("focus_waited",0.)-self.waited
+        if not vision.wait_retry(ctx,number,deadline=self.start+paused+MAX_SECONDS):
+            record_reward(ctx,"rw_time_limit")
+            raise RuntimeError("寻找奖励剩余时间不足下一次复核，未继续移动或交互")
+        self.check(ctx)
+
 
 def seek(ctx, *, open_options=True, budget=None):
     """按授权接近或打开选项。战后入口带来本场累计额度，独立寻路另建额度且必须先见到白标。"""
@@ -637,14 +669,23 @@ def seek(ctx, *, open_options=True, budget=None):
         budget.check(ctx)
         try:
             return _approach(ctx,open_options=open_options,budget=budget)
-        except PromptDrift:
-            if budget.relocations>=5 or vars(ctx).get("_reward_opened") or vars(ctx).get("_payment"):
+        except (PromptDrift,vision.TimedOverlay):
+            # 停步、迟到交互和再次定位都使用同一个时间与步数预算。发过 F 后只允许等原结果。
+            if (vars(ctx).get("_reward_opened")
+                    or any(vars(ctx).get(k) is not None for k in ("_payment","cost_token","_reward_quote"))):
                 record_reward(ctx,"rw_retry_stop")
                 raise
+            if budget.relocations>=vision.MAX_RETRIES:
+                record_reward(ctx,"rw_retry_stop")
+                if (vars(ctx).get("_seek_stage") and ctx._seek_stage==vars(ctx).get("last_dungeon")
+                        and budget.verified_epoch==ctx.focus_epoch):
+                    raise Unreachable("原场领取提示多次漂移，未交互") from None
+                raise
             budget.relocations+=1
+            ctx._seek_marker=ctx._seek_prompt=ctx._seek_camera=None
             record_reward(ctx,"rw_retry")
-            ctx.log("停止后交互已移出范围，未按 F，重新定位同一奖励")
-            ctx.wait(.12)
+            ctx.log(f"奖励提示移动或短暂遮挡，未按 F，第 {budget.relocations} 次原地重新定位")
+            budget.retry(ctx,budget.relocations)
 
 
 def _approach(ctx,*,open_options,budget):
@@ -653,6 +694,8 @@ def _approach(ctx,*,open_options,budget):
     from devtools.screen_guard import SeekChanged,SeekRefocus
     epoch=ctx.focus_epoch
     previous=anchor=last=None
+    # 近处的白标和交互可能交替消失。仅保留“值得多等”的事实，不能用旧方向走路或按 F。
+    near_wait=False
     missed=unstable=blind=stuck=0
     # 确认当前标记后使用同一侧连续转向，转完重新找两帧。换前台、角色移步后都清掉旧方向。
     side=0
@@ -665,6 +708,7 @@ def _approach(ctx,*,open_options,budget):
         if ctx.focus_epoch!=epoch:
             epoch=ctx.focus_epoch
             previous=anchor=last=None
+            near_wait=False
             missed=unstable=blind=stuck=side=0
             sweep.clear()
             record_reward(ctx,"rw_focus")
@@ -680,7 +724,17 @@ def _approach(ctx,*,open_options,budget):
             ctx.wait(.09)
             continue
         blind=0
-        if label:=interaction(frame):
+        try:
+            label=interaction(frame)
+        except (PromptDrift,vision.TimedOverlay):
+            # 只读补帧，不计作多走一步。原寻路计时器与 F9 看护仍有效。
+            previous=anchor=last=None
+            unstable+=1
+            if unstable>=6:
+                raise
+            ctx.wait(.09)
+            continue
+        if label:
             return _finish(ctx,frame,label,budget.steps,open_options,budget=budget)
         aim=locate(frame)
         if not aim:
@@ -700,7 +754,7 @@ def _approach(ctx,*,open_options,budget):
             if missed>=3:
                 # 标志丢失时先完成停步。若身边刚出现交互，再确认一次，不让动画触发同档重打。
                 # 临近光圈时标志会先淡出，交互栏稍后才出现。只在这一步补看原地交互，避免刚到脚下就传送。
-                if _key_visible(frame) or last and (last[0].meters is None or last[0].meters<=6):
+                if near_wait or _key_visible(frame) or last and (last[0].meters is None or last[0].meters<=6):
                     # 光柱遮住书页时，短暂核实提示和图标。有任一图标返回都交回主循环重新读两帧。
                     result=_late_prompt(ctx,budget,open_options,recover_marker=True)
                     if result is _MARKER_BACK:
@@ -709,15 +763,16 @@ def _approach(ctx,*,open_options,budget):
                     if result:
                         return result
                     # 若白标重新出现就从最新画面重新定位，不能把过渡帧当作离开范围。
-                    recent=duel.sample(ctx)
-                    if recent is None or not vision.exploration(recent) or locate(recent) or interaction(recent):
+                    recent=vision.observe(ctx)
+                    if (recent is None or ctx.frame_epoch!=epoch or not vision.exploration(recent)
+                            or locate(recent) or interaction(recent) or len(page_pairs(recent))>1):
                         missed=0
                         continue
                 if ctx.focus_epoch!=epoch:
                     continue
                 if budget.verified_epoch==epoch or budget.steps or budget.turns:
                     record_reward(ctx,"rw_lost")
-                    ctx.log("奖励标记已消失，停止移动，核实原副本")
+                    ctx.log("暂未看清奖励标记，停步复核本场奖励")
                     raise Unreachable("宝箱和领取提示均已离开视野")
                 if missed>=6:
                     raise RuntimeError("未核实本场宝箱标志或领取提示，未移动")
@@ -736,14 +791,16 @@ def _approach(ctx,*,open_options,budget):
         budget.verified_epoch=epoch
         # 领取栏正在淡入时停步补读，只传真正核实的文字给交互入口。
         if _possible_reward(frame):
+            near_wait=True
             record_reward(ctx,"rw_chest")
             if result:=_late_prompt(ctx,budget,open_options):
                 return result
             if ctx.focus_epoch!=epoch:
                 continue
             unstable+=1
-            if unstable>=3:
+            if unstable>vision.MAX_RETRIES:
                 raise RuntimeError("当前位置出现其他交互，未继续靠近或重打")
+            budget.retry(ctx,unstable)
             continue
         unstable=0
         view=_in_view(first,frame,old,aim)
@@ -753,6 +810,7 @@ def _approach(ctx,*,open_options,budget):
         # 靠近时光圈可能先被人物遮住，随后才弹出 F。原地多读一次，不能在交互淡入时又大幅转身。
         if (not view and anchor is not None and last and last[1][1]=="光圈"
                 and abs(aim.x-356)<=46 and abs(aim.x-last[0].x)<35):
+            near_wait=True
             if result:=_late_prompt(ctx,budget,open_options):
                 return result
             anchor=last=None
@@ -780,16 +838,17 @@ def _approach(ctx,*,open_options,budget):
                     limit=720 if abs(aim.x-356)<=100 else (1350 if len(sweep)%2 else 1980)
                     delta=side*min(abs(delta),limit)
                     record_reward(ctx,"rw_fine")
-                sweep.append((aim.x,aim.y))
-            budget.turns+=1
-            if budget.turns<=3 or budget.turns%4==0:
-                ctx.log(f"奖励寻路 · 先转镜 {delta}，宝箱 ({aim.x}, {aim.y})，第 {budget.turns} 次")
+            # 按下前的指针回正、失焦与首帧撤销都不是已转向。只按实际发出的分段记次，
+            # 途中提前刹车仍算一次，原总时间、分段上限和角度边界不变。
+            before=ctx.camera_segments
+            refocused=False
             try:
                 record_reward(ctx,"rw_turn")
                 ctx.turn(delta)
                 record_reward(ctx,"rw_turned")
             except SeekRefocus:
                 record_reward(ctx,"rw_focus")
+                refocused=True
                 side=0
                 sweep.clear()
             except SeekChanged:
@@ -797,8 +856,16 @@ def _approach(ctx,*,open_options,budget):
                 record_reward(ctx,"rw_recheck")
             finally:
                 ctx._seek_marker=None
+                if ctx.camera_segments>before:
+                    budget.turns+=1
+                    if not refocused and not view:
+                        sweep.append((aim.x,aim.y))
+            if ctx.camera_segments>before and (budget.turns<=3 or budget.turns%4==0):
+                ctx.log(f"奖励寻路 · 第 {budget.turns} 次转镜，发出 {ctx.camera_segments-before} 段，宝箱 ({aim.x}, {aim.y})")
             # 转向后旧的近距方位已经失效，必须重新看到实际光圈或内场标记。
             anchor=last=None
+            if ctx.camera_segments>before:
+                near_wait=False
             ctx.wait(.11)
             continue
         side=0
@@ -827,6 +894,8 @@ def _approach(ctx,*,open_options,budget):
         budget.check(ctx)
         if ctx.focus_epoch!=epoch:
             continue
+        # 向前键尚未按下就改判，不消耗步数。已经按下又被中断则保留该步，禁止漏算。
+        prior_keys=ctx.delivered
         try:
             record_reward(ctx,"rw_move")
             advance(ctx,"forward",duration)
@@ -837,9 +906,11 @@ def _approach(ctx,*,open_options,budget):
             continue
         finally:
             ctx._seek_marker=None
-        budget.steps+=1
+            if ctx.delivered>prior_keys:
+                budget.steps+=1
         record_reward(ctx,"rw_moved")
         anchor,last=frame,(aim,view)
+        near_wait=view[1] in ("光圈","近距衔接") or bool(aim.meters and aim.meters<=6)
         ctx.wait(.13)
 
 

@@ -30,7 +30,7 @@ def reordered(state):
 
 def prompt(page):
     """从指定教学文案和所在列识别当前一步。普通桌边服务没有引导文字，不会返回任何商品。"""
-    if not page.has("桌边服务") or not page.has("下一回合"):
+    if not vine_ui.shop_heading(page) or not page.has("下一回合"):
         return None
     if page.has("现在让我们购买火漆印章"):
         return "seal"
@@ -47,10 +47,15 @@ def prompt(page):
 
 def received(page,frame,item):
     """回读两种范围的精确剩余数字，以及印章、知情者数量和下一步教学。不会从余额单独推断成功。"""
-    if not page.has("桌边服务") or not page.has("下一回合"):
+    if not vine_ui.shop_heading(page):
         page.safe()
         return False
-    page=vine_ui.shop_labels(page,frame)
+    try:
+        page=vine_ui.shop_labels(page,frame)
+    except vine_ui.Moving:
+        return False
+    if vine_ui.shop_transition(page):
+        return False
     clean=vine_ui.shop_content(page).safe()
     if (clean.has("是否","消耗","行程","精力","支付","取消","领取","确定","确认","退出","放弃","解锁","重置")
             or not clean.only(("桌边服务",),(435,206,590,287))
@@ -99,16 +104,36 @@ class Clues:
         price=int(amount)
         if index<=self.last or self.spent+price>CAP:
             raise RuntimeError("教学顺序重复或超过局内线索上限，未操作")
-        button=vine_ui.lesson_item(page,frame,item)
-        if not button:
-            raise RuntimeError("未核实教学的指定物品、线索图标、价格和余额，未操作")
-        # 确认原位画面稳定，再做独立整页与商品回读，任何其他教学或同名普通商品均不得操作。
-        verify=vision.unchanged(ctx,frame,button)
-        again=vision.scan(verify)
-        if prompt(again)!=item or not button.near(vine_ui.lesson_item(again,verify,item)):
-            raise RuntimeError("教学线索或商品信息发生变化，未操作")
-        vision.unchanged(ctx,verify,button)
+        # 只在尚未登记本次交易时重验相同的指引、按钮、币种和余额。不能靠另一商品补读成功。
+        epoch,sent=ctx.focus_epoch,ctx.delivered
+        for current in vision.samples(ctx,initial=frame,observe_only=True):
+            if epoch!=ctx.focus_epoch or sent!=ctx.delivered or self.pending is not None:
+                raise RuntimeError("教学窗口或操作已变，未再次购买")
+            if current is None or current is not ctx._frame or ctx.frame_epoch!=epoch:
+                continue
+            same=page if current is frame else vision.recognized(current)
+            name_now=prompt(same)
+            if name_now and name_now!=item:
+                raise RuntimeError("教学物品已经变化，未操作")
+            if not name_now:
+                continue
+            try:
+                button=vine_ui.lesson_item(same,current,item)
+                if not button:
+                    continue
+                verify=vision.unchanged(ctx,current,button)
+                again=vision.recognized(verify)
+                if prompt(again)!=item or not button.near(vine_ui.lesson_item(again,verify,item)):
+                    continue
+                vision.unchanged(ctx,verify,button)
+                break
+            except (vine_ui.Moving,vision.FrameChanged,vision.TimedOverlay):
+                continue
+        else:
+            raise RuntimeError("多次未核实教学的指定物品、线索图标、价格和余额，未操作")
         ctx.check()
+        if epoch!=ctx.focus_epoch or sent!=ctx.delivered:
+            raise RuntimeError("教学前台或操作已变，未购买")
         self.pending=item
         ctx.phase="vine_tutorial"
         # 只在本次点击期间向底层提供当前教学和额度，后续普通商店不能继承它。
@@ -118,12 +143,18 @@ class Clues:
         finally:
             ctx._lesson=None
         stable=0
+        epoch=ctx.focus_epoch
         deadline=time.monotonic()+12
-        for _ in range(16):
+        for _ in range(152):
             ctx.check()
             if time.monotonic()>deadline:
                 break
-            fresh=ctx.frame()
+            fresh=vision.observe(ctx)
+            if fresh is None or epoch!=ctx.focus_epoch or ctx.frame_epoch!=epoch:
+                epoch=ctx.focus_epoch
+                stable=0
+                ctx.wait(.08)
+                continue
             current=vision.scan(fresh)
             # 教学遮罩可能晚一帧消失。保留未确认状态，绝不再次发送购买。
             if prompt(current)==item:
@@ -135,6 +166,9 @@ class Clues:
                     stable=0
             if stable>=2:
                 ctx.check()
+                if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set() or fresh is not ctx._frame:
+                    stable=0
+                    continue
                 self.spent+=price
                 self.last=index
                 self.pending=None

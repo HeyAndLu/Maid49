@@ -27,6 +27,10 @@ _DIGITS = re.compile(r"[0-9]{1,8}|[0-9]{1,3}(?:,[0-9]{3}){1,2}")
 _SIZE = re.compile(r"([0-9]{1,2})/([0-9]{1,2})")
 
 
+class ConflictingTable(RuntimeError):
+    """计数、分栏或回合互相冲突。仅未产生输入的观察阶段可丢弃此帧，绝不能拿它选牌。"""
+
+
 class ChangingTable(RuntimeError):
     """读数仍在变化，调用方仅在未发送动作时可以重新取帧。"""
 
@@ -75,10 +79,10 @@ def scores(page):
         if field.confidence<.65:
             raise ChangingTable("等待分数文字清晰")
         if not _DIGITS.fullmatch(amount):
-            raise RuntimeError("牌局分数格式不完整")
+            raise ConflictingTable("牌局分数格式不完整")
         seen[name].add(int(amount.replace(",","")))
     if any(len(values)>1 for values in seen.values()):
-        raise RuntimeError("分数栏的两种读法不一致")
+        raise ConflictingTable("分数栏的两种读法不一致")
     if not all(seen.values()):
         raise ChangingTable("等待我方及对方分数同屏")
     return next(iter(seen["我方"])),next(iter(seen["对方"]))

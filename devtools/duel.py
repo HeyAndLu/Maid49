@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 import vision
-from devtools import combat
+from devtools import combat,feedback
 from devtools.rotation import Rotation
 
 
@@ -114,6 +114,10 @@ def red_f(frame):
         rr=np.hypot(rows-cy,cols-cx)/radius
         patch=mask[y:y+h,x:x+w]
         if patch[rr<.41].mean()>.72 or patch[(rr>.79)&(rr<1.08)].mean()<.12:
+            continue
+        # 贴边的红色特效可能通过轮廓判据，但 31×33 的 F 字形框不完整。
+        # 不把负切片交给 OpenCV，也不拿残缺笔画按键。继续查本帧其他候选和下一帧。
+        if cy<16 or cx<15 or cy+17>area.shape[0] or cx+16>area.shape[1]:
             continue
         tile=area[cy-16:cy+17,cx-15:cx+16]
         gray=cv2.cvtColor(tile,cv2.COLOR_BGR2GRAY)
@@ -283,7 +287,12 @@ class Reader:
             self.miss="计时不动"
             return None
         # 被弹窗盖住时外围目标可能仍在。长按期间也逐帧核对，异常由战斗外层 finally 立即松开。
-        vision.check_timed_panel(frame)
+        try:
+            vision.check_timed_panel(frame)
+        except vision.TimedOverlay:
+            # 轮廓也可能来自短促的战斗特效。即刻停手，外层用新帧辨认暂停、真实弹窗和结算。
+            self.miss="中央遮挡"
+            return None
         if not frame.flags.writeable:
             self.accepted=frame
         health=None
@@ -469,7 +478,9 @@ def sample(ctx):
 
 
 # 只取暂停标题、继续、退出提示以及返回战斗按钮。临时动画不会触发全屏识别。
-PAUSE_AREAS=((48,36,314,144),(88,742,290,866),(716,370,1214,576),(643,587,1262,697))
+PAUSE_AREAS=((48,36,314,144),(88,742,290,937),(716,370,1214,576),(643,587,1262,697))
+# 普通本和周本的离场询问正文不同。片段只唤醒复查，不能授权按下按钮。
+PAUSE_HINTS=("暂停中","返回战斗","是否退出当前战斗","将退出当前历练")
 # 探索快捷键、结算标题和操作条分开判断，提示缺字只在原区域重读。
 RESULT_AREAS=((48,35,310,141),(38,222,384,310),(680,146,1254,325),(694,373,1268,688),
               (957,509,1329,611),(91,740,301,875),(625,899,1328,1030))
@@ -491,10 +502,32 @@ def resume_target(page):
         return "",None
     # 国服 1080p 退出提示左边为返回战斗，右边为退出战斗，两者不能共用坐标或模糊匹配。
     if page.has("战斗暂停中") and page.has("是否退出当前战斗"):
-        return "pause_return",page.only(("返回战斗",),(690,590,892,695))
+        return "pause_return",page.exact(("返回战斗",),(690,590,892,695))
+    if (page.exact(("战斗暂停中",),(828,384,1095,459))
+            and page.exact(("将退出当前历练，是否确认？","将退出当前历练，是否确认?",
+                            "将退出当前历练,是否确认？","将退出当前历练,是否确认?"),(785,486,1135,572))
+            and page.exact(("退出战斗",),(1020,590,1240,695))):
+        # 右侧仅用来核对周本版式。纠错永远只交出左边的返回按钮。
+        return "pause_return",page.exact(("返回战斗",),(690,590,892,695))
     if page.has("暂停中") and not page.has("是否","确认","取消","确定"):
-        return "pause_resume",page.only(("继续",),(115,670,242,925))
+        button=page.exact(("继续",),(115,670,242,925))
+        # 胜场少一行教程百科，「继续」下移约 88 像素。只核标题和继续本身，
+        # 鼠标常停在下一行的退出按钮上。不得拿那一行补字或影响返回。
+        if button and button.y>=866 and not (page.exact(("暂停中",),(90,35,300,155))
+                and 138<=button.x<=202 and 877<=button.y<=916):
+            return "",None
+        return "pause_resume",button
     return "",None
+
+
+def pause_page(frame):
+    """同一场景的识别与临按都取新帧。退出询问需正文、标题、返回战斗同时出现。"""
+    boxes=((65,51,286,136),(827,388,1090,451),(132,785,204,831),(714,615,864,669),
+           (770,500,1140,560),(1040,611,1215,668),(136,876,198,915))
+    quick=vision.fixed_page(frame,boxes)
+    if not quick.has("暂停","继续",*PAUSE_HINTS):
+        return None
+    return quick if resume_target(quick)[1] else vision.sections(frame,PAUSE_AREAS)
 
 
 class PauseRecovery:
@@ -505,6 +538,7 @@ class PauseRecovery:
         self.next_check=self.retry_after=0.
         self.last=""
         self.count=0
+        self.drift=0
 
     def resume(self,ctx,frame,page=None):
         """只对已绑定的一场执行继续。返回是否还在处理暂停，外层据此丢弃旧目标。"""
@@ -514,37 +548,46 @@ class PauseRecovery:
                 return False
             # 真实暂停标题在左上，退出确认标题在中央。动画、受击和短暂丢帧无需整页识别。
             self.next_check=now+.45
-            boxes=((61,46,297,135),(827,388,1090,451),(132,785,204,831),(714,615,864,669),
-                   (770,500,1140,560))
-            quick=vision.fixed_page(frame,boxes)
-            if not quick.has("暂停","继续","返回战斗","是否退出当前战斗"):
+            page=pause_page(frame)
+            if page is None:
                 return False
-            # 标题或按钮被扫光覆盖时只扩大这几个区域，不扫描场景和角色。
-            page=quick if resume_target(quick)[1] else vision.sections(frame,PAUSE_AREAS)
         phase,button=resume_target(page)
+        if not button and page.has(*PAUSE_HINTS):
+            page=vision.sections(frame,PAUSE_AREAS)
+            phase,button=resume_target(page)
         if not button:
             return False
         ctx.check()
-        # 只在同一按钮持续留在页面上时重试，连续三次无响应就保留现场，绝不改点退出。
+        # 同一按钮持续留在页面上时逐次延长等待。返回战斗和继续均不会授权退出战斗。
         if phase==self.last and now<self.retry_after:
             return True
-        if self.count>=3:
-            raise RuntimeError("战斗暂停连续三次未恢复，已保留当前页面")
+        if self.count>=vision.MAX_RETRIES:
+            raise RuntimeError("战斗暂停连续五次未恢复，已保留当前页面")
+        feedback.detail(ctx,"bt_pause")
         from devtools import screen_guard
         previous=ctx.phase
         ctx.phase=phase
         ctx._pause_read=(frame,page)
+        delivered=ctx.delivered
         try:
             ctx.click(button.x,button.y)
-        except screen_guard.CombatChanged:
+        except (screen_guard.CombatChanged,screen_guard.FrameUnclear,vision.TimedOverlay):
             # 继续按钮恰好随切窗关闭，回到战斗循环重新决定，不在原位置补点。
+            ctx.check()
+            if ctx.delivered!=delivered:
+                raise
+            self.drift+=1
+            if not vision.wait_retry(ctx,self.drift):
+                raise RuntimeError("暂停页连续复核仍不稳定，未点击退出战斗") from None
             return True
         finally:
             ctx._pause_read=None
             ctx.phase=previous
         self.count+=1
+        self.drift=0
         self.last=phase
-        self.retry_after=time.monotonic()+1.15
+        # 已经发出的继续先等至少 1.15 秒看回执。第二次仍未生效再多留一秒，绝不改按退出。
+        self.retry_after=time.monotonic()+1.15+self.count-1
         self.next_check=time.monotonic()+.22
         ctx.log("已处理战斗暂停 · "+button.text+"，等待目标重新出现")
         ctx.wait(.16)
@@ -552,6 +595,7 @@ class PauseRecovery:
 
     def active(self,ctx):
         """确认重新见到战斗目标才结束此次纠错，后续独立暂停可再次恢复。"""
+        self.drift=0
         if self.count:
             ctx.log("暂停恢复 · 已重新识别本场目标，继续战斗")
             self.count=0
@@ -568,6 +612,18 @@ def outcome(page):
     if page.world() and not page.has("击败所有敌人","挑战中"):
         return "已回到探索画面，胜利未核实"
     return ""
+
+
+def practice_ready(ctx,frame):
+    """无奖励单场的 Esc 判据。普通本查未完成计数，重案回顾查本场目标、首领和非零时钟。"""
+    from devtools import case_review,gear
+    if (frame is None or ctx.paid or ctx.claim_attempted or vars(ctx).get("_payment")
+            or vars(ctx).get("_reward_opened") or vars(ctx).get("_sent")):
+        return False
+    if vars(ctx).get("task_id")=="case_practice":
+        name=case_review.practice_target(ctx)
+        return bool(name and combat.confirmed(ctx) and case_review.in_battle(frame,name))
+    return gear.combat_ready(frame)
 
 
 def run(ctx, *, boss):
@@ -611,7 +667,15 @@ def _loop(ctx,boss,times,counts,stats,press):
     case=vars(ctx).get("case_entry")
     weekly=bool(case and vars(ctx).get("case_started") and case.name in material_cards.CASES and vars(ctx).get("task_id")=="case_run"
                 and vars(ctx).get("last_dungeon")== (case.name,case.tier) and boss)
+    weekly_name=case.name if weekly else None
+    if vars(ctx).get("task_id")=="case_practice":
+        from devtools import case_review
+        weekly_name=case_review.practice_target(ctx)
+        if not boss or not weekly_name or not combat.confirmed(ctx):
+            raise RuntimeError("未核实本次无奖励周本或简化模式，未接手战斗")
+        weekly=True
     ctx.phase="gear_fight" if outfit else ("hero_fight" if boss else "battle")
+    feedback.detail(ctx,"bt_entry")
     # 进本动画与战斗计时分别限时。每个循环都调用控制器，急停信号不会被等待吞掉。
     cutoff=time.monotonic()+36
     pause=PauseRecovery()
@@ -629,7 +693,7 @@ def _loop(ctx,boss,times,counts,stats,press):
         """首次从选阶页或战斗接入时核实模式一次，经过菜单检查后只识别战斗目标。"""
         if weekly:
             from devtools import case_review
-            return known and case_review.in_battle(image,case.name)
+            return known and case_review.in_battle(image,weekly_name)
         if outfit or material:
             # 单场续接低精力提示时，首次可直接从实战右侧读简化模式，后续战斗沿用本次结果。
             return gear.combat_ready(image) and (known or read(image,(SIMPLE,))==["简化模式"])
@@ -663,6 +727,7 @@ def _loop(ctx,boss,times,counts,stats,press):
         ctx.wait(.065)
     if not reader:
         raise RuntimeError("未读到匹配的限时目标和简化模式，没有发出战斗输入")
+    feedback.detail(ctx,"bt_ready")
     ctx.log("已核对材料本敌人数和倒计时" if material else "已核对行装敌人数和倒计时" if outfit else
             ("已核对首领与倒计时，等待可操作画面" if boss else "已核对十敌目标与倒计时，等待可操作画面"))
     if team:
@@ -748,6 +813,9 @@ def _loop(ctx,boss,times,counts,stats,press):
             plan.hidden()
             if lost is None:
                 lost=now
+                feedback.detail(ctx,"bt_missing")
+            if reason=="中央遮挡":
+                feedback.detail(ctx,"bt_panel")
             # 一次漏帧绝不打断整局。特效后模板失配时只重读目标，绝不重进、再战或奖励操作。
             if frame is not None and now-lost>(.10 if len(times)<=1 else .26) and now>=fallback:
                 fallback=now+.52
@@ -755,7 +823,7 @@ def _loop(ctx,boss,times,counts,stats,press):
                 if pause.resume(ctx,frame):
                     lost=None
                     continue
-                if accepted(frame):
+                if reason!="中央遮挡" and accepted(frame):
                     # 同一张冻结画面即使还能读出文字，也不能借重新标定绕过停手判定。
                     if (reader.digits is not None and
                             cv2.absdiff(detail(frame,CLOCK),reader.digits).mean()<=1.15):
@@ -765,11 +833,12 @@ def _loop(ctx,boss,times,counts,stats,press):
                         # OCR 已在此帧确认了关卡和计时，及时消费这一帧，避免恰好下一帧又丢锚点。
                         rebuilt=reader.see(frame,coordinated=team)
                         if rebuilt is not None and time.monotonic()-captured<age:
+                            feedback.detail(ctx,"bt_back")
                             lost=None
                             ctx._combat=(frame,reader)
                             if dispatch(ctx,plan,rebuilt,time.monotonic(),started,times,counts,press,gap_missing):
                                 gap_missing=0.
-                        continue
+                            continue
             # 特效也会满足旧的右下角方差条件。先查探索动作或领取提示，
             # 短特写期间持续等战斗标志，避免整页核对阻塞恢复后的第一个推荐键。
             if frame is not None and now-lost>.50 and now>=check_at:
@@ -790,7 +859,7 @@ def _loop(ctx,boss,times,counts,stats,press):
                     before_scan=time.monotonic()
                     stats["full"]+=1
                     page=after_fight(frame)
-                    if page.has("暂停中"):
+                    if page.has(*PAUSE_HINTS):
                         # 标题先于按钮出现时等下一帧，不能把暂停当失败或胜利。
                         if pause.resume(ctx,frame,page):
                             lost=None
@@ -813,8 +882,15 @@ def _loop(ctx,boss,times,counts,stats,press):
                                 # 只传递同场两帧已核实的事实，不保存画面，也不能替代领取提示。
                                 ctx._victory_marker=(ctx.last_dungeon,seen_epoch,time.monotonic())
                             ctx.log(result)
-                        elif beacon.prompt(frame,page):
-                            result="已回到探索画面并看到领取奖励交互"
+                        else:
+                            try:
+                                prompt=beacon.prompt(frame,page)
+                            except (beacon.PromptDrift,vision.TimedOverlay):
+                                # 战斗交接帧的 F 文字也可能被光效短暂盖住，继续核对本场，绝不据此按键。
+                                feedback.detail(ctx,"rw_cover")
+                                prompt=None
+                            if prompt:
+                                result="已回到探索画面并看到领取奖励交互"
                     stats["scan"]=max(stats["scan"],time.monotonic()-before_scan)
                     check_at=time.monotonic()+1.2
                     if result:
@@ -831,6 +907,8 @@ def _loop(ctx,boss,times,counts,stats,press):
                     # 过场遮住数字时无需为记日志停手，几秒后才再读。
                     late_clock=now+5
             pause.active(ctx)
+            if lost is not None:
+                feedback.detail(ctx,"bt_back")
             lost=None
             # 丢弃已经过期的决定。提示的优先级独立于普攻冷却，不为补齐间隔积压输入。
             # 看护只复用这一张目标及计时都核实过的帧。下一次截屏自动使它失效。
@@ -845,6 +923,7 @@ def _loop(ctx,boss,times,counts,stats,press):
         ctx.log("暂停输入帧数  "+"，".join(f"{name} {number}" for name,number in missing.items()))
     if not result or not times:
         raise RuntimeError("本局未核实离场状态，不进入领取或下一局")
+    feedback.detail(ctx,"bt_finished")
     return len(times),result
 
 
@@ -871,9 +950,11 @@ def dispatch(ctx,plan,sight,now,started,times,counts,press,gap_missing):
         press.close()
         vars(plan).update(previous)
         ctx._combat=None
+        feedback.detail(ctx,"bt_before")
         ctx.check()
         return False
     if not times:
+        feedback.detail(ctx,"bt_first")
         ctx.log(f"已发出首个战斗动作，距目标确认 {(now-started)*1000:.0f} 毫秒")
     if times and now-times[-1]>=.85:
         ctx.log(f"间隔 {(now-times[-1])*1000:.0f} 毫秒，期间战斗标志缺失峰值 {gap_missing*1000:.0f} 毫秒")

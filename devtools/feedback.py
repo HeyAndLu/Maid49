@@ -31,22 +31,33 @@ _REASONS={
     "none":"无异常","other":"未能确认本次运行结果","local":"本机文件或系统访问失败",
     "manual":"需要本人处理登录、验证或客户端更新","focus":"游戏窗口、焦点或遮挡状态变化",
     "guard":"输入看护或松键状态待核实","cancel":"用户已停止任务","owner":"账号归属未核实",
+    "owner_read":"未能连续读清游戏编号","owner_changed":"本轮账号读数或计划归属不一致",
+    "owner_store":"本机账号记录无法核实",
     "receipt":"回执尚未核实，请勿重复操作","cost":"报价、余额或消费限制未通过",
     "limit":"任务等待或动作次数达到上限","version":"客户端版本或运行权限未核实",
     "exit":"游戏未能正常退出或仍在后台","launch":"游戏启动或开始页未就绪",
     "screen":"当前页面与预期目标不一致","loading":"场景加载或连接未完成",
+    "brew_failed":"营业未达标，已核实本局未扣行程",
 }
 # 按优先级映射常见中文提示。一次只保留一个固定类别，不保存命中的词或其他异常参数。
 _GROUPS=(
+    # 先区分读号、换号和本机记录。红藤的角色编号、资源提示都不能仅因含有“编号”归给账号。
+    ("owner_read",("多次核对仍未读清账号编号","本页账号编号暂未读清")),
+    ("owner_changed",("连续核对时读到不同账号","当前账号与原计划不符","本轮账号已变化","和计划中核对的账号不同")),
+    ("owner_store",("本机账号映射","匿名账号映射","缺少原匿名映射","无法核验本机匿名编号","本机账号槽位已满")),
+    ("screen",("角色编号","发现资源、账号或确认提示","奖励原地复核","未核实本场战后奖励",
+               "宝箱和领取提示均已离开视野","领取处出现其它提示","未看到奖励选项")),
     ("manual",("登录","验证","游戏更新","手动启动","本人")),
-    ("guard",("松键","看护","释放","热键","锁屏","休眠")),
-    ("cancel",("F9","取消任务","已停止任务")),
+    ("guard",("松键","看护","释放","热键","锁屏","休眠","无法注册 F9","F9 已被占用","输入监视","F9 已注销","无法安全确认本次输入状态")),
+    ("cancel",("已按 F9 停止","子桌面 F9","取消任务","已停止任务","已按要求停止")),
+    ("screen",("主菜单纠错","行令切页","行令页","行令中有额外","行令入口","行令一键收取")),
+    ("exit",("前台残留核对不一致","游戏进程仍有活动或窗口","尚未确认旧游戏和引导退出",
+             "确认原进程退出","结束原游戏进程","仍在后台","退出状态","退出前核对","游戏退出")),
     ("focus",("失焦","前台","焦点","遮挡","游戏窗口","切窗","最小化")),
-    ("owner",("账号","匿名","UID","编号")),
+    ("owner",("账号","匿名","UID","游戏编号")),
     ("receipt",("待核对","回执","收据","核账","到账")),
     ("cost",("报价","余额","消费","行程不足","保护","额度","精力不足")),
     ("version",("版本","权限","只读","客户端")),
-    ("exit",("确认原进程退出","结束原游戏进程","仍在后台","退出状态","退出前核对","游戏退出")),
     ("launch",("启动器","游戏停在开始页","游戏启动后","官方入口","重复启动")),
     ("loading",("加载","断线","断开","网络","连接")),
     ("limit",("超时","时限","上限","等待")),
@@ -55,7 +66,116 @@ _GROUPS=(
 _FAULTS=frozenset(("failed","locked","release_warning","release_pending"))
 # 这些代号只属于单轮反馈的中间步骤。它们不作为控制器阶段、任务或任何输入的许可。
 # 等待、准备发送、已发出和实际回执各自有明确的来源，不从按钮文字或按键意图推断成功。
-_REWARD={
+_DETAILS={
+    "mail_header_gap":"收件箱标题或容量尚未读全",
+    "mail_bulk_gap":"领取全部的文字或状态暂时不清楚",
+    "mail_cover":"收件箱有遮挡或画面尚未显示",
+    "mail_subject":"已按左栏位置区分兑换邮件标题",
+    "mail_blocked":"邮箱画面触发操作或身份提示，未发送输入",
+    "mail_ready":"已连续核实邮件批量领取可用",
+    "mail_empty":"已连续核实领取全部置灰或没有附件",
+    "mail_exit_wait":"已发送邮箱返回，正在核实城市或主菜单",
+    "mail_exit_retry":"邮箱返回未确认，重新核实当前页面",
+    **{f"mail_retry_{n}":f"第 {n} 次原地重读邮箱，未重复操作" for n in range(1,6)},
+    **{f"enter_{n}":f"已发送本组第 {n}/5 次进城点击" for n in range(1,6)},
+    "enter_interrupted":"进城组因现场变化提前结束，没有再向原位置补点",
+    "menu_first":"原地重读未通过，首次返回主菜单",
+    "menu_second":"原地重读仍未通过，第二次返回主菜单",
+    "menu_back":"已从确认的当前页发送一次返回",
+    "menu_ready":"已连续确认主菜单，重新尝试当前未完成项",
+    "menu_limit":"两次主菜单纠错仍未完成本项",
+    "pass_recheck":"行令页签未按下，重新核实本页和目标",
+    "pass_cover":"行令临按时出现中央轮廓，本帧作废",
+    "pass_drift":"行令标题、经验、页签或红点未能同时核实",
+    "pass_notice":"行令出现其他操作或资源提示，未继续点击",
+    "pass_switch":"已发送本次行令切页，只核对结果",
+    "pass_ready":"行令已核实目标页签",
+    "pass_head":"行令标题或页签金圈尚未稳定",
+    "pass_rows":"纪事栏目尚未读全，正在补读左栏",
+    "pass_slide":"纪事任务行正在滑入，丢弃过渡画面，重新核实原页",
+    **{f"pass_retry_{n}":f"侦探行令第 {n}/5 次重新取图，不重复操作" for n in range(1,6)},
+    "pass_text":"纪事任务用量描述不完整，重新核实原任务行",
+    "pass_points":"行令本周经验读数不完整或冲突",
+    "pass_collect":"行令一键收取、红点或免费标志尚未同时核实",
+    "pass_sent":"本次行令领取已发出，只等待回执",
+    "pass_receipt":"行令回执尚未稳定，不重复收取",
+    # 只保存阶段，不采集订单、金额、账号或画面。
+    "brew_read":"咖啡 · 重新核对订单与已选材料",
+    "brew_mix":"咖啡 · 第二格是配料，在配料货架重新核实",
+    "brew_orders":"咖啡 · 尚未选料，继续核对当前首单",
+    "brew_pause":"咖啡 · 只暂停重读当前订单，不退出营业",
+    "brew_resume":"咖啡 · 已处理暂停或结束询问，核对原局",
+    "brew_wait":"咖啡 · 停止选料，等原局自然结算",
+    "brew_finish":"咖啡 · 已到原局结算，准备核实报价",
+    # 只保存核号方式与结果枚举。不得把匿名代号、位数、数字、OCR 原文或左下角截图写入反馈。
+    "ac_read":"账号 · 正在核对左下角编号",
+    "ac_layout":"账号 · 前缀或整行字形未读全",
+    "ac_width":"账号 · 末位边界或整行长度尚不明确",
+    "ac_faint":"账号 · 局部文字清晰度不足",
+    "ac_parts":"账号 · 不同区域的读数未能互相印证",
+    "ac_single":"账号 · 只有单帧可用，仍需连续两帧",
+    "ac_move":"账号 · 按下前目标变化，重新定位",
+    "ac_sent":"账号 · 已发送切页操作，等待新页面",
+    "ac_training":"账号 · 已核实历练页，重新读号",
+    "ac_roam":"账号 · 已核实城中漫游，重新读号",
+    "ac_menu":"账号 · 已核实主菜单，重新读号",
+    "ac_city":"账号 · 已核实空闲城市，重新读号",
+    "ac_agenda":"账号 · 已核实其他待办页，重新读号",
+    "ac_transition":"账号 · 尚未看清换页结果，未重复操作",
+    "ac_hold":"账号 · 没有下一处可靠入口，留在当前页补读",
+    "ac_corner":"账号 · 已用独立窄框核对完整编号",
+    "ac_stable":"账号 · 已连续两帧读清，继续核对计划和账本",
+    "ac_conflict":"账号 · 读数或已绑定的账号不一致，未改绑",
+    "ac_data":"账号 · 本机记录无法核实，原数据已保留",
+    "ac_missing":"账号 · 当前步骤未连续读清，未借用历史账号",
+    "ac_limit":"账号 · 本轮补读后仍未确认归属",
+    "ac_temp":"体力 · 已读到数值，未核实归属，仅临时显示",
+    "ac_meter":"体力 · 核号后原读数失效，重新读取历练页",
+    "ac_clock":"体力 · 核号时画面变化，未打开补充页，回历练重新取数",
+    # 只记阶段和发出状态。不记录实际按键、画面、目标名称或原始异常。
+    "bt_entry":"战斗 · 核实本场倒计时、目标和模式",
+    "bt_ready":"战斗 · 准入通过，尚未出手",
+    "bt_before":"战斗 · 临按画面变化，已撤回未发出的动作",
+    "bt_first":"战斗 · 已发出本场首个动作",
+    "bt_missing":"战斗 · 已松手，重新核对本场目标",
+    "bt_panel":"战斗 · 发现中央遮挡，停手检查",
+    "bt_pause":"战斗 · 核实了继续或返回战斗按钮",
+    "bt_back":"战斗 · 已重新读到本场目标",
+    "bt_finished":"战斗 · 已核对本场离场状态",
+    # 只区分牌局的动作、重读原因和恢复结果。不记玩家身份、牌面、原始文字、坐标或截图。
+    "vt_play":"红藤 · 已提交出牌，尚未核实计分",
+    "vt_drop":"红藤 · 已提交弃牌，等待补牌",
+    "vt_score":"红藤 · 等待计分或下一手",
+    "vt_same":"红藤 · 上一手尚未推进，没有再按",
+    "vt_table":"红藤 · 补读牌面、次数和分数",
+    "vt_deal":"红藤 · 选牌前发牌变化，重新计算",
+    "vt_dark":"红藤 · 过场暂时无图，丢弃旧帧",
+    "vt_tail":"红藤 · 教学区还有孤立文字，等待新画面，未代点",
+    "vt_guide":"红藤 · 已点击本页核实过的教学关闭按钮",
+    "vt_glint":"红藤 · 横幅或桌边按钮尚未读全",
+    "vt_switch":"红藤 · 两帧页面不同，重新判断去向",
+    "vt_position":"红藤 · 继续按钮位置有变化，重新定位",
+    "vt_before":"红藤 · 按下前页面变化，本次导航或教学点击未发出",
+    "vt_slow":"红藤 · 计分或换页较慢，降低频率继续观察",
+    "vt_table_ok":"红藤 · 已重新核实可操作的手牌",
+    "vt_win":"红藤 · 已点击小回合胜利页的继续位置",
+    "vt_next":"红藤 · 已点击下一回合",
+    "vt_start":"红藤 · 已点击回合开始页的继续位置",
+    "vt_end":"红藤 · 已转到胜负或结算页，未代领",
+    "vt_prompt":"红藤 · 出现确认或资源提示，未代选",
+    "vt_limit":"红藤 · 已到整局时限，保留本局",
+    # 大厅只写固定阶段名，区分未按下、已点卡、已点挑战和列表实读。不写原始画面文字或账号信息。
+    "vl_read":"红藤 · 重读大厅角色、解锁条件和挑战入口",
+    "vl_focus":"红藤 · 暂停输入，等待绑定的游戏回到前台",
+    "vl_retry":"红藤 · 按下前目标变化，已撤销旧落点",
+    "vl_switch":"红藤 · 已点角色，等待展开",
+    "vl_wait":"红藤 · 切换尚未核实，不再点旧卡",
+    "vl_open":"红藤 · 两帧已核实展开角色",
+    "vl_columns":"红藤 · 邻牌与三关进度一致，待列表核实阿芙",
+    "vl_enter":"红藤 · 已点挑战，等待关卡选择",
+    "vl_list":"红藤 · 列表尚未读全，未重复点挑战",
+    "vl_room":"红藤 · 关卡列表已核实目标角色",
+    "vl_limit":"红藤 · 大厅核实超时，保留当前页",
     "rw_wait":"等待战后宝箱或领奖交互",
     "rw_reuse":"沿用同场刚核实的战后奖励证据",
     "rw_unseen":"未核实战后标记，未继续寻路",
@@ -87,8 +207,14 @@ _REWARD={
     "rw_retry_stop":"不再符合原地重试条件，停止交互",
     "rw_lost":"未找到原标记，停止移动",
     "rw_check":"重新核对原副本和未领奖励",
+    "rw_reprobe":"本场奖励原地复核一轮，未移动或交互",
+    "rw_dark":"本轮未取得清晰画面",
+    "rw_world_wait":"探索快捷栏尚不完整",
+    "rw_conflict":"战后仍有其他交互或确认提示",
+    "rw_cover":"交互栏或中央画面仍在变化",
+    "rw_empty":"已连续确认探索画面，本轮没有可见奖励",
     "rw_blocked":"原场次或重进条件未通过，未重进",
-    "rw_obstructed":"未核实原战后场景，未重进",
+    "rw_obstructed":"未能确认稳定战后场景，未重进",
     "rw_budget":"剩余时间或动作次数不足，未重进",
     "rw_found":"原标记已重新出现，继续定位",
     "rw_return":"返回原关原阶，优先找回原奖励",
@@ -192,6 +318,7 @@ def observe(ctx,frame,page):
                 or history._prefs is not ctx.preferences or ctx.phase not in _AREAS
                 or history._stage!=ctx.phase or ctx.stop.is_set() or not ctx.writable
                 or vars(ctx).get("_watch") is None or vars(ctx).get("_monthly") is not None
+                or vars(ctx).get("_account_pages")
                 or ctx.focus_pending.is_set() or ctx.frame_epoch!=ctx.focus_epoch
                 or ctx._frame is not frame or frame.flags.writeable or frame.shape!=(1080,1920,3)
                 or frame.dtype.name!="uint8" or frame[1035:,:420].any()):
@@ -257,10 +384,15 @@ def _save(row):
 
 
 def reward(ctx,code):
-    """按控制器 ctx 和固定代号 code 暂存奖励进度，无返回值。不截屏、不发输入、不单独写盘。"""
+    """保留原奖励记录入口，按控制器 ctx 和固定代号 code 暂存步骤，无返回值。"""
+    detail(ctx,code)
+
+
+def detail(ctx,code,*,when=None):
+    """记录固定步骤。进城按下传入实际发送时刻，避免把松手和提示刷新时间算入间隔。"""
     try:
         history=vars(ctx).get("run_record")
-        if (history is None or history._ended or type(code) is not str or code not in _REWARD
+        if (history is None or history._ended or type(code) is not str or code not in _DETAILS
                 or not _enabled(history)):
             return
         # 与原阶段共用同一时钟和有上限的队列。轮询期间连续相同的状态只保留开始时刻。
@@ -268,7 +400,8 @@ def reward(ctx,code):
         if steps and steps[-1][1]==code:
             return
         from devtools import run_history
-        elapsed=min(run_history.MAX_SECONDS*1000,max(0,int((time.monotonic()-history._start)*1000)))
+        stamp=time.monotonic() if when is None else when
+        elapsed=min(run_history.MAX_SECONDS*1000,max(0,int((stamp-history._start)*1000)))
         steps.append([elapsed,code])
         history._feedback_count+=1
     except Exception:
@@ -322,6 +455,9 @@ class Report:
     caption:str
     text:str
     pixels:bytes|None
+    # 来自已验证的结构化终态，不靠解析界面文案找失败轮次。仅用于本机选择和默认文件名。
+    problem:bool
+    stamp:str
 
 
 def _validate(row):
@@ -344,7 +480,7 @@ def _validate(row):
                 or not previous<=step[0]<=run_history.MAX_SECONDS*1000
                 or type(step[1]) is not str
                 or (run_history.stage_key(step[1])!=step[1]
-                    and (index==len(row["steps"])-1 or step[1] not in _REWARD))):
+                    and (index==len(row["steps"])-1 or step[1] not in _DETAILS))):
             raise ValueError("反馈步骤不可用")
         previous=step[0]
     image=row["image"]
@@ -376,12 +512,19 @@ def _report(row):
         lines.append(f"  早期有 {row['omitted']} 条阶段变化未保留")
     for index,(tick,key) in enumerate(row["steps"][:-1]):
         # 只计算相邻两条的时间差，包含期间的画面复查与等待，不能当成按键持续时间。
-        name=_REWARD.get(key) or run_history.stage_name(key)
+        name=_DETAILS.get(key) or run_history.stage_name(key)
         interval=row["steps"][index+1][0]-tick
-        suffix=f"（至下一条 {interval/1000:.3f} 秒）" if key in _REWARD else ""
+        suffix=f"（至下一条 {interval/1000:.3f} 秒）" if key in _DETAILS else ""
         lines.append(f"  {tick/1000:.3f} 秒    {name}{suffix}")
     lines.append(f"  {ms/1000:.3f} 秒    {run_history.stage_name(stage)} · {result}")
-    return Report(caption,"\n".join(lines)+"\n",pixels)
+    # 手动停止与 F9 不算故障。即使触发急停，确实存在待核账或松键告警的轮次仍须保留。
+    # 看护拒绝未核实画面（例如旧版红藤）会写 stopped + screen。只收明确异常，旧版未知停止
+    # 可能来自手动取消，留给玩家预览选择。新分类未经审阅不会自动获得快捷导出资格。
+    issue=(row["result"] in _FAULTS and not (row["result"]=="failed" and row["reason"]=="cancel")
+           or row["result"]=="stopped" and row["reason"] in (
+               "focus","guard","version","local","exit","launch","screen","loading","limit","receipt","cost",
+               "owner","owner_read","owner_changed","owner_store"))
+    return Report(caption,"\n".join(lines)+"\n",pixels,issue,datetime.strptime(stamp,_TIME).strftime("%Y%m%d-%H%M%S"))
 
 
 def recent():

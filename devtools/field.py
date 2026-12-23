@@ -76,7 +76,7 @@ def target(page, action, frame=None, *, quota=None, tier=1):
         if page.safe().mail() and not page.has("确认", "取消", "点击空白区域关闭", "是否"):
             if page.local_mail():
                 return vision.Label("邮件",136,67)
-            return page.only(("邮件", "雀鸟邮政", "邮箱", "邮件箱"), (20, 15, 480, 130))
+            return page.only(("邮件", "雀鸟邮政", "邮箱", "邮件箱", "收件箱"), (20, 15, 480, 130))
         return None
     # 弹窗后仍可能读到列表和探索快捷键，不能沿用这些位置。
     if (action in ("menu", "agenda")
@@ -155,20 +155,20 @@ def target(page, action, frame=None, *, quota=None, tier=1):
             return None
         # 分类列表随账号进度上下移位。四字标题在左栏唯一即可定位，副标题和其他栏目不参与。
         title={"supplies":"日常筹备","gear_list":"行装整顿","hero_list":"手法积累"}[action]
-        labels=[t for t in page.labels if 269<=t.x<=458 and 283<=t.y<=817 and t.text==title and t.confidence>=.55]
-        return labels[0] if len(labels)==1 else None
+        return material_cards.section_title(page,title,(269,283,458,817))
     if action in ("roam", "training") and page.safe().only(("待办事项",), (60, 15, 230, 65)):
         # 不同解锁进度下有三至五个页签。只认同一行完整名称，不触碰右侧的“前往”。
         if action == "roam":
             # 页签图标常被识别成“给”。只取固定框的后缀，实际点击文字中心，不跟着图标漂移。
-            if any(t.text.endswith("城中漫游") and 300<t.x<470 and abs(t.y-240)<22 for t in page.labels):
+            if sum(1 for t in page.labels if 300<t.x<470 and abs(t.y-240)<22
+                   and vision.tab_word(t,("城中漫游",)))==1:
                 return vision.Label("城中漫游",400,240)
             return None
         # 图标可能并入文字。按固定页签位置与完整后缀双重核对，两字“历练”得分约 0.64。
         name, positions = "历练", (664,)
         # 漫游页读作“通历练”最低约 0.56。识别完整后缀且处于页签行时只允许切页。
-        found = [t for t in page.labels if t.text.endswith(name) and any(abs(t.x-x)<52 for x in positions)
-                 and abs(t.y-240) < 20 and t.confidence >= .55]
+        found = [t for t in page.labels if vision.tab_word(t,(name,)) and any(abs(t.x-x)<52 for x in positions)
+                 and abs(t.y-240) < 20]
         if len(found) == 1:
             # 忽略页签前面的图标误字，保留读出的位置供两帧检查。
             return vision.Label(name, found[0].x, found[0].y, found[0].confidence)
@@ -203,7 +203,7 @@ def target(page, action, frame=None, *, quota=None, tier=1):
         for t in page.labels:
             if 360 <= t.x <= 1560 and 180 <= t.y <= 920:
                 # 动画亮部穿过「白」字时会漏字或把它读成其他偏旁，只允许标题原处这一个字变化。
-                if 908 <= t.x <= 1012 and 473 <= t.y <= 522 and len(t.text) in (3,4) and t.text.endswith("银之城"):
+                if 908 <= t.x <= 1012 and 473 <= t.y <= 522 and _title_text(t):
                     continue
                 # 1.0.0.33 实测白色标题下有一行细小的 SILVER PALACE，会被读成零散片段。
                 # 只接受标题正下方这条窄行，必须同时有完整的英文按钮，发送前另核对白色标题笔画。
@@ -225,13 +225,56 @@ def target(page, action, frame=None, *, quota=None, tier=1):
     return None
 
 
+def _title_text(label):
+    """对中央原位的国服标题做容错。沿用原先实测缺首字的证据，其余错一字必须超过六十分。"""
+    return bool(len(label.text) in (3,4) and label.text.endswith("银之城") and label.confidence>=.54
+                or vision.page_word(label.text,label.confidence,("白银之城",)))
+
+
+def title_blocked(page):
+    """从本帧局部或完整文字页查找阻断提示。返回真时禁止唤醒，更新与身份验证按原规则直接交还。"""
+    page.check_update()
+    return page.blocking_notice() or page.has(
+        "验证码","验证身份","扫码","登录","密码","同意","协议","确认","取消","更新","充值","支付",
+        "购买","重试","断开","连接失败","选择服务器","维护","修复游戏","是否退出","领取","实名","公告详情")
+
+
+def signed_title(page,frame):
+    """分身中已登录但英文未显示的国服开始页。只核对四个菜单、标题笔画、中央空白与风险提示。"""
+    if frame is None or frame.shape!=(1080,1920,3) or not page.at_start() or title_blocked(page):
+        return False
+    # 国服 1080p 实测。右侧四项横向误差至多 17、纵向至多 13 像素。只识别，不点击该列。
+    for name,y in (("公告",274),("设置",374),("登出",473),("退出",998)):
+        if not any(t.text==name and abs(t.x-1858)<=17 and abs(t.y-y)<=13 and t.confidence>=.54
+                   for t in page.labels):
+            return False
+    # 标题正常约 9300 个近白像素，亮部可能遮掉第一字。中央有其他文字时，不能用背景标题放行。
+    middle=[t for t in page.labels if 360<=t.x<=1560 and 171<=t.y<=920]
+    title=[t for t in middle if 908<=t.x<=1012 and 472<=t.y<=522 and _title_text(t)]
+    if len(title)!=1 or (frame[445:560,750:1170].min(2)>218).sum()<4300:
+        return False
+    return all(t is title[0] or (852<=t.x<=1068 and 551<=t.y<=568 and len(t.text)<=13
+                                 and t.text.isascii()) for t in middle)
+
+
+def title_wake_allowed(ctx,page,frame):
+    """仅限首次预检、原焦点代次和临时授权。按钮在按下前出现就取消唤醒，另取两帧确认。"""
+    if (ctx.task_id!="preflight" or ctx.phase!="enter" or
+            vars(ctx).get("_title_wake")!=ctx.focus_epoch or not page.at_start()):
+        return False
+    if target(page,"enter",frame):
+        from devtools import screen_guard
+        raise screen_guard.TitleChanged("原标题已显示开始按钮，未发送唤醒",button=True)
+    return signed_title(page,frame)
+
+
 def start_words(frame):
     """返回已登录首页单独识别出的英文，其他内容或低分结果均不能用作进入依据。"""
     # 1080p 实测最暗阶段原裁剪缺 K。上下保留字缘，取完整一行，不能仅用 START 或部分单词。
     # 仅当第一次没有读全时，按实机暗帧边框在同一图片上重裁一次，绝不延用前一帧的结果。
     for part in (frame[734:792,736:1185],frame[738:789,729:1190]):
         results, _ = vision.reader().text_recognizer([part])
-        if len(results)==1 and .65 <= results[0][1] <= 1:
+        if len(results)==1 and vision.PAGE_SCORE < results[0][1] <= 1:
             words="".join(unicodedata.normalize("NFKC",results[0][0].upper()).split())
             if words=="CLICKTOSTART":
                 return words
@@ -247,28 +290,60 @@ def _start_ready(ctx):
         if not index and prior and prior[1].at_start():
             frame,page=prior
         else:
-            frame=ctx.frame()
+            # 标题渐隐时沿用本阶段十二次观察的上限。暗场只消耗一次观察，不复用此前的按钮。
+            from devtools import duel
+            frame=duel.sample(ctx)
+            if frame is None:
+                ctx.wait(.12)
+                continue
             page=vision.scan(frame)
         page.check_update()
         if page.has("验证码","扫码","登录","同意","更新","购买","充值","确认","取消","重试","断开","支付","协议"):
             raise RuntimeError("未识别到预期的已登录开始页")
-        if page.at_start() and (current:=target(page,"enter",frame)):
+        if vars(ctx).get("_title_wake") is not None:
+            if title_wake_allowed(ctx,page,frame):
+                return frame,vision.Label("已登录标题",960,763)
+        elif page.at_start() and (current:=target(page,"enter",frame)):
             return frame,current
+        elif "_title_cursor" in vars(ctx) and signed_title(page,frame):
+            from devtools import screen_guard
+            raise screen_guard.TitleChanged("已登录标题的开始字样正在渐变，尚未按下")
         ctx.wait(.12)
+    if "_title_cursor" in vars(ctx) or "_reentry_epoch" in vars(ctx):
+        from devtools import screen_guard
+        raise screen_guard.TitleChanged("开始页字样尚未稳定，未按下")
     raise RuntimeError("未读清已登录首页的开始文字，未点击")
 
 
 def _navigation_ready(ctx,action):
     """目标菜单已经出现就直接用，识别不到时先等，再看下一帧。"""
-    prior=vision.recent(ctx)
+    prior=vision.recent(ctx) if action!="mail_back" else None
     for frame in vision.samples(ctx,attempts=6,initial=prior[0] if prior else None,notify_after=2):
         if frame is None:
             continue
-        page=vision.clear_navigation(vision.recognized(frame))
+        if action=="mail_back":
+            # 长信可能让上次回读过期。用新帧核实收件箱，按下前再看一帧。
+            from devtools import chores,feedback
+            try:
+                page=chores._safe(chores.mail_page(frame,expected=True,ctx=ctx))
+            except vision.TimedOverlay as exc:
+                feedback.detail(ctx,getattr(exc,"code","mail_cover"))
+                continue
+            except vision.ResourcePrompt:
+                feedback.detail(ctx,"mail_blocked")
+                raise
+        else:
+            page=vision.recognized(frame)
+        page=vision.clear_navigation(page)
         current=target(page,action,frame)
         ctx.check()
         if current:
+            if action=="mail_back" and not frame.flags.writeable:
+                ctx._mail_read=(frame,page)
             return frame,current
+    if action=="mail_back":
+        from devtools import menu_recovery
+        raise menu_recovery.Unreadable("多次重读仍未核实收件箱，未按返回")
     raise RuntimeError("未识别到预期的操作入口，重新读取后仍未确认")
 
 
@@ -286,36 +361,57 @@ def step(ctx, action, *, quota=None):
     elif action in vision.NAVIGATION and quota is None:
         frame,second=_navigation_ready(ctx,action)
     else:
-        frame = ctx.frame()
-        first = target(vision.scan(frame), action, frame, quota=quota)
-        if first is None:
-            raise RuntimeError("未识别到预期的操作入口")
-        ctx.wait(.13)
-        frame = ctx.frame()
-        second = target(vision.scan(frame), action, frame, quota=quota)
-        if not first.near(second):
-            raise RuntimeError("两帧目标不一致")
+        # 每次只核对本次动作、档位与额度。任一帧丢字就重建前后帧，不能把不同场景拼成一组。
+        first=None
+        epoch=ctx.focus_epoch
+        for frame in vision.pairs(ctx,pause=.13):
+            if frame is None or epoch!=ctx.focus_epoch or ctx.frame_epoch!=epoch:
+                first=None
+                epoch=ctx.focus_epoch
+                continue
+            page=vision.recognized(frame)
+            page.check_update()
+            try:
+                second=target(page,action,frame,quota=quota)
+            except vision.TimedOverlay:
+                first=None
+                continue
+            ctx.check()
+            if (first and first.near(second) and ctx.focus_epoch==epoch and not ctx.focus_pending.is_set()
+                    and frame is ctx._frame):
+                break
+            first=second
+        else:
+            raise RuntimeError("多次双帧核对仍未确认同一操作入口，未发送动作")
     # 开始页英文在闪烁，复核同一页右侧固定设置标签。其他按钮直接核对落点。
     anchor = vision.Label("设置", 1858, 377) if action == "enter" else second
     if action == "disconnect":
         # 网络提示的确认按钮有扫光，实测暗字约占 9%，位置不随扫光变化。正文和错误码不得改变。
         import cv2
-        recent = ctx.frame()
-        old = frame[700:740, 916:1004].mean(2) < 110
-        new = recent[700:740, 916:1004].mean(2) < 110
-        if (not .045 < old.mean() < .20 or (old != new).mean() > .025
-                or cv2.absdiff(frame[496:560,730:1190], recent[496:560,730:1190]).mean() > 4):
-            raise RuntimeError("断线提示或按钮文字有变化，未操作")
+        old=frame[700:740,916:1004].mean(2)<110
+        def unchanged_notice(recent):
+            """必须仍为同一 80 提示，且正文与确认原位一致。仅容许扫光，绝不重发。"""
+            page=vision.recognized(recent).check_update()
+            new=recent[700:740,916:1004].mean(2)<110
+            return (second.near(target(page,"disconnect")) and .045<new.mean()<.20
+                    and (old!=new).mean()<=.025
+                    and cv2.absdiff(frame[496:560,730:1190],recent[496:560,730:1190]).mean()<=4)
+        vision.require_view(ctx,unchanged_notice,"断线提示与错误码 80")
         anchor = vision.Label("断线错误码", 960, 544)
     if action in ("teleport","hero_travel"):
         # 地图“快速移动”按钮有扫光，核对深色文字及其上方的固定消耗行，不采信底色。
         before = frame[973:1007, 1571:1682].mean(2) < 110
-        after = ctx.frame()[973:1007, 1571:1682].mean(2) < 110
-        if not .03 < before.mean() < .5 or (before != after).mean() > .05:
-            raise RuntimeError("快速移动文字发生变化")
+        # 只等同一按钮的字形恢复，传送本身在这几次读取期间尚未发送。
+        def unchanged_move(fresh):
+            """对传送键的同名文字、原位置和整行轮廓复核，不在这里点击。"""
+            after=fresh[973:1007,1571:1682].mean(2)<110
+            return (.03<after.mean()<.5 and (before!=after).mean()<=.05 and
+                    second.near(target(vision.recognized(fresh),action,fresh,quota=quota)))
+        vision.require_view(ctx,unchanged_move,"快速移动文字")
         anchor = vision.Label("消耗精力", 1626, 924)
     # 普通菜单的落点检查已集中在发送前，避免更换原帧造成相同页面重复 OCR。
-    verified = frame if action in vision.NAVIGATION else vision.unchanged(ctx, frame, anchor)
+    verified=(frame if action in vision.NAVIGATION else
+              vision.unchanged(ctx,frame,anchor,progressive=action not in ("enter","disconnect","teleport","hero_travel")))
     if action in ("vine_skip","vine_leave_offer","vine_lesson_seal","vine_lesson_lager","vine_lesson_crown","vine_lesson_moon"):
         # 首局教学仅处理当局产生的线索，必须在落点检查的新帧中再次核对完整教学与数字。
         final=target(vision.scan(verified),action,verified)
@@ -349,7 +445,13 @@ def step(ctx, action, *, quota=None):
     if action in ("coffee_info_back","coffee_back","vine_room_back","vine_lobby_back"):
         ctx.key("esc",.065)
         return
-    if action in ("menu", "todo", "back", "book_close", "agenda_back", "daily_back", "mail_back","hub_back","affairs_back","affairs_map_back"):
+    if action=="mail_back":
+        try:
+            ctx.key("esc",.075)
+        finally:
+            ctx._mail_read=None
+        return
+    if action in ("menu", "todo", "back", "book_close", "agenda_back", "daily_back","hub_back","affairs_back","affairs_map_back"):
         ctx.key("f2" if action == "todo" else "esc", .075)
         return
     if action == "training":

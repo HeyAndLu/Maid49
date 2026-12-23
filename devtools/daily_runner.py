@@ -1,7 +1,7 @@
 """日常计划的单窗口编排。先做任务，再领取免费项目，最后核实足迹五档。"""
 import time
 
-from devtools import chores,city,energy_clock,footprints,repeat,sequence
+from devtools import chores,city,energy_clock,footprints,receipts,repeat,sequence
 from devtools.daily_plan import COST,Plan
 
 
@@ -43,7 +43,21 @@ def run(ctx,plan):
     ctx.phase="training"
     repeat.open_training(ctx)
     ctx.phase="energy_meter"
-    before=repeat.balance(ctx)
+    try:
+        before=repeat.balance(ctx,opening=True)
+    except energy_clock.ReadBalanceAgain:
+        # 只重取第一笔仍未写账的体力，不重跑计划、活跃查询或任何领取。第二次必须在当前页核实同号。
+        from devtools import feedback
+        ctx.check()
+        if energy_clock.day(int(time.time()))!=started:
+            raise RuntimeError("核对体力期间游戏日已变化，未执行旧计划")
+        ctx.ledger.require_clear(receipts.preflight_topics("daily_plan",plan))
+        feedback.detail(ctx,"ac_meter")
+        ctx.log("账号已核实，回到历练重新读取体力")
+        ctx.phase="training"
+        repeat.open_training(ctx)
+        ctx.phase="energy_meter"
+        before=repeat.balance(ctx)
     ctx.check()
     count,after=0,before
     publish("phase",2)
@@ -128,6 +142,10 @@ def _free(ctx,plan,started,initial,result,publish,*,held=0):
         result.append(message)
         ctx.log(message)
         ctx.check()
+        if (failed:=vars(ctx).get("_coffee_failed_closed")) is not None:
+            from devtools import run_history
+            run_history.mark_skipped(ctx)
+            publish("coffee_unmet",(failed.owner,failed.level))
         if energy_clock.day(int(time.time()))!=started:
             raise RuntimeError("营业期间跨过凌晨四点，未追加其他任务")
         # 回到漫游页复核活跃及五档奖励，读数不增加也不再进入咖啡。

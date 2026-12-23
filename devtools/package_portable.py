@@ -30,6 +30,13 @@ EXTERNAL={"PIL","cv2","numpy","mss","rapidocr_onnxruntime","onnxruntime","win32a
 SOURCES={path.relative_to(SRC).with_suffix("").as_posix().replace("/",".").removesuffix(".__init__"):path
          for folder in (SRC,SRC/"devtools",SRC/"engine") for path in folder.glob("*.py")}
 EXE=rt.DEST/"49号女仆.exe"
+# 图标由下方固定画板生成。核对摘要，主程序、查看器和头像共用相同数据。
+ICON="assets/maid49.ico"
+ICON_SHA="e6aeb4a1511904f1c9ac62805398ecc0170154b468244d55e844f6e558926795"
+# 分身只引入以下固定源码，不能把本地核查、框架样例或额外命令行程序带入候选。
+DESK_SOURCE=("Afu.cs","Channel.cs","Login.cs","Program.cs","Surface.cs","Version.cs","Viewer.cs","Windows.cs","app.manifest")
+DESK_EXE="桌面分身.exe"
+DESK_HASH="程序/分身校验.txt"
 # 归档和外置验收清单使用同一版本前缀。验收清单只供构建者复核，不放入玩家包。
 ARCHIVE=rt.BASE/version_info.PLAYER
 RECEIPT=rt.EVIDENCE/(rt.NAME+"-清单.json")
@@ -145,6 +152,31 @@ def program():
     return dict(sorted(output.items()))
 
 
+def release_icon():
+    """按 256 单位画板生成各档 Windows 图标。字形由折线和圆弧组成，不依赖字体或外部素材。"""
+    from PIL import Image, ImageDraw
+    # 整数倍绘制，最后一次缩放完成抗锯齿。底色、蝴蝶结与界面配色一致。
+    art=Image.new("RGBA",(1024,1024))
+    pen=ImageDraw.Draw(art)
+    def points(*xy):
+        return tuple(4*v for v in xy)
+    pen.rounded_rectangle(points(4,4,251,251),radius=216,fill="#291C29")
+    pen.rounded_rectangle(points(13,13,242,242),radius=176,outline="#E5B982",width=14)
+    ivory="#FFF2D9"
+    pen.polygon(points(80,36,124,49,124,61,80,73),fill="#DF5268")
+    pen.polygon(points(176,36,132,49,132,61,176,73),fill="#DF5268")
+    pen.ellipse(points(116,43,140,67),fill="#FFD292")
+    pen.polygon(points(75,87,100,87,62,151,87,151,87,128,109,128,109,151,
+                       122,151,122,171,109,171,109,197,87,197,87,171,37,171,37,153),fill=ivory)
+    pen.rectangle(points(194,126,216,149),fill=ivory)
+    pen.arc(points(112,100,216,198),0,90,fill=ivory,width=88)
+    pen.ellipse(points(131,85,216,166),outline=ivory,width=86)
+    out=BytesIO()
+    art.save(out,format="ICO",bitmap_format="bmp",
+             sizes=[(side,side) for side in (16,20,24,32,40,48,64,96,128,256)])
+    return out.getvalue()
+
+
 def package_sources():
     """编译无源码模块，打包声明和使用说明，不封装程序源码。"""
     import importlib.util
@@ -155,6 +187,10 @@ def package_sources():
         yield "程序/"+name+"c",bytes(_code_to_hash_pyc(code,importlib.util.source_hash(data),checked=False))
     for paper in PAPERS:
         yield "程序/"+paper,rt.secure_bytes(SRC/paper,SRC)
+    raw=release_icon()
+    if digest(raw)!=ICON_SHA:
+        raise ValueError("生成的 49 图标不符合本版摘要，请检查 Pillow 版本和构建目录")
+    yield "程序/"+ICON,raw
     yield "使用说明.md",rt.secure_bytes(SRC/"使用说明.md",SRC)
 
 
@@ -172,13 +208,52 @@ def launcher():
     # 禁用 csc.rsp，显式引用启动子进程和显示中文提示所需的系统程序集。
     args=[str(compiler),"/noconfig","/nologo","/codepage:65001","/utf8output","/target:winexe","/platform:x64",
           "/reference:System.Core.dll","/optimize+","/reference:System.dll","/reference:System.Windows.Forms.dll",
-          "/out:"+str(EXE),str(SRC/"Launcher.cs")]
+          "/win32icon:"+str(rt.DEST/"程序"/ICON),"/out:"+str(EXE),str(SRC/"Launcher.cs")]
     # 隐藏窗口也必须拿到编译诊断，不能只留下退出码。失败时不继续压缩或生成清单。
     result=subprocess.run(args,cwd=rt.DEST,capture_output=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         detail=(result.stdout+result.stderr).decode("utf-8","replace").strip()
         raise RuntimeError(f"启动器编译未通过，返回 {result.returncode}，{detail[:1200]}")
     return digest(rt.secure_bytes(EXE,rt.DEST))
+
+
+def viewer(hashes):
+    """使用同一批两个真实入口的 SHA-256 编译控制器，将配套校验值加入原构建清单。"""
+    entry,python=hashes[EXE.name],hashes["运行环境/pythonw.exe"]
+    if not valid_digest(entry) or not valid_digest(python):
+        raise ValueError("分身入口缺少有效摘要")
+    compiler=Path(os.environ["SystemRoot"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
+    output=rt.DEST/DESK_EXE
+    known=SRC/"分身"
+    if (not compiler.is_file() or output.exists() or output.resolve()!=output or
+            {p.name for p in known.iterdir()}!=set(DESK_SOURCE)):
+        raise ValueError("分身构建器、源码白名单或目标目录异常")
+    locked={name:digest(rt.secure_bytes(known/name,SRC)) for name in DESK_SOURCE}
+    # 独立构建证据放在外置核查目录，两个十六进制常量不接受其他代码或路径。
+    pins=rt.EVIDENCE/"BundlePins.cs"
+    text=("// 本批构建读取实际入口及解释器，固定同包投递的文件身份。\n"
+          "namespace LocalDesk { internal static class BundlePins {\n"
+          f'    internal const string Launcher = "{entry}";\n'
+          f'    internal const string Python = "{python}";\n'
+          "} }\n")
+    rt.create(pins,text.encode("utf-8"))
+    refs=("System","System.Core","System.Drawing","System.Windows.Forms","System.Security","System.ServiceProcess",
+          "Microsoft.CSharp")
+    args=[str(compiler),"/noconfig","/nologo","/codepage:65001","/utf8output","/target:winexe","/platform:x64",
+          "/optimize+","/warnaserror+","/win32manifest:"+str(known/"app.manifest"),
+          "/win32icon:"+str(rt.DEST/"程序"/ICON),
+          *("/reference:"+name+".dll" for name in refs),"/out:"+str(output),str(pins),
+          *(str(known/name) for name in DESK_SOURCE if name.endswith(".cs"))]
+    result=subprocess.run(args,cwd=rt.DEST,capture_output=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError("分身控制器编译失败 "+(result.stdout+result.stderr).decode("utf-8","replace")[:1600])
+    if (any(digest(rt.secure_bytes(known/name,SRC))!=expected for name,expected in locked.items())
+            or rt.secure_bytes(pins,rt.EVIDENCE)!=text.encode("utf-8")):
+        raise ValueError("分身源码在编译期间发生变化")
+    hashes[DESK_EXE]=digest(rt.secure_bytes(output,rt.DEST))
+    manifest=(entry+"\n"+python+"\n"+hashes[DESK_EXE]+"\n").encode("ascii")
+    rt.create(rt.DEST/DESK_HASH,manifest)
+    hashes[DESK_HASH]=digest(manifest)
 
 
 def verify_tree(expected):
@@ -265,7 +340,7 @@ def main():
     if opts.live_build!=opts.assemble:
         parser.error("构建需要同时指定 --assemble --live-build")
     files=list(package_sources())
-    tree_folders([EXE.name,"运行环境",*(name for name,_ in files)])
+    tree_folders([EXE.name,DESK_EXE,DESK_HASH,"运行环境",*(name for name,_ in files)])
     if opts.assemble and (rt.DEST.exists() or ARCHIVE.exists() or RECEIPT.exists()):
         raise FileExistsError("已存在此构建，请保留原件")
     hashes={"运行环境/"+name:h for name,h in rt.assemble(verify_only=not opts.assemble).items()}
@@ -277,6 +352,7 @@ def main():
             rt.create(rt.DEST/name,data)
         verify_tree(hashes)
         hashes[EXE.name]=launcher()
+        viewer(hashes)
         verify_tree(hashes)
         archive(hashes)
 

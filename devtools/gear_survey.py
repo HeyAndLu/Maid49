@@ -17,6 +17,31 @@ class Navigation:
         self.phase="gear_survey"
 
     @property
+    def task_id(self):
+        """入口识别需要分辨轮查，不继承正式任务的传送或重打权限。"""
+        return self._source.task_id
+
+    @property
+    def focus_epoch(self):
+        """读取本次实际前台代次，不缓存切窗前的结果。"""
+        return self._source.focus_epoch
+
+    @property
+    def frame_epoch(self):
+        """读取最近一帧的前台代次。"""
+        return self._source.frame_epoch
+
+    @property
+    def focus_pending(self):
+        """沿用控制器切窗通知，只核对状态。"""
+        return self._source.focus_pending
+
+    @property
+    def delivered(self):
+        """用实际发送数区分未按下与已经打开地图的操作。"""
+        return self._source.delivered
+
+    @property
     def phase(self):
         """返回当前步骤，供限制输入和排错使用。"""
         return self._source.phase
@@ -25,6 +50,21 @@ class Navigation:
     def phase(self,value):
         """将当前步骤同步给控制器，以便中止时指出停在哪一页。"""
         self._source.phase=value
+
+    @property
+    def _frame(self):
+        """双帧复核只比较源控制器最新画面的身份，不能缓存或替换它。"""
+        return self._source._frame
+
+    def _fresh_frame(self,*,observe_only):
+        """供同一地图的只读补帧使用，不给轮查增加教学处理或额外输入。"""
+        if observe_only is not True:
+            raise RuntimeError("行装地图复查只接受观察请求")
+        self.check()
+        frame=self._source._fresh_frame(observe_only=True)
+        if frame.shape!=(1080,1920,3):
+            raise RuntimeError("行装轮查需要 1920×1080 的游戏画面")
+        return frame
 
     def frame(self):
         """沿用控制器的原始帧，不主动聚焦或切换窗口。轮查仅按 1080p 实测布局处理。"""
@@ -53,13 +93,16 @@ class Navigation:
         source=self._source
         old_nav=vars(source).get("_local_nav")
         old_cards=vars(source).get("_gear_read")
+        old_card=vars(source).get("_gear_card")
         try:
             source._local_nav=vars(self).get("_local_nav")
             source._gear_read=vars(self).get("_gear_read")
+            source._gear_card=vars(self).get("_gear_card")
             source.click(x,y)
         finally:
             source._local_nav=old_nav
             source._gear_read=old_cards
+            source._gear_card=old_card
         # 每次打开地图后立即撤销卡片权限，直到按名称确认已返回列表。
         if self.phase=="gear_catalog":
             self.phase="gear_detail"
@@ -83,23 +126,31 @@ class Navigation:
 
 def _confirm(ctx,state):
     """单独复查同名标题、按钮与中央提示，返回稳定的当前帧。只查路线，不能用于核价。"""
-    ctx.check()
-    frame=ctx.frame()
-    # 1080p 实机的地图标题、前往与追踪、快速移动、中心弹窗。轮查八本不用逐张读地图地名。
-    vision.check_timed_panel(frame)
-    page=vision.sections(frame,((1358,20,1768,144),(1328,886,1884,1044),(595,362,1325,732))).safe()
-    current=gear.map_state(page,state.name,frame)
-    if (not current or current.ready!=state.ready or page.has("对话","点击空白","退出","暂停中")
-            or current.ready and not state.button.near(current.button)):
-        raise RuntimeError(state.name+"地图复查不一致，未返回或传送")
-    # 返回前再查标题、按钮与居中弹窗，禁止拿变化前的画面发键。
-    fresh=ctx.frame()
-    vision.check_timed_panel(fresh)
-    for l,t,r,b in ((1383,27,1606,103),(1410,893,1840,1024),(646,433,1280,701)):
-        if cv2.absdiff(frame[t:b,l:r],fresh[t:b,l:r]).mean()>14:
-            raise RuntimeError(state.name+"地图刚刚发生变化，未返回")
-    ctx.check()
-    return fresh
+    # 只在原图的标题、按钮和中央提示区连续一致后返回。空白帧会打断计数，不能切到其他关卡。
+    before=None
+    epoch=ctx.focus_epoch
+    regions=((1383,27,1606,103),(1410,893,1840,1024),(646,433,1280,701))
+    for frame in vision.pairs(ctx):
+        if not vision.clear_frame(frame) or epoch!=ctx.focus_epoch or epoch!=ctx.frame_epoch:
+            epoch=ctx.focus_epoch
+            before=None
+            continue
+        page=vision.sections(frame,((1358,20,1768,144),(1328,886,1884,1044),(595,362,1325,732))).safe()
+        current=gear.map_state(page,state.name,frame)
+        if page.has("对话","点击空白","退出","暂停中") or current and current.ready!=state.ready:
+            raise RuntimeError(state.name+"地图出现其他操作或条件变化，未返回")
+        if not current or current.ready and not state.button.near(current.button):
+            before=None
+            continue
+        if before is not None and all(cv2.absdiff(before[t:b,l:r],frame[t:b,l:r]).mean()<=14
+                                      for l,t,r,b in regions):
+            ctx.check()
+            if epoch==ctx.focus_epoch and not ctx.focus_pending.is_set():
+                return frame
+            before=None
+            continue
+        before=frame
+    raise RuntimeError(state.name+"地图多次双帧核对仍未核实原按钮与标题，未返回或传送")
 
 
 def _back(ctx):
@@ -107,8 +158,9 @@ def _back(ctx):
     from devtools import screen_guard
     ctx.phase="gear_back"
     # 1080p 地图的右侧标题、下方导航键及中央弹窗。复用本帧读数，避免重复全屏识字超过按键有效期。
-    for attempt in range(5):
-        frame=ctx.frame()
+    for frame in vision.samples(ctx,notify_after=2):
+        if frame is None:
+            continue
         page=vision.sections(frame,((1358,20,1768,144),(1328,886,1884,1044),(692,421,1234,699))).safe()
         if gear.current_map(page,frame):
             ctx._source._gear_read=(frame,page)
@@ -118,8 +170,6 @@ def _back(ctx):
             except screen_guard.NavChanged:
                 # 仅在尚未按下时重取画面，一旦 Esc 成功发送就转为等待列表。
                 pass
-        if attempt<4:
-            ctx.wait(.12)
     else:
         raise RuntimeError("当前行装详情未稳定，未发送返回键")
     def returned(page):

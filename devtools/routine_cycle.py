@@ -30,11 +30,14 @@ class Outcome:
     skipped:tuple[str,...]=()
     # 不可达的免费菜单只影响执行结果，不能写成待消耗的副本余项。
     missed_free:tuple[str,...]=()
+    # 本轮真实未达标且已退回列表的营业关号。不算作待刷副本，也不计入免费项目。
+    coffee_unmet:int|None=None
 
     @property
     def complete(self):
         """返回计划内固定份数、周本和漫游五档是否都已完成。未满分不代表可以重做收费项目。"""
-        return not self.skipped and not self.missed_free and self.remaining_plan is None and self.activity_complete
+        return (not self.skipped and not self.missed_free and self.coffee_unmet is None
+                and self.remaining_plan is None and self.activity_complete)
 
 
 def _guard(stop,today):
@@ -112,12 +115,13 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
             settings=replace(settings,required_profile=None)
 
     # 所有段共用同一停机信号。周本的独立账目加入预检，避免在普通副本前擅自切换到待办页。
-    kinds=receipts.topics("daily_plan",plan)+(("case_run",) if plan.cases else ())
+    kinds=receipts.preflight_topics("daily_plan",plan)+(("case_run",) if plan.cases else ())
     if account is not None:
         _clear(account,kinds)
     reading=None
     result=None
     meter=None
+    coffee_unmet=None
     preview_checked=False
     # 普通计划由正式执行器完成一次预检。仅周本需先取得独立窗口，回到日常后仍复核新画面。
     game=bound_game
@@ -125,7 +129,14 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
 
     def receive(kind,value):
         """收集各段的同号读数和唯一的日常结论。kind、value 为原事件，内部结果不进入界面消息队列。"""
-        nonlocal account,reading,result,meter,preview_checked,game,checked_window
+        nonlocal account,reading,result,meter,preview_checked,game,checked_window,coffee_unmet
+        if kind=="coffee_unmet":
+            if (plan.travel not in ("boost","drain") or coffee_unmet is not None or not checked_window
+                    or not account or type(value) is not tuple or len(value)!=2 or value[0]!=account
+                    or type(value[1]) is not int or not 1<=value[1]<=7):
+                raise RuntimeError("营业未达标的回执与本号计划不一致，未追加开局")
+            coffee_unmet=value[1]
+            return
         if kind=="daily_window":
             # 本轮只接收一次正式预检结果，要求原进程原窗口，不能靠日志文字或另一个同名窗口补齐。
             _guard(stop,today)
@@ -230,7 +241,8 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     if remaining is not None:
         lines.append(f"剩余安排需要体力达到 {target} 点，继续前须再次核实账号和余额")
     elif achieved:
-        lines.append("其余安排已完成，漫游五档已核实" if skipped or missed_free else "今日安排已完成，漫游五档已核实")
+        lines.append("其余安排已完成，漫游五档已核实" if skipped or missed_free or coffee_unmet else "今日安排已完成，漫游五档已核实")
     else:
         lines.append("本轮已结束，活跃尚未达标，不重复使用资源")
-    return Outcome(game,account,today,reading,remaining,target,count,weekly_count,achieved,"\n".join(lines),skipped,missed_free)
+    return Outcome(game,account,today,reading,remaining,target,count,weekly_count,achieved,"\n".join(lines),
+                   skipped,missed_free,coffee_unmet)

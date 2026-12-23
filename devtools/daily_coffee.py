@@ -146,7 +146,7 @@ def _quote(ctx,run,level,*,balance=None):
 
 
 def _round(ctx,run,level):
-    """用 ctx 执行 run 的指定一局。只有实付回执和返回原关列表均确认后才推进场次，无返回值。"""
+    """实付且回到原关返回真。明确未达标、未扣点且已回列表返回假。其他未明结果不推进场次。"""
     shot=_quote(ctx,run,level)
     amount,balance=shot.quote
     if balance<amount or amount>run.budget-run.spent:
@@ -169,6 +169,14 @@ def _round(ctx,run,level):
         raise RuntimeError("咖啡开局与本轮占额不符，保留记录，未重试")
     ctx.phase="coffee_play"
     ctx.log(barista._play(ctx,mode,False))
+    if (vars(ctx).get("_coffee_failed_closed") is token and active(ctx)
+            and ctx.coffee_ticket is None and ctx._payment is None and vars(ctx).get("_coffee_delivered") is None
+            and token not in ctx.ledger.pending() and token.owner==run.owner and _record(run)==run.prior):
+        # 失败页已结清并回读原列表。本轮不再开局，保留持久占额防止补刷，实际用量只算之前的成功局。
+        ctx.check()
+        ctx.ledger.require_clear(("coffee",))
+        run.shot=run.epoch=run.ticket=None
+        return False
     if ctx.coffee_ticket is not None or vars(ctx).get("_coffee_delivered") is not token:
         raise RuntimeError("本局未确认领取，停止后续营业")
     # 单看得星无法区分本局和复打前的旧星数。必须匹配本笔结清凭据和两帧余额，且安全返回列表。
@@ -185,6 +193,7 @@ def _round(ctx,run,level):
     run.settled+=1
     run.shot=run.epoch=run.ticket=None
     ctx.log(f"咖啡第 {level} 关已核账 · 本轮已用 {run.spent}/{run.budget} 点行程")
+    return True
 
 
 def _visit(ctx,run):
@@ -192,7 +201,8 @@ def _visit(ctx,run):
     # 从城中漫游顶层退出，复用日常键位和弹窗校验。不能从任意活动、已开局或领取页接手。
     view=chores._start_view(ctx,"daily")
     if not view.page.daily():
-        raise RuntimeError("未确认城中漫游顶层，未转入咖啡")
+        # 顶层标题可能先于任务行出现。只等当前漫游页完整，不能借此另点待办或打开营业。
+        view=chores._until(ctx,lambda page:page.daily(),"转入咖啡前的漫游顶层")
     chores._navigate(ctx,view,"daily_back")
     chores._until(ctx,lambda p:p.main_menu() or p.world(),"退出待办事项")
     menu,_=activities.prepare(ctx,"coffee")
@@ -217,7 +227,8 @@ def _visit(ctx,run):
         ctx.check()
         if run.day!=energy_clock.day(int(time.time())):
             return f"已换日，停止后续营业，本轮已核账 {run.spent} 点行程"
-        _round(ctx,run,level)
+        if not _round(ctx,run,level):
+            return f"咖啡第 {level} 关未达标，本局未扣点，不重打或转刷。本轮实用 {run.spent} 点，返回核对活跃"
     if run.mode=="boost":
         # 只有两个回执完整时才允许另一次明确选择清空行程。中途停止不放行补扣或自动切换。
         _write(run,(run.day.isoformat(),"boost_done",run.prior[2],run.spent))
@@ -260,7 +271,7 @@ def run(ctx,mode,day):
     ctx._daily_coffee=state
     try:
         result=_visit(ctx,state)
-        # 只有业务正常返回才离开营业列表。失败、未知对话框、F9 和待核对都停留原处。
+        # 只有正常完成、无需开局或明确失败且已退回原列表才可以离店。未知弹窗、F9 和待核对保留原处。
         ctx.check()
         if not active(ctx) or vars(ctx).get("coffee_ticket") is not None:
             raise RuntimeError("咖啡归属或收据尚未确认，未退出当前画面")

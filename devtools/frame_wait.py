@@ -12,17 +12,20 @@ def read(ctx):
     return page.safe()
 
 
-def wait_for(ctx, match, description, attempts=8):
-    """在控制器 ctx 上最多观察 attempts 帧。返回首个满足 match 的页面，超时按 description 报错。"""
+def wait_for(ctx, match, description, attempts=8,*,missing=RuntimeError):
+    """最多观察 attempts 帧。只有明确的未完成导航可以指定 missing，回执和结算超时不触发重进。"""
     # 普通切页默认八帧。首帧提前至 100 毫秒，剩余次数均分省下的 350 毫秒，保留原转场等待总量。
     later=.45+.35/(attempts-1) if attempts>1 else .45
     for index in range(attempts):
-        ctx.wait(.10 if index==0 and attempts>1 else later)
+        if missing is not RuntimeError and index>=attempts-vision.MAX_RETRIES:
+            vision.wait_retry(ctx,index-attempts+vision.MAX_RETRIES+1)
+        else:
+            ctx.wait(.10 if index==0 and attempts>1 else later)
         # 黑帧只消耗当前观察机会。急停、失焦和其他识别错误直接向上传递，等待期间不重发动作。
         try:
             page = read(ctx)
         except RuntimeError as exc:
-            if not vision.dark_frame(exc):
+            if not vision.dark_frame(exc) and not isinstance(exc,vision.TimedOverlay):
                 raise
             ctx.check()
             continue
@@ -30,4 +33,4 @@ def wait_for(ctx, match, description, attempts=8):
         ctx.check()
         if ctx.frame_epoch==ctx.focus_epoch and match(page):
             return page
-    raise RuntimeError("未确认" + description + "，停止在当前画面")
+    raise missing("未确认" + description + "，停止在当前画面")

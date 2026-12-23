@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 import vision
-from . import bonus_rules, build, catalog, growth, vine_ui, shop_budget
+from . import bonus_rules, build, catalog, gambit_rules, growth, vine_ui, shop_budget
 
 
 # 保持既有导入名。每一屏最多两件，只有已复核余额差与货架变化才算下一屏。
@@ -19,6 +19,44 @@ PER_VISIT=shop_budget.PER_SHELF
 
 class Mismatch(RuntimeError):
     """记录不是当前游戏中的同一手或同一家店，只能跳过后续购买。与失焦、急停、弹窗分开处理。"""
+
+
+def same_store(frame,store):
+    """按已核实的本局货架快照复读钱包、持有数、原商品或换货价，不能从按钮形状推定交易相同。"""
+    shelf,item,price,pictures=store
+    page=vision.scan(frame)
+    if page.check_update().blocking_notice() or page.has("确认","取消","是否","行程不足","重新登录"):
+        raise vision.ResourcePrompt("桌边服务出现其他操作或账号提示，未继续交易")
+    try:
+        page=vine_ui.shop_labels(page,frame)
+    except vine_ui.Moving:
+        return False
+    if vine_ui.shop_transition(page):
+        return False
+    vine_ui.shop_content(page).safe()
+    now=read(page,frame,slots=(item.slot,) if item else ())
+    if not now or (now.money,now.count,now.capacity)!=(shelf.money,shelf.count,shelf.capacity):
+        return False
+    if any(d>18 for d in _differences(pictures,_pictures(frame))):
+        return False
+    return now.stock==(item,) if item else change_price(page,frame,now.money)==price
+
+
+def _confirm_pair(ctx,read,reason):
+    """在原前台按组重读，两帧须连续满足同一个只读条件。未核实则抛出 Mismatch，不重放输入。"""
+    from . import table_fields
+    epoch=ctx.focus_epoch
+    def matches(frame):
+        """仅原前台的同一店或同一手可以核实，临时漏字时整组作废。"""
+        if ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch:
+            raise Mismatch(reason)
+        try:
+            valid=read(frame)
+        except (table_fields.ChangingTable,table_fields.ConflictingTable,vine_ui.Moving):
+            valid=False
+        return True if valid else None
+    if not vision.steady_value(ctx,matches):
+        raise Mismatch(reason)
 
 
 @dataclass(frozen=True)
@@ -132,7 +170,7 @@ class HandRecord:
         page=vision.scan(frame)
         # 用户重新接手时有可能已经来到下一家店。四格价签不是手牌，也不应让普通出牌误停。
         # 和主循环一样仅排除原位货架文字，发现其他收费或确认项仍然中止。
-        if page.has("桌边服务"):
+        if vine_ui.shop_heading(page):
             _check_resources(page)
             page=vine_ui.shop_labels(page,frame)
             if not vine_ui.shop_transition(page):
@@ -142,6 +180,7 @@ class HandRecord:
         count=sum(o.is_knower for o in self.items)
         holder=hand_holder(page,count)
         if (not holder or not page.vine() or vine.status(page)!=self.turn
+                or self.chapter in gambit_rules.DECKS and holder.text!=f"知情者{count}/{gambit_rules.DECKS[self.chapter].slots}"
                 or any(t.text!=str(self.money) for t in page.labels if abs(t.x-400)<24 and abs(t.y-58)<18)):
             return False
         cards=vine.hand(frame,pure=True) if self.chapter==6 else vine.hand(frame)
@@ -493,7 +532,7 @@ def receipt_frame(ctx,page,frame):
             remaining.safe()
         except vision.ResourcePrompt:
             # 整页标签中短暂出现“购买成功”浮字时只记录位置，跳过本帧，禁止将它当成扣款证据。
-            if not (page.has("桌边服务") and page.has("下一回合") and remaining.has("购买")
+            if not (vine_ui.shop_heading(page) and page.has("下一回合") and remaining.has("购买")
                     and not remaining.has("登录","不足","支付","充值","购买确认","使用","是否")):
                 raise
             scraps.extend(t for t in remaining.labels if "购买" in t.text)
@@ -553,14 +592,17 @@ class Visit:
         self.delivery=None
         # 换货失败时单列原始差额，补核只限紧接着的一轮，不在新店重放旧动作。
         self.delayed_change=None
+        # 只记未按下时原货架的核价证据，不持有鼠标落点。恢复购买需另取两帧，不能直接用旧页。
+        self.recheck_store=None
 
     def leave(self):
         """已离开商店进入下一回合，下一次进店才能重新使用每店限额。"""
         self.picks=0
         self.rolls=0
         self.shown=False
+        self.recheck_store=None
 
-    def restore(self,ctx,state,record):
+    def restore(self,ctx,state,record,*,chapter=0):
         """中断接手时核对原余额、本店商品和此前已核对的清单，复核两帧余额、持有数及空位。"""
         if isinstance(record,HandRecord):
             if (not self.enabled or self.spent or self.picks or state["knowers"] or state["levels"]
@@ -571,10 +613,7 @@ class Visit:
                 raise ValueError("手牌记录的道具或开销无法复核")
             Carry(record.stacks,record.saturated,record.fees,bonus=record.bonus).check(record.items)
             # 比对两帧完全一致的牌面。先在副本中恢复，避免异常导致只有部分记录生效。
-            for _ in range(2):
-                ctx.check()
-                if not record.matches(ctx.frame()):
-                    raise Mismatch("此手的牌面、回合或持有数与记录不符，未恢复构筑")
+            _confirm_pair(ctx,record.matches,"此手的牌面、回合或持有数与记录不符，未恢复构筑")
             rebuilt={"knowers":[],"levels":{},"capacity":build.MAX_SLOTS}
             for item in record.items:
                 build.apply(rebuilt,item)
@@ -605,20 +644,30 @@ class Visit:
         if not 0<=cost<=balance or total>CAP:
             raise ValueError("本次支出与原余额或本局额度不符")
         expected=sum(o.is_knower for o in earlier+items)
-        for _ in range(2):
-            ctx.check()
-            frame=ctx.frame()
+        # 已确认角色用实际牌组槽数，未识别角色只接受连续相同的分母，不猜五格。
+        role=gambit_rules.DECKS.get(chapter)
+        previous_capacity=None
+        def same_store(frame):
+            """逐帧从同一货架核实余额、持有数、更换标价与已清空的原货位，不借前一帧补数字。"""
+            nonlocal previous_capacity
             page=vision.scan(frame)
             current=read(page,frame)
             if not current or (current.money,current.count)!=(balance-cost,expected):
-                raise Mismatch("当前余额或已持有数量与中断前不一致，未接手")
+                return False
+            if role is not None and current.capacity!=role.slots:
+                return False
+            prior,previous_capacity=previous_capacity,current.capacity
+            if prior is not None and prior!=current.capacity:
+                return False
             # 新货架尚未买入时没有空位可验证，改用增加后的价格佐证这是同一屏。
             if not items and change_price(page,frame,current.money,receipt=True)!=shop_budget.FIRST_PRICE+carry.rolls:
-                raise Mismatch("换货后的价签无法核实，未重新更换")
+                return False
             for item in items:
                 if any(o.slot==item.slot for o in current.stock) or not _empty_slot(page,frame,item.slot):
-                    raise Mismatch("中断前的货位尚未核实为空，未重买或继续")
-        rebuilt={"knowers":[],"levels":{},"capacity":build.MAX_SLOTS}
+                    return False
+            return True
+        _confirm_pair(ctx,same_store,"余额、持有数、换货标价或原货位未连续核实，未恢复购买")
+        rebuilt={"knowers":[],"levels":{},"capacity":previous_capacity}
         for item in earlier+items:
             build.apply(rebuilt,item)
         growth.restore(rebuilt,carry.stable)
@@ -647,14 +696,12 @@ class Visit:
         if total!=size or not (advanced or adjacent):
             return False
         count=sum(o.is_knower for o in record.items)
-        for index in range(2):
-            ctx.check()
-            if index:
-                frame=ctx.frame()
-                page=vine_ui.counters(vision.scan(frame).safe(),frame)
-            if (not page.safe().vine() or not hand_holder(page,count)
-                    or vine.status(page)!=turn or not same_badges(record.badges,badges(frame,count))):
-                return False
+        def same_score(image):
+            """只接受与原回合关系相符、持有数和图案均一致的牌桌。历史记录本身没有选购效力。"""
+            current=vine_ui.counters(vision.scan(image).safe(),image)
+            return bool(current.vine() and hand_holder(current,count) and vine.status(current)==turn
+                        and same_badges(record.badges,badges(image,count)))
+        _confirm_pair(ctx,same_score,"计分后的回合和知情者未能连续核实，未恢复历史加成")
         rebuilt={"knowers":[],"levels":{},"capacity":build.MAX_SLOTS}
         for item in record.items:
             build.apply(rebuilt,item)
@@ -683,14 +730,29 @@ class Visit:
 
     def purchase(self,ctx,page,frame,state):
         """用当前货架做决定。只有没发出输入、读数不稳定时才补读，返回是否已实际点击。"""
-        # 最多重看两帧，有明确结论立即返回。交易请求一经发出只能走原回执流程，不能进入补读分支。
+        if self.recheck_store:
+            if not self._resume_store(ctx):
+                return False
+            # 切回核价只恢复原额度。重新获取页面后重新选择，不直接执行上一次的决定。
+            frame=None
+        # 只有没有提交时才重读原店。已发交易进入原回执流程，不能借机换店或重新付费。
         self.read_issue="钱包或持有数量"
-        for attempt in range(3):
-            if attempt:
-                ctx.wait(.08)
-                frame=ctx.frame()
+        for attempt in range(vision.MAX_RETRIES+1):
+            if attempt or frame is None:
+                if attempt:
+                    vision.wait_retry(ctx,attempt)
+                if self.recheck_store and not self._resume_store(ctx):
+                    return False
+                frame=next(vision.samples(ctx,attempts=1))
+                if frame is None:
+                    continue
                 page=vision.scan(frame)
-            result=self._purchase_once(ctx,page,frame,state,recheck=attempt<2)
+            try:
+                result=self._purchase_once(ctx,page,frame,state,recheck=attempt<vision.MAX_RETRIES)
+            except vine_ui.Moving:
+                if self.pending is not None or self.blocked:
+                    raise
+                continue
             if result is not None:
                 return result
         ctx.log(f"本店价签或持有栏未读清，跳过本店选购 · {self.read_issue}")
@@ -718,6 +780,10 @@ class Visit:
         # 大厅接手只有恢复整局支出后才会到此。不能只根据可见槽位重建一份空预算。
         if state.get("from_lobby"):
             return False
+        role=gambit_rules.DECKS.get(state.get("chapter"))
+        if role is not None and before.capacity!=role.slots:
+            self.read_issue="实读知情者槽位和原角色不符"
+            return None
         state["capacity"]=before.capacity
         if before.count!=build.occupied(state):
             self.read_issue="已持有数量与本局记录不同"
@@ -742,7 +808,9 @@ class Visit:
         dx,dy=_offset(item.slot)
         button=vision.Label("购买",892+dx,477+dy)
         ctx.check()
-        verified=ctx.frame()
+        verified=next(vision.samples(ctx,attempts=1))
+        if verified is None:
+            return None
         # 第二帧只复核选中的货位与总额。其他格亮边扫过或漏字不应否定已看准的目标。
         double=read(vision.scan(verified),verified,slots=(item.slot,))
         if double!=Shelf(before.money,before.count,(item,),capacity=before.capacity):
@@ -756,22 +824,68 @@ class Visit:
         if not _same_regions(verified,fresh,dx,dy):
             return None
         ctx.check()
-        self.blocked=True
-        if not state.get("prior_slots") and (book:=vars(ctx).get("vine_book")) is not None:
+        book=None if state.get("prior_slots") else vars(ctx).get("vine_book")
+        prior=book.last if book is not None else None
+        if book is not None:
             # 先登记这笔请求再点。下次接手只有看到新余额、持有数、原位清空才承认它，绝不补点。
             split=len(self.bought)-self.picks
             bought_here=tuple(self.bought[split:])
             original_money=before.money+sum(o.price for o in bought_here)
             record=(original_money,bought_here+(item,),tuple(self.bought[:split]))
-            book.remember(self._carry(state).record(record))
-            ctx.check()
+            if not book.remember(self._carry(state).record(record)):
+                self.blocked=True
+                return False
+        if not self._issue(ctx,button,book,prior,(before,item,None,_pictures(verified))):
+            return None if self.recheck_store else False
         self.picks+=1
-        ctx.click(button.x,button.y)
         self.spent+=item.price
         ctx.log(f"本局秘密线索  ·  {item.name}  ·  {item.price} 则，等待核对")
         self.pending=(before,item)
         self.verify_pending(ctx,state)
         return True
+
+    def _resume_store(self,ctx):
+        """按前失焦时只读复核原线索、持有栏、实价和原货位。未核清仍可出牌，禁止继续买。"""
+        def unchanged(frame):
+            """核对同帧钱包、知情者、商品或换货价。图案变化阈值沿用换货回执的 18 级通道差。"""
+            return same_store(frame,self.recheck_store)
+        try:
+            _confirm_pair(ctx,unchanged,"切回后无法核实原店，保留原预算，只继续出牌")
+        except Mismatch as exc:
+            self.recheck_store=None
+            ctx.log(str(exc))
+            return False
+        self.recheck_store=None
+        self.blocked=False
+        return True
+
+    def _issue(self,ctx,button,book,prior,store):
+        """提交一次已复查的商店按钮。返回真才记作已发送，未明仍保留锁，未按下须撤回同一笔预登记。"""
+        import desktop
+        from devtools import screen_guard
+        before=ctx.delivered
+        self.blocked=True
+        ctx._vine_store=(ctx._frame,button,store,ctx.focus_epoch,before)
+        try:
+            ctx.check()
+            ctx.click(button.x,button.y)
+            return True
+        except screen_guard.NavChanged:
+            if ctx.delivered!=before:
+                raise
+            if book is None or book.unsent(prior):
+                self.recheck_store=store
+            return False
+        except desktop.FocusChange:
+            # 控制器已松开托管键。已发时只核账，未发时先撤回本次预登记，下次仍要重读货架并重新选购。
+            if ctx.delivered==before:
+                if book is None or book.unsent(prior):
+                    self.recheck_store=store
+                else:
+                    ctx.log("原店预登记未能撤回，本局只继续出牌")
+            raise
+        finally:
+            ctx._vine_store=None
 
     def _carry(self,state):
         """从本局已确认状态提取两种成长、已计入支出的换货费和当前店次数。"""
@@ -798,7 +912,9 @@ class Visit:
             ctx.log("换货价签或票据未核实，本店不更换")
             return False
         ctx.check()
-        second=ctx.frame()
+        second=next(vision.samples(ctx,attempts=1))
+        if second is None:
+            return None
         labels=vision.scan(second)
         # 新读到的可用商品若与已知策略匹配，回主循环重新选购。未知格不否决更换，
         # 同一张图上消失的部分商品也不能让首帧已经通过的读数失效。
@@ -825,11 +941,13 @@ class Visit:
             ctx.log("换货前货架或价签变化，已保留线索")
             return False
         # 先使上一屏的续接记录失效。断线发生在回执之前失去的只是换货资格，绝不重放旧请求。
-        if (book:=vars(ctx).get("vine_book")) is not None:
-            book.hold_change()
-        ctx.check()
-        self.blocked=True
-        ctx.click(button.x,button.y)
+        book=vars(ctx).get("vine_book")
+        prior=book.last if book is not None else None
+        if book is not None and not book.hold_change():
+            self.blocked=True
+            return False
+        if not self._issue(ctx,button,book,prior,(before,None,price,old)):
+            return None if self.recheck_store else False
         self.spent+=price
         self.fees+=price
         self.pending=Changing(before.money,before.count,price,old)
@@ -871,7 +989,10 @@ class Visit:
             if time.monotonic()>=end:
                 break
             ctx.wait(.13)
-            frame=ctx.frame()
+            frame=next(vision.samples(ctx,attempts=1))
+            if frame is None:
+                previous=None
+                continue
             labels=vision.scan(frame)
             current=receipt_frame(ctx,labels,frame)
             if (current is None or current.money!=bill.balance-bill.fee or current.count!=bill.count
@@ -959,7 +1080,10 @@ class Visit:
             if time.monotonic()>=end:
                 break
             ctx.wait(.13)
-            frame=ctx.frame()
+            frame=next(vision.samples(ctx,attempts=1))
+            if frame is None:
+                previous=None
+                continue
             page=vision.scan(frame)
             current=receipt_frame(ctx,page,frame)
             if current is None:

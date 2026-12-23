@@ -2,7 +2,7 @@
 import time
 
 import vision
-from devtools import activity_marks,duel
+from devtools import activity_marks,duel,menu_recovery
 
 
 # 仅供已知的菜单和活动入口。开局及活动内制作、出牌均有各自的独立入口。
@@ -277,8 +277,12 @@ def target(page,action,frame=None):
         if page.safe().has("继续","暂停","进入红藤","点击","确定","取消","确认","是否","放弃","领取","消耗","退出","重开","结算"):
             return None
         if action=="vine_room_back":
-            return page.only(("关卡选择",),(94,66,224,106)) if vine_ui.room(page,frame) else None
-        if vine_ui.opponent(page,frame):
+            room=vine_ui.room(page,frame)
+            return page.only(("关卡选择",),(94,66,224,106)) if room and not room.progress else None
+        # 已核实的锁定条件页没有挑战按钮。只允许按 Esc 退回城市，绝不点条件、交易或解锁。
+        from devtools import vine_series
+        page=vine_ui.lobby_page(page,frame)
+        if vine_ui.opponent(page,frame) or vine_series.requirement(page,frame):
             return page.only(("秘密交易",),(105,940,235,1015))
         return None
     if action=="vine_report":
@@ -323,7 +327,8 @@ def target(page,action,frame=None):
         # 仅限样例第一次教学入口。行程只在右侧竞秘奖励一栏显示，不能点击奖励或任何确认。
         from engine import vine_ui
         room=vine_ui.room(page,frame)
-        if (room and room.selected==room.available==1 and not vine_ui.instruction(page)
+        if (room and room.selected==room.available==1 and not page.has("点击开始","任意处继续")
+                and not vine_ui.instruction(page)
                 and page.only(("门外人大厅",),(1438,87,1591,154))
                 and page.only(("5/次",),(1820,744,1906,816))
                 and page.only(("300/300","300/300+","300/300(+"),(1596,34,1749,89))):
@@ -355,8 +360,7 @@ def target(page,action,frame=None):
         import barista as coffee
         if (frame is None or page.safe().has("确认","取消","重置","是否","领取","消耗","退出","未解锁","规则说明")
                 or not page.only(("日常营业",),(80,92,252,164))
-                or sum(t.text=="峰值营业" for t in page.labels)!=1
-                or not any(t.text=="峰值营业" and abs(t.x-422)<16 and abs(t.y-124)<14 for t in page.labels)
+                or not coffee.peak_tab(page,frame,from_daily=True)
                 or not coffee.menu_label(frame)):
             return None
         return vision.Label("峰值营业",422,124)
@@ -370,7 +374,7 @@ def target(page,action,frame=None):
             return None
         # 暗色的峰值页签在整页为 0.64，固定区域可到 0.795，完整标签交给 menu_label 严格核实。
         if (frame is not None and page.safe().only(("日常营业",),(80,92,252,164))
-                and page.has("峰值营业")
+                and coffee.peak_tab(page,frame)
                 and not page.has("是否","取消","确认","关闭","重置","领取","规则说明")):
             return coffee.menu_label(frame)
         return None
@@ -407,6 +411,11 @@ def _scan(ctx,frame=None):
         return None
     page=_counter_shortcuts(page.safe(),frame)
     ctx.check()
+    if vars(ctx).get("_opening_route") and page.has("结束经营","是否退出咖啡工坊","咖啡工坊规则说明"):
+        from devtools import coffee_targets,menu_recovery
+        if (menu_recovery._ready(ctx) and (coffee_targets.shop_exit(frame)
+                or not page.blocking_notice() and target(page,"coffee_info_back",frame))):
+            raise menu_recovery.Unreadable("工坊退出或规则页尚未关闭，重新核对原入口")
     if page.has("是否","请确认","取消","重置确认","领取奖励","击败所有敌人","挑战失败","放弃奖励",
                 "暂停中","点击空白区域","重新挑战","进入历练","已获得","确定消耗","退出经营"):
         raise RuntimeError("活动导航遇到未结束的交互，已停止")
@@ -501,7 +510,7 @@ def wait(ctx,actions,*,initial=None,timeout=12.,candidate=None):
         else:
             old=None
         ctx.wait(.035)
-    raise RuntimeError("未确认"+"或".join(LABELS[a] for a in actions)+"，没有重复操作")
+    raise menu_recovery.Unreadable("未确认"+"或".join(LABELS[a] for a in actions)+"，没有重复操作")
 
 
 def send(ctx,action,button,data):
@@ -528,7 +537,8 @@ def send(ctx,action,button,data):
         from devtools import screen_guard
         walk=action in WALK_SECONDS
         options=(action.replace("_walk","_open"),action) if walk else (action,)
-        for attempt in range(3):
+        sent=ctx.delivered
+        for attempt in range(vision.MAX_RETRIES+1):
             try:
                 # 焦点变过就重新核对两帧。目标文字、位置与前台代次一直绑定到实际按下前。
                 epoch=ctx.frame_epoch
@@ -549,8 +559,10 @@ def send(ctx,action,button,data):
                 return
             except (vision.FrameChanged,screen_guard.CounterChanged):
                 # 两类异常只在按下前抛出。已送达的 W、F 及任何账目不明的动作均不能重发。
-                if attempt==2:
-                    raise
+                if ctx.delivered!=sent:
+                    return
+                if not vision.wait_retry(ctx,attempt+1):
+                    raise menu_recovery.Unreadable("活动目标多次变化，未交互") from None
                 ctx.check()
                 ctx.log("停步复核 · 重新读取"+LABELS[action])
                 selected,button,data=wait(ctx,options,timeout=6)
@@ -558,12 +570,27 @@ def send(ctx,action,button,data):
                     # 待机或切回后已出现同名交互，跳过尚未发出的 W。由原调用者重新核实 F。
                     return
         return
-    vision.unchanged(ctx,data[1],button)
-    ctx.check()
     if action in ("coffee_back","vine_room_back","vine_lobby_back"):
-        ctx.key("esc",.065)
-    else:
-        ctx.click(button.x,button.y)
+        from devtools import screen_guard
+        before=ctx.delivered
+        for attempt in range(vision.MAX_RETRIES+1):
+            if attempt:
+                vision.wait_retry(ctx,attempt)
+                _,button,data=wait(ctx,(action,),timeout=6)
+            try:
+                vision.unchanged(ctx,data[1],button)
+                ctx.check()
+                ctx.key("esc",.065)
+                return
+            except (vision.FrameChanged,screen_guard.NavChanged,screen_guard.FrameUnclear,vision.TimedOverlay) as exc:
+                ctx.check()
+                if ctx.delivered!=before:
+                    raise
+                if attempt==vision.MAX_RETRIES:
+                    raise menu_recovery.Unreadable("活动退出按钮多次变化，尚未按下 Esc") from exc
+    vision.unchanged(ctx,data[1],button,progressive=True)
+    ctx.check()
+    ctx.click(button.x,button.y)
 
 
 def map_page(ctx,kind,*,initial=None):
@@ -584,7 +611,8 @@ def map_page(ctx,kind,*,initial=None):
         # 室内和室外均由菜单入口核实相邻帧和前台代次。沙漏仍需独立核实“开启历练”。
         ready=(panels._gate_switch(ctx,page,frame,menu) if page.has("开启历练") and menu
                else panels.menu_ready(ctx,frame,menu))
-        if (not menu or not ready or page.has("交谈","对话","领取奖励","确认","已获得","领取","取消","消耗","击败","放弃")):
+        if (not menu or not ready or page.battle_objective()
+                or page.has("交谈","对话","领取奖励","确认","已获得","领取","取消","消耗","放弃")):
             raise RuntimeError("请先返回空闲探索画面，未导航")
         # 最后一次验证的是探索快捷键，不能让前一个任务的阶段名称沿用到这次 Esc。
         ctx.phase="menu"

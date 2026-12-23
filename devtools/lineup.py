@@ -28,18 +28,21 @@ def open_menu(ctx, initial=None):
     """从主菜单打开搭档，动作前用新帧核对周围文字和按钮，至多点击一次。"""
     from devtools import panels
     page,frame=initial if initial is not None else panels.start(ctx)
-    # 实测从历练折返时左侧标签能早于搭档出现。只重读六次，不重放任何一次点击。
-    for attempt in range(7):
-        if attempt:
-            ctx.wait(.04)
-            frame=ctx.frame()
+    # 实测从历练折返时左侧标签能早于搭档出现。缺字只重读，不重放点击。
+    initial_frame=frame
+    for frame in vision.samples(ctx,initial=initial_frame,observe_only=True):
+        if frame is not initial_frame:
+            if frame is None:
+                continue
             page=panels.fixed(frame,"agenda")
             if page is None:
                 continue
         if not _party_menu(page):
-            break
+            continue
         target=party_button(page,frame)
-        if target and panels.verify(ctx,frame,target,"agenda"):
+        if target:
+            if not panels.verify(ctx,frame,target,"agenda"):
+                break
             ctx.click(target.x,target.y)
             return
     raise RuntimeError("尚未核实主菜单搭档入口，未点击")
@@ -207,16 +210,28 @@ def leave_preview(ctx,name,page,frame):
     if (name not in (*material_cards.DESTINATIONS,panels.HERO,*gear.NAMES) or
             page.has("确认","取消","放弃","领取","再来一次","退出历练","挑战中","挑战失败","暂停中")):
         raise RuntimeError("当前页不是本局的选阶预览，未返回")
-    # 周本带独立次数栏，左上关名容易误读。用该本的专用标题区域复核后才允许按返回。
-    if name in material_cards.CASES:
-        page=tiers.entry_page(frame,name)
-    state=tiers.inspect(frame,page,name)
-    if not state:
-        raise RuntimeError("未读清目标副本和档位，不退出当前页面")
-    check=ctx.frame()
-    fresh=tiers.entry_page(check,name)
-    if state!=tiers.inspect(check,fresh,name):
-        raise RuntimeError("选阶页发生变化，未发送返回")
+    # 记录已读到的原关卡与选阶。只给漏字、黑场补帧，不在真的换关、换档后按返回。
+    state=None
+    epoch=ctx.focus_epoch
+    for check in vision.pairs(ctx,initial=frame):
+        if check is None or ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch:
+            state=None
+            epoch=ctx.focus_epoch
+            continue
+        fresh=page if check is frame and name not in material_cards.CASES else tiers.entry_page(check,name)
+        if fresh is None:
+            state=None
+            continue
+        if fresh.has("确认","取消","放弃","领取","再来一次","退出历练","挑战中","挑战失败","暂停中"):
+            raise RuntimeError("副本预览出现其他提示，未发送返回")
+        current=tiers.inspect(check,fresh,name)
+        if current and state and current!=state:
+            raise RuntimeError("选阶页发生变化，未发送返回")
+        if current and current==state:
+            break
+        state=current
+    else:
+        raise RuntimeError("多次双帧复核仍未读清同一目标副本和档位，不退出当前页面")
     if name in material_cards.CASES:
         ctx.phase="material_enter"
         ctx._tier_read=(check,fresh)
@@ -267,16 +282,21 @@ def leave_training(ctx,page):
 
 
 def open_city(ctx,page,frame):
-    """用城市初帧及至多两张补帧核实搭档快捷键。成功只按一次，遇到冲突立即停止。"""
+    """渐进补读搭档快捷键，再核实新帧。成功只按一次，遇到冲突立即停止。"""
     from devtools import panels,field,beacon
     # 选阶返回时组合键文字先亮，Alt 和功能轮盘稍后独立出现。仅在未发任何按键时补读。
-    for retry in range(3):
-        ctx.check()
-        if retry:
-            ctx.wait(.045)
-            frame=ctx.frame()
-            page=panels.scene(frame,gate=False)
-        if (not page.safe().world() or page.has("击败所有敌人","确认","取消","放弃","对话","交谈","暂停中",
+    initial=frame
+    for frame in vision.samples(ctx,initial=initial):
+        if not vision.clear_frame(frame):
+            continue
+        if frame is not initial:
+            try:
+                page=panels.scene(frame,gate=False)
+            except vision.TimedOverlay:
+                continue
+        if not page.safe().world():
+            continue
+        if (page.has("击败所有敌人","确认","取消","放弃","对话","交谈","暂停中",
                                               "进入历练","重新挑战","点击空白","开启宝箱","是否","确定")
                 or page.has("领取") and not beacon.prompt(frame,page)):
             break
@@ -285,10 +305,12 @@ def open_city(ctx,page,frame):
             continue
         if page.has("开启历练"):
             # 原沙漏的提示发生变化时不再套用空闲城市的快捷键条件，防止把其他交互当成淡入。
-            if not panels._gate_switch(ctx,page,frame,anchor):
-                continue
-        elif not panels.verify(ctx,frame,anchor,"menu"):
-            continue
+            verified=panels._gate_switch(ctx,page,frame,anchor)
+        else:
+            verified=panels.verify(ctx,frame,anchor,"menu")
+        if not verified:
+            # 下层已完成整组补读，避免嵌套重试把时限放大。
+            break
         ctx.check()
         ctx.key("party")
         return
@@ -297,12 +319,32 @@ def open_city(ctx,page,frame):
 
 def prepare(ctx,options):
     """在城市、菜单或搭档页组建本次队伍。返回核对后的队伍并回到原入口，不改变任何成员。"""
-    from devtools import panels,field
+    from devtools import panels,field,energy,menu_recovery
     ctx.phase="party"
-    frame=ctx.frame()
-    seen=inspect(frame)
+    # 淡入期间只读补帧，不能因孤立的历练文字就认定已在列表或选阶。
+    for frame in vision.samples(ctx):
+        if frame is None:
+            continue
+        seen=inspect(frame)
+        if seen:
+            break
+        try:
+            page=panels.scene(frame,gate=False)
+            if page.safe().blocking_notice():
+                raise RuntimeError("搭档导航前发现其他交互，未操作")
+            if all(options.names) or page.world() or page.main_menu():
+                break
+            if page.has("进入历练"):
+                name=getattr(ctx,"party_stage",None)
+                if name and any(t.text==name and 65<=t.x<=344 and 20<=t.y<=110 for t in page.labels):
+                    break
+            elif energy.agenda_title(energy.navigation(page)):
+                break
+        except vision.TimedOverlay:
+            continue
+    else:
+        raise menu_recovery.Unreadable("配队起点多次重读仍未核实，未操作")
     if not seen:
-        page=panels.scene(frame,gate=False)
         if page.has("进入历练") and not all(options.names):
             page,frame=leave_preview(ctx,getattr(ctx,"party_stage",None),page,frame)
         elif not all(options.names):

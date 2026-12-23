@@ -240,7 +240,19 @@ class Watch:
         if reason=="unknown" and isinstance(exc,vision.ManualNotice):
             reason="manual_check"
         self.abort(reason)
-        raise desktop.Stopped(desktop.STOP_MESSAGES[desktop.stop_event(self.ctx)]) from exc
+        actual=desktop.stop_event(self.ctx)
+        if actual=="unknown":
+            # 仅输出静态阶段和原因，不能把异常里的游戏原文、账号或安装路径送给界面。
+            from devtools import recovery,screen_guard
+            stage=recovery.STAGE_NAMES.get(self.ctx.phase,"当前操作")
+            if isinstance(exc,screen_guard.FrameUnclear):
+                detail="目标或关键凭据未确认，未发出本次输入"
+            elif isinstance(exc,vision.ResourcePrompt):
+                detail="出现其他确认或资源提示，未继续输入"
+            else:
+                detail=desktop.STOP_MESSAGES[actual]
+            self.ctx.log(f"{stage} · {detail}")
+        raise desktop.Stopped(desktop.STOP_MESSAGES[actual]) from exc
 
     def verify(self,*,foreground=True,identity=True):
         """仅预判时跳过客户端文件复查，实际输入前及独立看护仍查身份。窗口、急停和会话始终生效。"""
@@ -286,6 +298,54 @@ class Watch:
                 return
             self.fail("build_changed",exc)
 
+    def _decline_frame(self,ctx,exc):
+        """区分可撤回的读图失败与真实保护。调用时尚未发出动作，补图由锁外原动作负责。"""
+        from devtools import screen_guard
+        self.check_epoch()
+        if isinstance(exc,(screen_guard.FrameUnclear,vision.TimedOverlay)) or vision.dark_frame(exc):
+            from devtools import menu_recovery
+            # 仅退回原场景中明确尚未发送的这一步。按钮消失时不锁存通用停止，也不把旧坐标交给自动补按。
+            if (self.held is not None and not self.held.active and not ctx._committing
+                    and not ctx.focus_pending.is_set() and ctx.focus_epoch==ctx.frame_epoch
+                    and (menu_recovery.returning(ctx)
+                         or ctx.phase=="coffee_select" and vars(ctx).get("_coffee_row") is not None
+                         or ctx.phase=="coffee_recover" and vars(ctx).get("_coffee_recovery")
+                         or ctx.phase=="coffee_end" and vars(ctx).get("_coffee_ending")
+                         or ctx.phase in ("pause_resume","pause_return") and vars(ctx).get("_pause_read")
+                         or ctx.phase=="menu_return" and vars(ctx).get("_menu_escape"))):
+                self.proof=self.confirmed=self.target=None
+                raise screen_guard.NavChanged("返回或选关的临按画面变化，未发出操作") from exc
+            claim=vars(ctx).get("_pass_claim")
+            if (claim and ctx.phase==claim[1] and ctx.delivered==claim[3] and ctx.focus_epoch==claim[5]
+                    and not self.held.active and not ctx._committing and claim[4] in ctx.ledger.pending()):
+                self.proof=self.confirmed=self.target=None
+                raise desktop.RefreshInput("本次行令一键收取尚未按下") from exc
+            row=vars(ctx).get("_daily_row")
+            if (ctx.phase=="daily_claim" and row and ctx.delivered==row[3] and not self.held.active
+                    and not ctx._committing and row[4] in ctx.ledger.pending()):
+                self.proof=self.confirmed=self.target=None
+                raise desktop.RefreshInput("本次漫游目标不清，未按下") from exc
+            # 只有原战后阶段、未交互且没有费用时，短暂轮廓才能撤回当前步。不会重试任何确认弹窗。
+            if ((isinstance(exc,vision.TimedOverlay) or vision.dark_frame(exc))
+                    and ctx.phase in ("seek","case_seek","case_open")
+                    and not vars(ctx).get("_reward_opened") and not vars(ctx).get("_payment")
+                    and not vars(ctx).get("cost_token")):
+                self.proof=self.confirmed=self.target=None
+                raise screen_guard.SeekChanged("寻奖画面变化，重新观察原目标") from exc
+            if screen_guard.entering(ctx):
+                self.proof=self.confirmed=self.target=None
+                raise screen_guard.TitleChanged("标题证明不完整，未按下",button="_title_wake" not in vars(ctx)) from exc
+            if screen_guard.account_move(ctx):
+                self.proof=self.confirmed=self.target=None
+                raise screen_guard.NavChanged("核号入口未对齐，尚未按下") from exc
+            if vars(ctx).get("_selection_preview") and ctx.phase in ("vine_select","coffee_select"):
+                self.proof=self.confirmed=self.target=None
+                raise screen_guard.NavChanged("预览行变化，重读当前选中项") from exc
+            if screen_guard.renewable(ctx):
+                self.proof=self.confirmed=self.target=None
+                raise desktop.RefreshInput("静态导航需要新画面") from exc
+        self.fail("unknown",exc)
+
     def validate_frame(self,ctx):
         """在鼠标移动、按键及视角操作前检查可识别的前台内容，相同帧内只识别一次。"""
         from devtools import screen_guard
@@ -302,8 +362,7 @@ class Watch:
         except (desktop.Stopped,desktop.FocusChange,desktop.InputPending):
             raise
         except Exception as exc:
-            self.check_epoch()
-            self.fail("unknown",exc)
+            self._decline_frame(ctx,exc)
 
     def confirm_frame(self,ctx,point,*,moving=False):
         """仅在同一次聚焦期间签发按下许可。切窗撤销本帧，回到托管锁外重新读图。"""
@@ -321,8 +380,7 @@ class Watch:
         except (desktop.Stopped,desktop.FocusChange,desktop.InputPending):
             raise
         except Exception as exc:
-            self.check_epoch()
-            self.fail("unknown",exc)
+            self._decline_frame(ctx,exc)
         self.verify(identity=False)
         self.check_epoch()
         # 移动指针不会发放按下许可。落点复核成功后仍需在真正发送前重新检查。
@@ -351,22 +409,26 @@ class Watch:
         self.interrupted()
 
     def can_resume(self):
-        """返回是否可等候原窗口并重读。手动续打只授予等待资格，不能据此申请前台。"""
+        """返回能否等原窗口及按键恢复。已接入的分身允许直接操作，等待资格不等于获准切窗。"""
         ctx=self.ctx
         table=vars(ctx).get("vine_focus") is not None and not ctx.claim_attempted
         # 独立剧情工具只允许等候原窗，不能主动切回。它在工作线程重建空手上下文。
         return type(ctx.game) is desktop.Game and (table or bool(vars(ctx).get("auto_focus"))
-                                                  or vars(ctx).get("story_wait") is True)
+                                                  or vars(ctx).get("story_wait") is True
+                                                  or session_guard.desk is not None and ctx.writable)
 
     def loading_shift(self):
-        """启动页及独立剧情工具仅在空手时允许重读平移后的原窗口。真正换绑前仍核对客户端。"""
+        """原窗口平移后仅在空手时允许重读。真正换绑前仍核对进程、尺寸与客户端摘要。"""
         ctx=self.ctx
         standalone=vars(ctx).get("story_wait") is True and vars(ctx).get("task_id")=="story_skip"
         loading=(vars(ctx).get("task_id")=="preflight" and vars(ctx).get("_loading")
                  and ctx.phase in ("foreground","verify_assets","start_wait","enter","enter_wait") and self.seal is not None)
-        if (not self.can_resume() or not (standalone or loading)
-                or ctx._committing or self.target is not None or self.held is None or self.held.active
-                or ctx.claim_attempted or vars(ctx).get("_payment") or vars(ctx).get("_monthly")
+        # 普通导航也允许同一窗口纯平移。没有提交、未持键、无计时或消费时，作废旧坐标后再定位。
+        from devtools import screen_guard
+        navigation=self.seal is not None and screen_guard.renewable(ctx)
+        if (not self.can_resume() or not (standalone or loading or navigation)
+                or ctx._committing or (self.target is not None and not navigation) or self.held is None or self.held.active
+                or ctx.claim_attempted and not navigation or vars(ctx).get("_payment") or vars(ctx).get("_monthly")
                 or self.stop.is_set() or ctx.game.size!=desktop.SIZE):
             return None
         old=ctx.game
@@ -385,6 +447,13 @@ class Watch:
         keys=MODIFIERS if code is None or code in MODIFIERS else (*MODIFIERS,code)
         return any(k not in self.held.keys and desktop.USER.GetAsyncKeyState(k)&0x8000 for k in keys)
 
+    def same_foreground(self):
+        """未开启自动聚焦时，只允许原游戏仍在前台且窗口身份已锁定的按键冲突等待，不主动切窗。"""
+        ctx=self.ctx
+        return (ctx.writable and type(ctx.game) is desktop.Game and self.armed.is_set() and self.seal is not None
+                and not ctx.focus_pending.is_set() and ctx.frame_epoch==ctx.focus_epoch
+                and desktop.gui.GetForegroundWindow()==ctx.game.hwnd and not desktop.gui.IsIconic(ctx.game.hwnd))
+
     def interrupted(self):
         """只取消尚未发送的动作。等待发生在 Ownership 解锁之后，避免看护线程等不到松键。"""
         if self.ctx.phase=="combat_tool":
@@ -396,7 +465,7 @@ class Watch:
             from devtools import screen_guard
             self.discard()
             raise screen_guard.NavChanged("跳过按钮重新定位")
-        if self.can_resume():
+        if self.can_resume() or self.same_foreground():
             self.confirmed=self.proof=self.target=None
             raise desktop.InputPending()
         self.fail("interference")
@@ -451,13 +520,13 @@ class Watch:
         try:
             # 释放进程握手慢时，战斗或寻路只丢弃过时决定。跨帧冒用、未知动作始终拒绝。
             if not 0<=time.monotonic()-submitted[1]<=SEND_LIMIT:
-                screen_guard.expired(proof.kind)
+                screen_guard.expired(proof.kind,ctx=self.ctx)
             screen_guard._fresh(self.ctx,proof.kind)
         except (screen_guard.CombatChanged,screen_guard.SeekChanged,screen_guard.OrderChanged):
             self.discard()
             raise
         except RuntimeError as exc:
-            self.fail("unknown",exc)
+            self._decline_frame(self.ctx,exc)
         # 城市动态画面只允许原定菜单键，已登录入口仅允许左键。其他键不能借用这些场景的凭据。
         if proof.phase=="combat_tool":
             # 松键托管握手后，再核对最后一刻的独立开关和本次动作对应的唯一按键。
@@ -471,7 +540,16 @@ class Watch:
                     or not story_skip.enabled(self.ctx)):
                 self.discard()
                 raise screen_guard.NavChanged("剧情跳过已撤销")
-        only={"menu":desktop.KEYS["esc"],"todo":desktop.KEYS["f2"],"enter":desktop.wc.VK_LBUTTON,
+        only={"menu":desktop.KEYS["esc"],"menu_return":desktop.KEYS["esc"],
+              "coffee_recover":desktop.KEYS["esc"] if proof.kind=="营业暂歇" else desktop.wc.VK_LBUTTON,
+              "coffee_end":desktop.KEYS["esc"] if proof.kind=="咖啡暂停" else desktop.wc.VK_LBUTTON,
+              "coffee_report":desktop.wc.VK_LBUTTON,"coffee_failure":desktop.wc.VK_LBUTTON,
+              "coffee_shop_exit":desktop.wc.VK_LBUTTON,"pause_return":desktop.wc.VK_LBUTTON,
+              "pause_resume":desktop.wc.VK_LBUTTON,
+              "pass_chronicle":desktop.wc.VK_LBUTTON,"pass_book":desktop.wc.VK_LBUTTON,
+              "pass_experience":desktop.wc.VK_LBUTTON,"pass_items":desktop.wc.VK_LBUTTON,
+              "pass_back":desktop.KEYS["esc"],"pass_notice_close":desktop.wc.VK_LBUTTON,
+              "todo":desktop.KEYS["f2"],"enter":desktop.wc.VK_LBUTTON,
               "case_party":desktop.wc.VK_LBUTTON,"case_party_back":desktop.KEYS["esc"],
               # 水平转镜不发按键。只有单独证明的近景后退能按 S，光环前进仍然只允许 W。
               "case_seek":desktop.KEYS["backward"] if proof.kind=="周本退步" else desktop.KEYS["forward"],
@@ -484,19 +562,36 @@ class Watch:
               "coffee_walk":desktop.KEYS["forward"],"coffee_open":desktop.KEYS["interact"],
               "vine_walk":desktop.KEYS["forward"],"vine_open":desktop.KEYS["interact"],
               "gate_key":desktop.KEYS["interact"],"gear_back":desktop.KEYS["esc"],"material_back":desktop.KEYS["esc"],
-              "pause_practice":desktop.KEYS["esc"],
+              "pause_practice":desktop.KEYS["esc"],"case_practice_leave":desktop.KEYS["esc"],
               # 键鼠列表的滚轮走单独的受限路径，禁止借用它按下任意鼠标键或键盘键。
               "bindings":desktop.wc.VK_LBUTTON,"bindings_back":desktop.KEYS["esc"],"bindings_scroll":-1,
               "training":desktop.wc.VK_LBUTTON,"agenda":desktop.wc.VK_LBUTTON,
               "travel_info":desktop.wc.VK_LBUTTON,"travel_cancel":desktop.wc.VK_LBUTTON,
               "agenda_back":desktop.KEYS["esc"]}.get(proof.phase)
-        if proof.kind in ("咖啡选料","五杯后退出","每日营业确认") and code!=desktop.wc.VK_LBUTTON:
+        if proof.phase=="vine_chapter" or proof.kind=="红藤大厅挑战":
+            # 托管左键之前，再把实际落点与本次角色命令绑定，不能拿导航凭据点其他按钮。
+            order=vars(self.ctx).get("vine_lobby_order")
+            if (not order or code!=desktop.wc.VK_LBUTTON
+                    or self.target!=self.ctx.game.point(order[2].x,order[2].y)):
+                self.fail("unknown")
+        if proof.kind=="红藤回合导航":
+            # 只允许同一帧证明的左键点击，不能借“下一回合”去点旁边的商品或调用键盘操作。
+            if (code!=desktop.wc.VK_LBUTTON or proof.control is None
+                    or self.target!=self.ctx.game.point(proof.control.x,proof.control.y)):
+                self.fail("unknown")
+        if proof.kind in ("咖啡选料","五杯后退出","每日营业确认","确认本手","核实原店") and code!=desktop.wc.VK_LBUTTON:
             self.fail("unknown")
         if proof.kind=="咖啡下一步" and code!=desktop.wc.VK_LBUTTON:
             self.fail("unknown")
         if proof.kind=="咖啡暂停" and code!=desktop.KEYS["esc"]:
             self.fail("unknown")
         if only is not None and code!=only:
+            self.fail("unknown")
+        if proof.kind=="进城连点":
+            from devtools import recovery
+            if (not recovery.entry_active(self.ctx,sending=True) or self.target!=self.ctx.game.point(*recovery.ENTER_POINT)):
+                raise screen_guard.TitleChanged("本次进城许可已到期，不再点击")
+        if proof.kind=="材料沙漏前进" and code!=desktop.KEYS["forward"]:
             self.fail("unknown")
         if proof.phase=="seek":
             # 白色图标只授权四个方向。领取提示只授权 F，不允许借用当前阶段点击费用按钮。
@@ -510,7 +605,7 @@ class Watch:
         if cycle_day is not None:
             from devtools import energy_clock
             if energy_clock.day(int(time.time()))!=cycle_day:
-                self.fail("cancelled")
+                self.fail("new_day")
         if proof.phase in ("monthly_claim","monthly_close"):
             # 真正发送前才登记月卡。回执关闭只能使用同一笔待核记录，不具备任何付款权限。
             from devtools import monthly
@@ -567,6 +662,9 @@ class Watch:
         if ((proof.phase in screen_guard.PAID or proof.phase in ("monthly_claim","monthly_close"))
                 and not 0<=time.monotonic()-submitted[1]<=SEND_LIMIT):
             self.fail("unknown")
+        # 写凭据与看护握手也可能跨越凌晨四点。保留已经落盘的待核记录，不再许可这次按下。
+        if cycle_day is not None and energy_clock.day(int(time.time()))!=cycle_day:
+            self.fail("new_day")
 
     def close(self):
         """无论任务成功或抛错都收回发送资格，优先松键，再等待看护线程及释放子进程结束。"""

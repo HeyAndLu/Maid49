@@ -79,27 +79,27 @@ class Panel:
             variable.trace_add("write",self.paint)
             owner._toggle(card,variable,title,TEAL if index<2 else INK).pack(fill="x")
             owner._note(card,note)
-        owner._note(card,"必要的匿名账号、精力记录和未核实的操作凭据独立保存。关闭日志不会清除旧数据。")
+        owner._note(card,"匿名账号和精力记录独立保存。本轮已发动作不会重放，余额以下次实读为准。关闭日志不会清除旧数据。")
         row=owner._row(card)
         self.apply=owner._btn(row,"保存设置",self.save)
         self.apply.configure(style="Primary.TButton")
         self.apply.pack(side="left")
         owner._btn(row,"重新读取",self.reload).pack(side="left",padx=6)
         self.hint=owner._note(card,"",TEAL)
-        card=owner._card(page,"记录与诊断")
+        card=owner._card(page,"导出故障反馈包（推荐）")
+        owner._note(card,"最近一次失败会保存为 ZIP，只含时间、任务、步骤和结果。仅存本机，不自动发送。")
+        row=owner._row(card)
+        owner._btn(row,"导出最近一次失败…",self.latest_feedback,style="Primary").pack(side="left")
+        owner._btn(row,"预览并选择…",self.feedback).pack(side="left",padx=6)
+        owner._note(card,"开启运行日志和异常摘要后可查看最近 60 次。附图需手选，记录满 16 MiB 后保留旧记录。")
+        card=owner._card(page,"记录与简要诊断")
         row=owner._row(card)
         owner._btn(row,"最近运行",self.history).pack(side="left")
         owner._btn(row,"最近异常",owner.show_errors).pack(side="left",padx=6)
-        owner._btn(row,"逐笔核对",owner.review_receipts).pack(side="left")
-        owner._note(card,"运行与异常记录只在右栏显示。导出的文本仅含设置状态、类别和数量，"
-                         "不含账号、路径、截图、原始文字、金额或具体时间。")
+        owner._note(card,"简报只列设置和数量。要查具体卡在哪一步，请用上面的反馈包。")
         row=owner._row(card)
-        owner._btn(row,"预览脱敏报告",self.preview).pack(side="left")
-        owner._btn(row,"导出到本机",self.export).pack(side="left",padx=6)
-        card=owner._card(page,"问题反馈")
-        owner._note(card,"运行日志和异常摘要同时开启时，另存每轮的时间、步骤和结果。共限 16 MiB，满后保留旧记录。")
-        owner._note(card,"可预览最近 60 次运行，一次只导出一轮。控件图需单独勾选。")
-        owner._btn(owner._row(card),"预览并选择反馈包…",self.feedback).pack(side="left")
+        owner._btn(row,"预览简报",self.preview).pack(side="left")
+        owner._btn(row,"导出简要诊断报告…",self.export).pack(side="left",padx=6)
         if owner.offline:
             self.display(safety.Preferences())
         else:
@@ -150,7 +150,8 @@ class Panel:
             label="等待游戏窗口，尚未核实输入权限"
         # 在页面顶部同时提示生效状态和未保存修改，小窗口也无须滚动才能知道任务为何不能启动。
         dirty=self.dirty()
-        self.summary.configure(text=label+("    ·    更改未保存" if dirty else "    ·    F9 随时停止"),
+        stop="分身获焦后按 F9，或点停止分身" if self.owner.desk.background else "F9 随时停止"
+        self.summary.configure(text=label+("    ·    更改未保存" if dirty else "    ·    "+stop),
                                fg=RED if dirty else TEAL)
         self.version.configure(text=("已确认的客户端指纹    "+prefs.approved[:12].upper()
                                     if prefs.approved else "还没有确认本机游戏版本"))
@@ -159,7 +160,11 @@ class Panel:
 
     def available(self):
         """页面没有任务、排队或关闭操作时允许更改设置，返回布尔值。"""
-        return not (self.owner.busy or self.owner.pending or self.owner.closing)
+        host=self.owner.desk.host
+        # 版本核对会创建独立的停止事件。不能覆盖等待中看护线程持有的原事件。
+        return not (self.owner.busy or self.owner.pending or self.owner.closing or self.owner.waiting
+                    or self.owner.watch or self.owner.tools.live is not None
+                    or host and (host.tools or host.waiting or host.veto or host.draining))
 
     def reload(self):
         """显式放弃尚未保存的开关并重新读取。不恢复输入许可，不创建文件。"""
@@ -228,6 +233,9 @@ class Panel:
         if not self.ready():
             return
         ui=self.owner
+        if ui.desk.background:
+            ui.desk.host.start("version")
+            return
         ui.busy=True
         ui.active="client_verify"
         ui.stop=threading.Event()
@@ -279,6 +287,11 @@ class Panel:
             ui.status.configure(text="就绪")
             ui.refresh()
 
+    def latest_feedback(self):
+        """玩家主动导出最近一次失败，仅在明确选择本机文件后写入，默认不附图。"""
+        from devtools import feedback_ui
+        feedback_ui.show(self,latest=True)
+
     def feedback(self):
         """从安全与隐私页手动预览一轮反馈记录，关闭窗口不会发送任何内容。"""
         from devtools import feedback_ui
@@ -308,11 +321,11 @@ class Panel:
             return
         if not messagebox.askokcancel("确认脱敏内容",report,parent=self.owner.root,default="cancel"):
             return
-        target=filedialog.asksaveasfilename(parent=self.owner.root,title="将脱敏报告另存为新文件",
+        target=filedialog.asksaveasfilename(parent=self.owner.root,title="保存简要诊断报告",initialfile="49号女仆-简要诊断.txt",
                                               defaultextension=".txt",filetypes=[("文本文件","*.txt")])
         if target:
             try:
                 safety.export(target,report)
-                self.owner.log("已在本机新建脱敏诊断文件。")
+                self.owner.log("简要诊断已保存到本机。要反馈具体故障，请导出 ZIP。")
             except (OSError,ValueError):
                 self.owner.log("未导出报告。请选择本地已有目录中的新文件名。",True)

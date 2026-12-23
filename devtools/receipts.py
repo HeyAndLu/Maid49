@@ -1,71 +1,41 @@
-"""领取前持久化待核对状态。只存项目代码和必要的精力或行程数，不保存账号、界面原文或截图。"""
+"""只在本次任务内防止重复领取。余额由同号实读刷新，旧收据不参与新任务。"""
 from dataclasses import dataclass
-from datetime import datetime
-import json
 import re
 from devtools import state_paths
 import time
 
 
-# 正式入口与人工核对都持有 desktop.exclusive，防止两个任务同时修改同一笔记录。
+# 下列文件名只用于检查旧档与本机匿名映射的归属。保留原文件，不回放、不核销、不追加。
 PATH=state_paths.ROOT/"领取核对.jsonl"
-# 分账号核账沿用原有事件协议。扩展字段另存，避免旧版把新版记录误判为损坏。
 ACCOUNT_PATH=state_paths.ROOT/"消费核对.jsonl"
-# 老版本的免费项目白名单不含协助领取和重派，独立存储才能保留其原有读取能力。
 ASSIST_PATH=state_paths.ROOT/"协助核对.jsonl"
-# 登录遮挡会盖住编号。单独保存免费领取凭据，不借旧号登记，也不往旧版白名单里写新项目。
 MONTHLY_PATH=state_paths.ROOT/"月卡核对.jsonl"
-ASSISTS=frozenset(("estate_assist","estate_dispatch"))
 COFFEE={"coffee":"日常营业","peak":"峰值营业","fast":"五杯速刷"}
 # 保留旧的单字报价。两位数只放行本机核实的面额，不能从两位数读数直接推断可开局范围。
 COFFEE_PRICES=(*range(1,10),15,20)
-# 同步使用账号模块的匿名键。落盘只留 32 位十六进制尾部，避免序列化中文及 UID。
+# 与账号模块共用匿名键的格式，不接收昵称、UID 或手动档案。
 _OWNER=re.compile(r"自动·[A-F0-9]{32}")
-# 只追加，不覆盖或删除旧证据。32 个本地匿名号每号两组资源，另留 16 个免费及历史入口。
-MAX_PENDING=32*2+16
-MAX_BYTES=4*1024**2
-ROW_LIMIT=128
 NAMES={**COFFEE,"repeat":"连续刷本","single":"单份奖励","daily":"城中漫游","footprints":"漫游足迹",
        "mail":"邮件附件","passbook":"侦探行令","stages":"阶段计划","estate":"地产普通收益",
        "estate_assist":"协助领取","estate_dispatch":"一键协助",
        "vine_reward_20":"竞秘四份奖励","vine_reward":"竞秘六份奖励","vine_reward_40":"竞秘八份奖励"}
 PAID=("repeat","single")
-# 旧版的六份记录仍用原项目名，三种规格共用一把待核对锁，不能换价格规避旧记录。
+# 竞秘三个报价和咖啡共用行程，一次只允许一个结果尚未返回的动作。
 VINE_COSTS={"vine_reward_20":20,"vine_reward":30,"vine_reward_40":40}
 VINE_TOPICS={n:key for key,n in VINE_COSTS.items()}
 TRAVEL=frozenset((*VINE_COSTS,*COFFEE))
 NAMES["refill"]="使用稳定剂"
 NAMES["case_run"]="重案回顾单次领奖"
 NAMES["monthly"]="当日月卡奖励"
-# 稳定剂使精力增加，不计入周常消耗。它与领奖共用同一账号的待核锁，但文件独立，旧版不用识别新格式。
+# 稳定剂使精力增加，与精力领奖共用同一账号的防重保护。
 CHARGES=TRAVEL.union(PAID,("refill","case_run"))
 
 
-def case_file():
-    """周本一次 60 点，不复用普通双倍的文件，保留旧版对自身凭据的读取能力。"""
-    return ACCOUNT_PATH.with_name("周本核对.jsonl")
-
-
-def coffee_file():
-    """返回两位数咖啡报价专用凭据文件。旧版只接受单字价格，不在原文件中混写新面额。"""
-    return ACCOUNT_PATH.with_name("咖啡核对.jsonl")
-
-
-def refill_file():
-    """使用当前账户数据目录，旧版程序仍可读取自己的单份和双份记录。"""
-    return ACCOUNT_PATH.with_name("稳定剂核对.jsonl")
-
-
-def account_files():
-    """旧包只认识每份 30 的格式。双份写在相同数据目录的独立文件，新包合并核对两份记录。"""
-    return ACCOUNT_PATH,ACCOUNT_PATH.with_name("双份核对.jsonl")
-
-
 def receipt_files():
-    """逐项给出收据路径和字段数。八字段绑定匿名号，读账与匿名映射缺失检查必须共用这份清单。"""
-    account,double=account_files()
-    return ((PATH,5),(account,8),(ASSIST_PATH,5),(double,8),(refill_file(),8),(case_file(),8),
-            (coffee_file(),8),(MONTHLY_PATH,5))
+    """只给旧档归属检查提供路径和列数。八列代表旧档可能已有匿名账号，不能另造映射。"""
+    return ((PATH,5),(ACCOUNT_PATH,8),(ASSIST_PATH,5),(ACCOUNT_PATH.with_name("双份核对.jsonl"),8),
+            (ACCOUNT_PATH.with_name("稳定剂核对.jsonl"),8),(ACCOUNT_PATH.with_name("周本核对.jsonl"),8),
+            (ACCOUNT_PATH.with_name("咖啡核对.jsonl"),8),(MONTHLY_PATH,5))
 
 
 def _group(name):
@@ -116,12 +86,17 @@ def topics(task,plan=None,footprints=False,*,resume=False,refill_keep=None):
                 result.append("footprints")
         if key in ("mail","chores"):
             result.append("mail")
-        # 地产普通收益限本次启动一次。两项免费协助若已发送却未看到回执，重启后也不能重放。
+        # 地产协助只在玩家选中该项后才会准备，同一轮内不能重放。
         if key=="estate":
             result.extend(("estate_assist","estate_dispatch"))
         if key in PAID or key in ("passbook","stages","vine_reward"):
             result.append(key)
     return tuple(dict.fromkeys(result))
+
+
+def preflight_topics(task,plan=None,footprints=False,*,resume=False,refill_keep=None):
+    """从本次明确勾选的项目确定允许范围。旧的免费记录不替玩家改动勾选。"""
+    return topics(task,plan,footprints,resume=resume,refill_keep=refill_keep)
 
 
 @dataclass(frozen=True)
@@ -192,231 +167,90 @@ class Ticket:
         """按已存的完整报价或固定的消费项目返回本次应扣数量，免费项目返回零。"""
         return self.amount if self.amount is not None else VINE_COSTS.get(self.name,30 if self.name in PAID else 0)
 
-    def conflicts(self,other):
-        """两笔凭据同组且同号时互锁。旧凭据缺少归属，不能通过切账号解除。"""
-        return self.group==other.group and (not self.owner or not other.owner or self.owner==other.owner)
-
-    def describe(self):
-        """将持久化记录转成显示文字，预计余额只帮助人工核对，不能直接作为到账证据。"""
-        stamp=datetime.fromtimestamp(self.stamp/10**9).strftime("%m-%d %H:%M:%S")
-        amount=f"  精力 {self.before}/240，预计 {self.before-self.cost}/240" if self.before is not None else ""
-        if self.name in TRAVEL:
-            amount=f"  空闲行程 {self.before}/300，消耗 {self.cost}，预计 {self.before-self.cost}/300"
-        if self.name=="refill":
-            amount=f"  一瓶，精力 {self.before}/240，预计恢复到 {self.before+self.amount}/240"
-        # 与今日计划和周常页显示同一个短代号，不能把本机匿名指纹误称为实际账号尾号。
-        from devtools.energy_clock import caption
-        scope=("  本机代号 "+caption(self.owner)) if self.owner else ""
-        level=f" 第 {self.level} 关" if self.level is not None else ""
-        if self.name=="case_run":
-            level=f" 第 {self.level} 阶 · 一次"
-        return f"{stamp}  {NAMES[self.name]}{level}{amount}{scope}"
-
     def validate(self,action,after):
-        """区分到账标志、精确余额与人工检查。错误的结束信号不能解锁下一次。"""
+        """检查本次领取、余额或已证实的营业失败。读数异常不能解锁本轮下一笔。"""
         if self.name=="refill":
             # 恢复一瓶期间六分钟回能可能恰好跨点，最多接受额外自然恢复一点。
             if (action=="settled" and type(after) is int and after<=240
                     and after-self.before in (self.amount,self.amount+1)):
                 return
-            if action in ("pending","checked") and after is None:
+            if action=="pending" and after is None:
                 return
             raise RuntimeError("未确认稳定剂恢复结果，禁止重复使用")
         exact=self.name in ("repeat","case_run") or self.name in TRAVEL
         if action=="settled" and exact and type(after) is int and self.before-after==self.cost:
             return
-        if after is None and (action in ("pending","checked") or action=="received" and not exact):
+        if after is None and (action=="pending" or action=="failed" and self.name in COFFEE
+                              or action=="received" and not exact):
             return
-        raise RuntimeError("领取结果和上次记录不符，已保留待核对状态")
-
-
-def combine(chunks):
-    """按同一笔的发起时间合并分文件记录，逐文件保持原始顺序；旧收据与新双份均可先完成。"""
-    if len(chunks)<2:
-        return b"".join(chunks)
-    # 每笔结束行沿用开始行的时间编号。归并只在文件之间穿插记录，不重排单个文件的原有行。
-    from heapq import merge
-    streams=(data.splitlines(keepends=True) for data in chunks)
-    return b"".join(merge(*streams,key=lambda raw:json.loads(raw)[2]))
-
-
-class File:
-    """限量的本机追加文件。文件不存在且仅查询状态时不新建。"""
-    persistent=True  # 新建付费记录必须有匿名归属，旧五字段记录只能读取或结清。
-
-    def read(self):
-        """先读原有记录，再读分账号文件。任一文件超限、截断或字段错位时整次读取失败。"""
-        chunks=[]
-        _,double=account_files()
-        for path,width in receipt_files():
-            state_paths.prepare(path,write=False)
-            try:
-                info=path.stat()
-            except FileNotFoundError:
-                continue
-            # 权限异常、零字节占位或读取期间换文件，都不能视作“本次没有旧记录”。
-            import os
-            if not 0<info.st_size<=MAX_BYTES or info.st_nlink!=1:
-                raise ValueError("本地核账文件为空或容量异常")
-            with path.open("rb") as source:
-                if not os.path.samestat(info,os.fstat(source.fileno())):
-                    raise OSError("核对记录已变化")
-                data=source.read(MAX_BYTES+1)
-            if len(data)!=info.st_size or not data.endswith(b"\n"):
-                raise ValueError("本地核账文件过长或末行不全")
-            # 分文件检查尾行及格式，防止两份截断文件拼成看似有效的凭据。
-            for line in data.splitlines():
-                if not 0<len(line)<=ROW_LIMIT:
-                    raise ValueError("核对记录格式不符")
-                row=json.loads(line)
-                if (type(row) is not list or len(row)!=width or (row[1] in ASSISTS)!=(path==ASSIST_PATH)):
-                    raise ValueError("核对记录文件不符")
-                if width==8 and (row[1]=="repeat" and row[6]==60)!=(path==double):
-                    raise ValueError("双份核对记录文件不符")
-                if (row[1]=="refill")!=(path==refill_file()):
-                    raise ValueError("稳定剂核对记录文件不符")
-                if (row[1]=="case_run")!=(path==case_file()):
-                    raise ValueError("周本核对记录文件不符")
-                if (row[1]=="monthly")!=(path==MONTHLY_PATH):
-                    raise ValueError("月卡核对记录文件不符")
-                # 仍按同一行程互锁组归并。异常面额、错放记录由文件检查和 Ticket 两层共同拦截。
-                extended=width==8 and row[1] in COFFEE and type(row[6]) is int and row[6]>=10
-                if extended!=(path==coffee_file()):
-                    raise ValueError("咖啡核对记录文件不符")
-            chunks.append(data)
-        return combine(chunks)
-
-    def append(self,record):
-        """账户扩展记录与旧格式分文件，不改写任何旧行。两者都要求同步成功。"""
-        row=json.loads(record)
-        if len(row)==8:
-            account,double=account_files()
-            target=refill_file() if row[1]=="refill" else double if row[1]=="repeat" and row[6]==60 else account
-            if row[1]=="case_run":
-                target=case_file()
-            if row[1] in COFFEE and row[6]>=10:
-                target=coffee_file()
-        else:
-            target=MONTHLY_PATH if row[1]=="monthly" else ASSIST_PATH if row[1] in ASSISTS else PATH
-        state_paths.append(target,record,MAX_BYTES)
+        raise RuntimeError("本次结果与报价不一致，未重复操作，余额以下次刷新为准")
 
 
 class Ledger:
-    """从有限的事件流还原尚未得到回执的点击。历史记录不含授权，新任务始终重新确认。"""
+    """一个执行器的一次任务只持有一份防重状态。结束后不把未读清的点击变成新任务的锁。"""
 
-    def __init__(self,storage=None):
-        """storage 可替换成内存实现以便离线验证。默认只在首次真正领取时创建文件。"""
-        self.storage=File() if storage is None else storage
+    def __init__(self):
+        """用资源组或免费项目名作键，最多保留每组当前尚未结束的一次动作。"""
+        self._active={}
         self.owner=None
 
     def bind(self,key):
-        """以两帧验证后的匿名账号限定本次账本。一次执行中不接受第二个身份。"""
+        """以两帧验证后的匿名账号绑定当前任务，不接受执行中换号。"""
         if type(key) is not str or not _OWNER.fullmatch(key) or self.owner not in (None,key):
             raise RuntimeError("本次消费账号未识别或已改变，已停止")
         self.owner=key
 
-    def _state(self):
-        """逐条校验记录的完整性与顺序。缺尾行、重复发起和无来源回执都不能当作已完成。"""
-        try:
-            data=self.storage.read()
-            if len(data)>MAX_BYTES or data and not data.endswith(b"\n"):
-                raise ValueError
-            current={}
-            for raw in data.splitlines():
-                if not 0<len(raw)<=ROW_LIMIT:
-                    raise ValueError
-                row=json.loads(raw)
-                if type(row) is not list or len(row) not in (5,8):
-                    raise ValueError
-                action,name,stamp,before,after,*extra=row
-                if extra:
-                    code,amount,level=extra
-                    token=Ticket(name,stamp,before,"自动·"+code,amount,level)
-                else:
-                    token=Ticket(name,stamp,before)
-                slot=(token.group,token.owner)
-                token.validate(action,after)
-                if action=="pending":
-                    if slot in current or any(token.conflicts(old) for old in current.values()) or len(current)>=MAX_PENDING:
-                        raise ValueError
-                    current[slot]=token
-                elif current.get(slot)==token:
-                    del current[slot]
-                else:
-                    raise ValueError
-            return tuple(current.values()),len(data)
-        except (OSError,ValueError,TypeError,RecursionError,RuntimeError) as exc:
-            raise RuntimeError("无法核对本地领取记录，已保留原文件，没有追加领取") from exc
-
     def pending(self):
-        """只读返回有证据待确认的项目。"""
-        return self._state()[0]
+        """返回本次仍在等待结果的动作快照，供输入看护和本次结算核对。"""
+        return tuple(self._active.values())
 
     def require_clear(self,names,*,preflight=False):
-        """运行前只检查本任务涉及的领取范围。未结算的单份与连刷互相阻止。"""
-        if not names:
-            return
-        if isinstance(self.storage,File) and CHARGES.intersection(names):
+        """在预检和实际消费前核对本机数据归属。已发出的同类动作一律先读结果。"""
+        if CHARGES.intersection(names):
             state_paths.confirm_source()
-        groups={_group(key) for key in names}
-        for token in self.pending():
-            if token.group not in groups:
-                continue
-            if token.owner and (preflight and self.owner is None or self.owner and self.owner!=token.owner):
-                continue
-            raise RuntimeError(f"上次操作待核对  {token.describe()}。请先核实，再到「安全与隐私」逐笔核对")
-
-    def _save(self,token,action,after=None):
-        """追加前重新读盘，防止打开确认框后其他任务改变状态。每行数据不足 128 字节。"""
-        token.validate(action,after)
-        existing,size=self._state()
-        if action=="pending":
-            if any(t.conflicts(token) for t in existing):
-                raise RuntimeError("同类领取仍待核对，本次没有再次点击")
-            if len(existing)>=MAX_PENDING or size+ROW_LIMIT*(len(existing)+2)>MAX_BYTES:
-                raise RuntimeError("领取记录已接近容量上限，未开始新领取")
-        elif token not in existing or token.owner is not None and self.owner!=token.owner:
-            raise RuntimeError("待核对项目已变化，未更新记录")
-        record=[action,token.name,token.stamp,token.before,after]
-        if token.owner:
-            record.extend((token.owner[3:],token.amount,token.level))
-        raw=(json.dumps(record,separators=(",",":"))+"\n").encode("ascii")
-        if len(raw)>ROW_LIMIT:
-            raise RuntimeError("核对记录过长，已停止")
-        try:
-            self.storage.append(raw)
-        except OSError as exc:
-            raise RuntimeError("领取核对记录写入失败，已停止。请先核实游戏内的实际状态") from exc
+        if any(_group(name) in self._active for name in names):
+            raise RuntimeError("本次操作还在等结果，未重复点击")
 
     def begin(self,name,before=None,*,amount=None,level=None):
-        """在点击前写一笔待核对记录，返回本次专用凭据。"""
-        if name in CHARGES and self.owner is None and getattr(self.storage,"persistent",False) is True:
-            raise RuntimeError("消费前必须绑定本次识别的账号")
-        token=Ticket(name,time.time_ns(),before,self.owner if name in CHARGES else None,amount,level)
-        return self.record(token)
+        """用本次已读出的余额、价格和关卡生成一次性凭据，免费操作不携带账号。"""
+        return self.record(Ticket(name,time.time_ns(),before,self.owner if name in CHARGES else None,amount,level))
 
     def record(self,token):
-        """提交本轮已定价凭据。保留写入前的冲突检查及写入后的回读，失败时禁止按下。"""
-        if token.name in CHARGES and (token.owner!=self.owner or
-                not self.owner and getattr(self.storage,"persistent",False) is True):
+        """登记已核实的同号报价。此处只防止本轮重复提交，单次与当日上限仍由原入口约束。"""
+        if not isinstance(token,Ticket):
+            raise RuntimeError("本次操作缺少有效报价")
+        if token.name in CHARGES and (not self.owner or token.owner!=self.owner):
             raise RuntimeError("待提交的费用不属于当前账号")
-        self._save(token,"pending")
-        if token not in self.pending():
-            raise RuntimeError("核对记录未能回读，未点击")
+        token.validate("pending",None)
+        if token.group in self._active:
+            raise RuntimeError("本次操作还在等结果，未重复点击")
+        self._active[token.group]=token
         return token
 
     def finish(self,token,action,after=None):
-        """仅处理指定凭据的结果。checked 表示人工核实，不能用于自动领取或预算结算。"""
-        if not isinstance(token,Ticket) or action=="pending":
-            raise RuntimeError("本次没有可核对的领取")
-        self._save(token,action,after)
-        if token in self.pending():
-            raise RuntimeError("核对结果未能写入，请保留待核对状态")
+        """只有本次实际登记的原对象能结束动作。失败或缺帧都不能用推算值补记到账。"""
+        if (not isinstance(token,Ticket) or self._active.get(token.group) is not token
+                or token.owner is not None and self.owner!=token.owner or action=="pending"):
+            raise RuntimeError("本次结果没有对应的操作，未重复点击")
+        token.validate(action,after)
+        del self._active[token.group]
+
+
+def check_day(ctx,token=None):
+    """本轮授权和消费都要属于同一游戏日，旧日的动作不能记入新日。"""
+    from devtools import energy_clock
+    now=energy_clock.day(int(time.time()))
+    original=getattr(ctx.stop,"_maid49_day",None)
+    if (original is not None and original!=now or token is not None and token.name in CHARGES
+            and energy_clock.day(token.stamp//1_000_000_000)!=now):
+        raise RuntimeError("已跨游戏日，未向新日重复提交")
 
 
 def begin(ctx,name,before=None,*,amount=None,level=None):
-    """消费前重读账号及额度并同步记录。免费项目的独立识别回放仍可不配置文件。"""
+    """按当前账号、报价和额度准备一次操作，在实际发送前登记防重状态。"""
     ledger=vars(ctx).get("ledger")
+    if ledger is not None:
+        check_day(ctx)
     if name in CHARGES:
         session=vars(ctx).get("energy_session")
         if ledger is None or session is None:
@@ -427,7 +261,7 @@ def begin(ctx,name,before=None,*,amount=None,level=None):
             raise RuntimeError("核对账号时发生切窗，未确认本次报价")
         ledger.require_clear((name,))
         if name in TRAVEL:
-            # 开局报价是可见的真实余额，单独记录行程。按下后由同一张收据锁住倒计时。
+            # 用开局时实际可见的余额刷新行程，不能从旧时钟推算定价。
             from devtools import travel_clock
             travel_clock.save(ctx,ledger.owner,before)
             if ctx.task_id=="daily_plan" and (name not in COFFEE or vars(ctx).get("_watch") is None or not ctx.paid):
@@ -477,7 +311,8 @@ def commit_reward(ctx):
             or not token.owner or token.owner!=ctx.ledger.owner or not ctx.paid):
         raise RuntimeError("费用确认和本轮报价不匹配，未领取")
     ctx.check()
-    # 落盘窗口内只检查已完成验号的前台代次，不持松键锁做识别或等待。
+    # 这里只检查刚核实的前台代次，不持松键锁做识别或等待。
+    check_day(ctx,token)
     if vars(ctx).get("_quote_epoch")!=ctx.focus_epoch or ctx.focus_pending.is_set():
         raise RuntimeError("报价后前台发生变化，未确认费用")
     if token.name in COFFEE and ctx.task_id=="daily_plan":
@@ -490,13 +325,12 @@ def commit_reward(ctx):
 
 
 def _register(ctx,token):
-    """仅在账本落盘并回读成功后标记本次操作，不把悬停预览计为尝试。"""
-    # 仅在账本回读成功后登记本轮未结项。跨进程的事实依据仍是账本，界面记录不能解除消费锁。
+    """仅在登记本次操作后标记为已尝试，悬停预览不算一次。"""
     run=vars(ctx).get("run_record")
     if run is not None:
         run.pending.add(token.stamp)
     if token.name in CHARGES:
-        # 持久锁先于输入。重读能检出吞写、缺尾及非预期内容，发现异常即停止，绝不自动解锁。
+        # 输入前占用对应资源组，已按下的动作不能因漏读而重发。
         ctx.claim_attempted=True
         # 仅本轮核准的下一次实际左键可使用此凭据。中断或进程重启后绝不重新生成授权。
         ctx._payment=token
@@ -524,6 +358,7 @@ def finish(ctx,token,after=None,*,settle_plan=False):
         token.validate("settled",after)
     if token is not None:
         if token.owner is not None:
+            check_day(ctx,token)
             session=vars(ctx).get("energy_session")
             # 实机「历练成功」遮住编号。沿用同一前台任务下单时刚绑定的账号，只结清该笔已发出的领取。
             # 重开程序、缺回执、换账号或行程类消费仍需现场读号，不能凭历史记录继续。
@@ -533,16 +368,17 @@ def finish(ctx,token,after=None,*,settle_plan=False):
                       and vars(ctx).get("_sent") is True and getattr(ctx,"phase",None)=="reward_claim")
             if token.name=="case_run":
                 # 周本回执只能结清同次已送达的票据。不得借普通双倍推进计划或复用成功标志。
+                from devtools import case_review
                 received=bool(same_delivery(ctx,token) and session and session.key==token.owner==ctx.ledger.owner
                               and vars(ctx).get("_reward_success") is token and vars(ctx).get("_payment") is token
-                              and vars(ctx).get("_sent") is True and ctx.phase=="case_claim" and ctx.task_id=="case_run")
+                              and vars(ctx).get("_sent") is True and case_review.verified_return(ctx,token))
                 if not received or token not in ctx.ledger.pending():
-                    raise RuntimeError("周本回执未与本次按下对应，保留待核对记录")
+                    raise RuntimeError("周本回执未与本次按下对应，未重复点击")
                 token.validate("settled",after)
                 from devtools import energy_clock
                 energy_clock.observe(ctx,after,settled=True,weekly=True)
             if not received and (session is None or session.verify_account(ctx)!=token.owner):
-                raise RuntimeError("账号与本次消费不一致，保留待核对记录")
+                raise RuntimeError("账号与本次消费不一致，未向其他账号写入余额")
             ctx.check()
         if settle_plan or token.name=="single" and token.owner:
             # 单领和连刷均依据成功页更新精力记录和周常。单领的账本仍记 received，不伪造领后读数。
@@ -551,7 +387,7 @@ def finish(ctx,token,after=None,*,settle_plan=False):
             if not settle_plan and (vars(ctx).get("_reward_success") is not token
                     or token is not vars(ctx).get("_payment") or vars(ctx).get("_sent") is not True
                     or token not in ctx.ledger.pending() or token.owner!=ctx.ledger.owner):
-                raise RuntimeError("单份成功回执与本轮领取不符，保留待核对记录")
+                raise RuntimeError("单份成功回执与本轮领取不符，未重复点击")
             balance=after if settle_plan else token.before-token.cost
             energy_clock.observe(ctx,balance,settled=True,units=token.cost//30)
         if token.name=="refill" and ctx.task_id in ("repeat","daily_plan"):
@@ -559,7 +395,7 @@ def finish(ctx,token,after=None,*,settle_plan=False):
             from devtools import refill
             if (not refill.same_panel(ctx,token.before) or vars(ctx).get("_sent") is not True
                     or vars(ctx).get("_payment") is not token):
-                raise RuntimeError("体力药的使用结果尚未核实，请先核对")
+                raise RuntimeError("体力药的使用结果没有读清，未重复操作")
         if token.name in TRAVEL:
             from devtools import travel_clock
             travel_clock.save(ctx,token.owner,after,ticket=token)

@@ -4,7 +4,7 @@ import re
 import cv2
 import numpy as np
 import vision
-from devtools import city,receipts
+from devtools import city,receipts,menu_recovery
 
 
 # 1080p 国服实机第一排五张完整卡片的横向中心，最右侧露出的第六张卡片不参与点击。
@@ -125,7 +125,8 @@ def reward_target(ctx,page,frame):
 
 def run(ctx,*,preview=False):
     """从菜单或阶段页开始，处理初次核实可领的可见卡片，再返回菜单。预览不点击任何卡片。"""
-    current=city.stable(ctx,read,"阶段计划",initial=city.enter(ctx,"stages"),heading=("阶段计划",TITLE))
+    current=menu_recovery.route(ctx,lambda:city.stable(ctx,read,"阶段计划",initial=city.enter(ctx,"stages"),
+                                                        heading=("阶段计划",TITLE)))
     initial=current.info
     if preview:
         return initial.summary()+"，未领取"

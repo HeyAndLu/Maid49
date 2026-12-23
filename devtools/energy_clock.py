@@ -11,6 +11,7 @@ import time
 
 import cv2
 import win32crypt
+import pywintypes
 
 import vision
 from devtools.daily_plan import COST, Plan
@@ -157,7 +158,7 @@ class Reading:
         # 原数据库不含读数来源，记录可能来自界面或成功回执。不能一律写成领后实测。
         prefix=f"{_date(self.stamp)} {self.origin} {self.value}/{MAX_ENERGY}"
         if self.pending:
-            return prefix+" · 消费后余额待核对，请重读精力"
+            return prefix+" · 余额以下次刷新为准"
         if now<self.stamp:
             return prefix+" · 本机时钟异常，请重读精力"
         value,_=self.projection(now)
@@ -207,11 +208,8 @@ class Daily:
                 or self.progress is not None and (type(self.progress) is not int or not 0<=self.progress<=150)):
             raise ValueError("当日消耗记录异常")
         if self.meter is not None:
-            m=self.meter
-            if (type(m) is not footprints.Meter or type(m.score) is not int or not 0<=m.score<=999
-                    or m.opened!=tuple(v for v in footprints.TARGETS if v<=m.score and v in m.opened)
-                    or m.ready!=tuple(v for v in footprints.TARGETS if v<=m.score and v not in m.opened)):
-                raise ValueError("活跃和足迹记录不符")
+            # 分身和本机使用同一份校验，五档全开后仍保留游戏继续累积的真实分数。
+            footprints.checked_meter(self.meter)
 
     def usage(self):
         """分开展示助手核账总额和漫游任务进度。后者封顶 150，不能与前者相加。"""
@@ -232,14 +230,8 @@ def matches_leftover(plan,saved):
     """核对本次计划 plan 和刚读出的同号余项 saved，返回是否允许按该余项继续。"""
     if type(plan) is not Plan or type(saved) is not Plan:
         return False
-    if plan==saved:
-        return True
-    # 只允许关闭旧行令，不接受变更关卡、次数、预算、药品或其他免费项。每次比较都重新查凭据，
-    # 读账失败交给上层停止。旧凭据没有账号，不能为续跑替用户核销或改写到本号。
-    if not plan.skips_only_passbook(saved):
-        return False
-    from devtools import receipts
-    return any(ticket.name=="passbook" and ticket.owner is None for ticket in receipts.Ledger().pending())
+    # 勾选不再随旧记录变化。只允许继续当前账号实际保存的原方案。
+    return plan==saved
 
 
 class Book:
@@ -602,7 +594,7 @@ def _sunlit_uid(strip,gray,whole):
     return digits
 
 
-def _field_uid(strip,gray,whole):
+def _field_uid(strip,gray,whole,*,proof=None):
     """复核场内浅色地面上的十位角标。输入原角标和灰度图，只有两档字形、三次读数都相同才返回编号。"""
     # 周本地面明暗变化时整行会混入旁边的延迟。只从固定版式提取，不截断、不补齐识别结果。
     # 7×7 顶帽保留细白笔画。国服这一版左下角完整字形实测从 88 到 195，75 和 85 均可独立分开。
@@ -635,6 +627,8 @@ def _field_uid(strip,gray,whole):
     for word,score in rows[:-1]:
         item=_UID.fullmatch("".join(word.split()))
         if item and item[1]!=digits:
+            if proof is not None:
+                proof.disputed=True
             return None
         if item and .88<=score<=1:
             votes+=1
@@ -646,6 +640,8 @@ def _field_uid(strip,gray,whole):
     if len(lines)>1 or lines and lines[0].upper().count("UID")!=1:
         return None
     if lines and (match:=_UID.fullmatch(lines[0])) and match[1]!=digits:
+        if proof is not None:
+            proof.disputed=True
         return None
     return digits
 
@@ -685,7 +681,83 @@ def _entry_uid(strip,whole):
     return line[1]
 
 
-def _uid_frame(strip,*,hub_context=None,trial=False):
+class ReadBalanceAgain(RuntimeError):
+    """只用于开局核号换页后的内部交接。没有写账或消费，调用者必须在历练页重新取数。"""
+
+
+class AccountUnreadable(RuntimeError):
+    """仅表示当前页缺少连续同号证据，不包括换号、账本异常、急停或收费状态不明。"""
+
+
+@dataclass(repr=False)
+class _AccountRead:
+    """一次任务内的临时读号证据。seen 只否决冲突，绝不用于补字、跳过新帧或写入反馈。"""
+    seen:str|None=None
+    # 失败时只给反馈提供固定原因。跨帧保存代号，不保存图像、识别原文和位置。
+    issue:str="ac_layout"
+    recovered:bool=False
+    disputed:bool=False
+
+
+def _corner_uid(strip,whole,proof):
+    """在本帧角标 strip 内排除右侧图标，交叉核对字形、整行与数字。只返回完整编号或空。"""
+    # 原定位框一直读到 x=282，状态图标从 x=236 起。新框保留到 x=225，仍比常见十位
+    # 末端 x=195 多两位以上。更长的版式留给原识别器，不能截十位凑一个看似正确的编号。
+    gray=cv2.cvtColor(strip,cv2.COLOR_BGR2GRAY)
+    area=gray[11:42,31:226]
+    # 亮底采用原场内 7×7 顶帽与 75、85 两档，暗底沿用 139、180。至少一对独立分割
+    # 同时看清前缀、冒号、首末边界及位数。其余分割只要认出不同位数，就不能走本分支。
+    strokes=cv2.morphologyEx(area,cv2.MORPH_TOPHAT,cv2.getStructuringElement(cv2.MORPH_RECT,(7,7)))
+    normal=tuple(_uid_glyphs(area,v) for v in (139,180))
+    bright=tuple(_uid_glyphs(strokes,v) for v in (75,85))
+    layout=next((a for a,b in (normal,bright) if a and a==b),None)
+    if not layout:
+        proof.issue="ac_layout"
+        return None
+    first,end,count=layout
+    # 首位、末位允许窄笔画。末位后留够两位的宽度，不能用固定的右边界假定所有账号末位相同。
+    original=_uid_layout(strip)
+    if (not 6<=count<=10 or end+22>226 or original and original[2]!=count
+            or any(v and v[2]!=count for v in (*normal,*bright))):
+        proof.issue="ac_width"
+        return None
+    # 对照未裁剪的原图。只有带有清晰分隔符的延迟值可以位于编号后，绝不拆开连续数字。
+    labels=["".join(word.split()) for _,word,_ in whole() if "UID" in "".join(word.split()).upper()]
+    raw=re.fullmatch(r"UID[:：#]?([0-9]{6,16})(?:[^0-9]{1,3}[0-9]{1,4}ms)?",labels[0],re.I) if len(labels)==1 else None
+    if labels and (not raw or len(raw[1])!=count):
+        proof.issue="ac_width"
+        return None
+    # 两个前缀框都越过末位，后一个多留两格。两个数字框使用不同边距，保留整位笔画。
+    # 灰度只用于消除背景颜色，不生成新字符。三倍插值和 0.88 下限与主识别器一致。
+    clean=cv2.cvtColor(gray,cv2.COLOR_GRAY2BGR)
+    boxes=((40,14,end+20,38),(42,15,end+22,37),(max(83,first-5),15,end+6,37),(83,14,end+9,38))
+    crops=[cv2.resize(clean[y:b,x:r],None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC) for x,y,r,b in boxes]
+    rows,_=vision.reader().text_recognizer(crops)
+    if len(rows)!=len(boxes) or not all(.88<=score<=1 for _,score in rows):
+        proof.issue="ac_faint"
+        return None
+    digits="".join(rows[-1][0].split())
+    if not re.fullmatch(r"[0-9]{6,10}",digits) or len(digits)!=count or raw and raw[1]!=digits:
+        proof.issue="ac_width"
+        return None
+    for index,(word,_) in enumerate(rows):
+        value="".join(word.split())
+        item=_UID.fullmatch(value) if index<2 else None
+        if (item[1] if item else value if index>=2 else None)!=digits:
+            proof.issue="ac_parts"
+            return None
+    # 未裁剪图没有可靠前缀时，再让原检测器在更宽的独立区域中找到完整的一行，防止只信短框。
+    if not raw:
+        wider,_=vision.reader()(cv2.resize(strip[11:42,31:226],None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC))
+        entry=_UID.fullmatch("".join(wider[0][1].split())) if wider and len(wider)==1 else None
+        if not entry or entry[1]!=digits or not .88<=float(wider[0][2])<=1:
+            proof.issue="ac_parts"
+            return None
+    proof.recovered=True
+    return digits
+
+
+def _uid_frame(strip,*,hub_context=None,trial=False,proof=None):
     """取一帧角标和可选的免费行程控制器，返回该帧一致的编号。不同帧、不同任务之间不保存读数。"""
     if strip.shape!=(45,420,3):
         return None
@@ -699,10 +771,21 @@ def _uid_frame(strip,*,hub_context=None,trial=False):
             rows,_=vision.reader()(cv2.resize(strip,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC))
             detection=tuple(rows or ())
         return detection
-    current=_standard_uid(strip,whole)
+    # 只为已选定的日常和体力读取扩展同帧核对。任何原框中的明确矛盾都不能被新框覆盖。
+    if proof is not None:
+        proof.disputed=False
+    current=_standard_uid(strip,whole,proof=proof)
     if current:
         return current
-    current=_field_uid(strip,cv2.cvtColor(strip,cv2.COLOR_BGR2GRAY),whole)
+    if proof is not None and proof.disputed:
+        proof.issue="ac_parts"
+        return None
+    current=_field_uid(strip,cv2.cvtColor(strip,cv2.COLOR_BGR2GRAY),whole,proof=proof)
+    if not current and proof is not None and not trial and hub_context is None:
+        if proof.disputed:
+            proof.issue="ac_parts"
+            return None
+        return _corner_uid(strip,whole,proof)
     # 补读仅作为本次免费选阶页的附加证据。通用读数、月卡、收费和行程都不走这条路径。
     if not current and trial and hub_context is None:
         return _entry_uid(strip,whole)
@@ -711,7 +794,7 @@ def _uid_frame(strip,*,hub_context=None,trial=False):
     return _hub_uid(hub_context,strip,whole)
 
 
-def _standard_uid(strip,whole):
+def _standard_uid(strip,whole,*,proof=None):
     """先保留原有整行冲突检查，再对实测版式分别读带前缀和纯数字两个区域，返回同值文字或空。"""
     if strip.shape!=(45,420,3):
         return None
@@ -772,12 +855,20 @@ def _standard_uid(strip,whole):
         return None
     entire=_UID.fullmatch("".join(rows[0][0].split()))
     numbers="".join(rows[1][0].split())
+    # 不同的完整读数是同帧矛盾，换另一种裁剪也不能从本帧中选择一个编号。
+    if proof is not None:
+        candidates={item[1] for item in (entire,wide) if item}
+        if re.fullmatch(r"[0-9]{6,16}",numbers):
+            candidates.add(numbers)
+        proof.disputed=len(candidates)>1
     if (not entire or entire[1]!=numbers or len(numbers)!=count
             or wide and wide[1]!=numbers):
         return None
     if glare or light_menu:
         full=_UID.fullmatch("".join(rows[2][0].split()))
         prefix=re.match(r"UID[:：#]?([0-9]+)",raw[0][0],re.I) if raw else None
+        if proof is not None and (full and full[1]!=numbers or prefix and prefix[1]!=numbers):
+            proof.disputed=True
         if not full or full[1]!=numbers or glare and not prefix:
             return None
         # 原图中读到的编号不得与三块独立读数冲突。延迟等尾随文字不参与生成编号。
@@ -813,7 +904,12 @@ def _hub_uid(ctx,strip,whole):
             or np.max(gray[18:35,198:221])>=230 or np.std(gray[18:35,198:221])>22):
         return None
     epoch=ctx.focus_epoch
-    fresh=ctx._pixels()
+    try:
+        fresh=ctx._pixels()
+    except RuntimeError as error:
+        if not vision.dark_frame(error):
+            raise
+        return None
     if not activity_marks.hub(fresh):
         return None
     model=vision.reader()
@@ -854,28 +950,44 @@ def _hub_uid(ctx,strip,whole):
     return digits
 
 
-def _read_identifier(ctx,*,warmup,allow_monthly,trial=False):
+def _read_identifier(ctx,*,warmup,allow_monthly,trial=False,proof=None):
     """只在本模块内存中核对连续两帧的编号。允许首屏淡入和一次换日提示，领后复核不再处理提示。"""
-    # 冷启动实测城市已出现，但第一次读号 87 毫秒即空返。最多读 9 帧，缺字等 240 毫秒，
-    # 正常时只等待原来的 80 毫秒。空读清除连续计数，但不能清除曾经看见的明确身份。
-    seen=None
+    # 保留双帧的 80 毫秒间隔。连续缺失时按重试轮次拉开间隔，不清除曾经看见的明确身份。
+    # proof 只在开局本次调用栈内跨页传递。旧页只作冲突否决，新页的连续计数从零开始。
+    seen=proof.seen if proof is not None else None
     previous=False
     last_epoch=None
     # 护卫选阶动画中原九帧用尽后，同一位置能读清。只给已验号的免费试跑追加一组九帧。
     # 延长的是原观察窗口，保留已见编号和前台代次，不能通过重新调用抹掉两次读数间的冲突。
-    for index in range(18 if trial else 9 if warmup else 2):
+    misses=0
+    for index in range(18 if trial else 12 if warmup else 8):
         ctx.check()
         if index:
-            ctx.wait(.08 if previous else .24)
+            if previous:
+                ctx.wait(.08)
+            elif misses<vision.MAX_RETRIES:
+                misses+=1
+                vision.wait_retry(ctx,misses)
+            elif trial:
+                # 免费试跑选阶沿用较长的淡入窗口，同号的冲突检查始终不重置。
+                ctx.wait(.24)
+            else:
+                break
         # 白底棋盘的备用核对仅限不涉及消费的行程刷新，原流程的账号读数不共用本次证据。
         travel=_travel_check(ctx)
         epoch=getattr(ctx,"focus_epoch",None)
         if last_epoch!=epoch:
             # 不能把切窗前后的两次读数拼成连续帧，保留此前看到的明确账号用于冲突否决。
             previous=False
-        strip=ctx.account_strip()
+        try:
+            strip=ctx.account_strip()
+        except RuntimeError as error:
+            if not vision.dark_frame(error):
+                raise
+            previous=False
+            continue
         # 编号不进入全屏截图、日志、报错或界面。第二帧读数独立核对，不复用上一次候选。
-        current=_uid_frame(strip,hub_context=ctx if travel else None,trial=trial)
+        current=_uid_frame(strip,hub_context=ctx if travel else None,trial=trial,proof=proof)
         if trial and index==3:
             ctx.log("选阶画面正在变化，原地核对本次账号")
         ctx.check()
@@ -883,16 +995,20 @@ def _read_identifier(ctx,*,warmup,allow_monthly,trial=False):
         # 并确认已返回后重新采集第一帧，仍须在原任务里再实读一次同号，禁止用历史号补位。
         if (allow_monthly and not current and index==0 and (guard:=getattr(ctx,"guard_login_reward",None))
                 and guard() is True):
-            current=_uid_frame(ctx.account_strip())
+            current=_uid_frame(ctx.account_strip(),proof=proof)
             ctx.check()
         if not current:
-            if not warmup:
-                return None
             previous=False
             continue
         if seen is not None and current!=seen:
+            if proof is not None:
+                from devtools import feedback
+                feedback.detail(ctx,"ac_conflict")
+                raise RuntimeError("连续核对时读到不同账号")
             return None
         seen=current
+        if proof is not None:
+            proof.seen=seen
         if epoch!=getattr(ctx,"focus_epoch",None) or (epoch is not None and ctx.focus_pending.is_set()):
             previous=False
             continue
@@ -903,10 +1019,81 @@ def _read_identifier(ctx,*,warmup,allow_monthly,trial=False):
     return None
 
 
-def identify(ctx,book,*,warmup=False):
-    """验证账号区的连续两帧，返回本机匿名代号。warmup 允许首屏出字，未读清返回空。"""
-    digits=_read_identifier(ctx,warmup=warmup,allow_monthly=True)
-    return book.identity(digits) if digits else None
+def _retry_identifier(ctx,proof):
+    """在同一个开局、同一个窗口内补读。proof 保留已见编号用于否决换号，各页重新要求连续两帧。"""
+    from devtools import chores,feedback
+    visited=set()
+    original=ctx.phase
+    monthly=ctx.auto_monthly
+    ctx._account_pages=True
+    ctx.auto_monthly=False
+    try:
+        ctx.log("编号暂时看不清，正在换页核对。原计划保留")
+        # 最长路径为城市、主菜单、待办、历练、漫游。每次只换一页，不能重新启动计划或重做领奖。
+        for _ in range(4):
+            ctx.check()
+            feedback.detail(ctx,"ac_single" if proof.seen else proof.issue)
+            arrived=chores.account_page(ctx,visited)
+            if not arrived:
+                # 未看清可以切换的页面，或上次切换尚未证实。留在原地补一轮，禁止盲按 Esc 或重复点。
+                feedback.detail(ctx,"ac_hold")
+                ctx.wait(.24)
+            digits=_read_identifier(ctx,warmup=True,allow_monthly=False,proof=proof)
+            if digits or not arrived:
+                return digits
+        return None
+    finally:
+        # 无论 F9、风险提示或正常返回，都恢复本轮开关。丢弃最后一帧，后续业务从当前页重新取证。
+        ctx._account_pages=False
+        ctx.auto_monthly=monthly
+        ctx._frame=None
+        ctx.phase=original
+
+
+def identify(ctx,book,*,warmup=False,startup=False):
+    """从当前任务的独立双帧返回匿名账号或空。warmup 允许等出字，只有显式 startup 能在开局换页。"""
+    from devtools import feedback
+    # 新补读只用于今日计划、刷新体力和二者指定的预检。核销、领取、行程、试跑等保留原有界限。
+    state=vars(ctx)
+    checking=bool(startup and warmup and ctx.task_id in ("preflight","daily_plan","energy_read")
+                  and not state.get("_account_pages") and not state.get("_reconnecting"))
+    local=(checking or state.get("task_id") in ("daily_plan","energy_read")) and not (
+        state.get("_payment") or state.get("cost_token") or state.get("_monthly")
+        or state.get("_sent") or state.get("_committing") or state.get("claim_attempted"))
+    proof=_AccountRead() if local else None
+    if checking:
+        feedback.detail(ctx,"ac_read")
+    digits=_read_identifier(ctx,warmup=warmup,allow_monthly=True,proof=proof)
+    retried=False
+    if not digits and checking and proof is not None:
+        retried=True
+        digits=_retry_identifier(ctx,proof)
+    if not digits:
+        if proof is not None and warmup:
+            feedback.detail(ctx,"ac_single" if proof.seen else proof.issue)
+            feedback.detail(ctx,"ac_limit" if retried else "ac_missing")
+        return None
+    # 读清与本机归属分开诊断。映射缺失时沿用原账本的拒绝逻辑，不建新的代号绕开历史记录。
+    if proof is not None and proof.recovered:
+        feedback.detail(ctx,"ac_corner")
+    try:
+        owner=book.identity(digits)
+    except (ValueError,OSError,sqlite3.Error,pywintypes.error) as error:
+        if proof is None:
+            raise
+        feedback.detail(ctx,"ac_data")
+        raise RuntimeError("本机账号映射无法核实") from error
+    if proof is not None:
+        ctx.check()
+        # 有原计划绑定才作额外否决。即使跨页读到了另一个稳定编号，也不能改绑到另一个账号。
+        if state.get("cycle_owner") not in (None,owner):
+            feedback.detail(ctx,"ac_conflict")
+            raise RuntimeError("当前账号与原计划不符")
+        if checking:
+            feedback.detail(ctx,"ac_stable")
+            if retried:
+                ctx.log("已连续两帧读清账号，继续核对本轮安排")
+    return owner
 
 
 def monthly_matches(ctx):
@@ -985,16 +1172,22 @@ class Session:
         self._first_key=self.key=current
         return current
 
-    def verify_account(self,ctx):
+    def verify_account(self,ctx,*,startup=False):
         """只以本轮新读的连续双帧验证消费身份，允许短暂缺字。未知、手动别名、换号及余项错号均停止。"""
         if self.profile!=AUTO:
             raise RuntimeError("手动账号不能用作消费凭据，请选择自动识别")
         ctx.check()
         # 明暗变化也可能发生在余额核对时。只重读编号，不重试业务操作或重复确认任何收费。
-        current=identify(ctx,self.book,warmup=True)
-        if (type(current) is not str or not _ANON.fullmatch(current) or self.key not in (None,current)
-                or self.expected not in (None,current)):
-            raise RuntimeError("未确认本次为同一账号，已禁止消费，请确认游戏编号可见")
+        current=identify(ctx,self.book,warmup=True,startup=startup)
+        if type(current) is not str or not _ANON.fullmatch(current):
+            if startup:
+                raise AccountUnreadable("多次核对仍未读清账号编号")
+            raise AccountUnreadable("本页账号编号暂未读清，未确认本次为同一账号")
+        if (self.key not in (None,current) or self.expected not in (None,current)
+                or self._first_key not in (None,current)):
+            from devtools import feedback
+            feedback.detail(ctx,"ac_conflict")
+            raise RuntimeError("当前账号与原计划不符")
         self._accept_owner(current)
         ctx.check()
         return current
@@ -1005,21 +1198,22 @@ class Session:
             return False
         return identify(ctx,self.book,warmup=True)==self.key
 
-    def authorize(self,ctx,kinds,*,expected_account=None):
+    def authorize(self,ctx,kinds,*,expected_account=None,startup=False):
         """进入消费流程前实读账号。可选的计划账号只能额外否决，不得代替本次识别或余项检查。"""
         self.payment=True
-        current=self.verify_account(ctx)
+        # 只有今日计划的首笔授权可以导航。后续核账和周本内部调用默认只复读，不移动页面。
+        current=self.verify_account(ctx,startup=startup)
         if expected_account is not None and current!=expected_account:
             raise RuntimeError("和计划中核对的账号不同，未开始本次消费")
         ctx.ledger.bind(current)
         ctx.ledger.require_clear(kinds)
         ctx.check()
 
-    def bind(self,ctx,*,warmup=False):
+    def bind(self,ctx,*,warmup=False,startup=False):
         """自动识别在进城和历练页各有一次机会。未识别时绝不沿用上个窗口或账号。"""
         if self.key is None and self.attempts<2:
             self.attempts+=1
-            self._accept_owner(identify(ctx,self.book,warmup=warmup))
+            self._accept_owner(identify(ctx,self.book,warmup=warmup,startup=startup))
         return self.key
 
     def _free_owner(self,ctx):
@@ -1076,20 +1270,21 @@ class Session:
 
     def _case_claim(self,ctx,ticket,value,pending,settled,units):
         """只核对本轮已发送的周本收据，返回其账号。成功凭据与待核账凭据都不能移用到普通任务。"""
-        from devtools import receipts
+        from devtools import case_review,receipts
         state=vars(ctx)
         ledger=state.get("ledger")
         # 必须在原前台区间、同一游戏窗口内，且下单凭据仍被独立账本锁住。任何失败均保留原锁。
         if (not isinstance(ticket,receipts.Ticket) or ticket.name!="case_run"
                 or ticket.cost!=CASE_COST or units!=1 or pending==settled
-                or not self.case_ready(ctx) or getattr(ctx,"phase",None)!="case_claim"
+                or not self.case_ready(ctx) or pending and getattr(ctx,"phase",None)!="case_claim"
+                or settled and not case_review.verified_return(ctx,ticket)
                 or ticket.owner!=self.key or state.get("_sent") is not True or not receipts.same_delivery(ctx,ticket)
                 or ticket not in ledger.pending()):
             raise RuntimeError("周本收据、金额或本轮账号不符，未记录精力")
         # 只允许同一张票据从按下前余额结转一次。没有成功页不能写入 60 点消耗。
         if (pending and (value!=ticket.before or self._pending_ticket is not None)
                 or settled and (value!=ticket.before-CASE_COST or state.get("_reward_success") is not ticket
-                                or self._pending_ticket is not None and self._pending_ticket is not ticket)):
+                                or self._pending_ticket is not ticket)):
             raise RuntimeError("本次周本余额或成功回执不符，保留待核对记录")
         ctx.check()
         return self.key
@@ -1139,8 +1334,8 @@ class Session:
             ctx.on_update("energy",(key,measured))
         ctx.check()
 
-    def read(self,ctx,value,*,pending=False,settled=False,units=1,weekly=False,clock=None,trial_entry=None):
-        """保存实读值或结算扣减。clock 只带独立刷新时的账号、前台代次及下一点时刻，不授权消费。"""
+    def read(self,ctx,value,*,pending=False,settled=False,units=1,weekly=False,clock=None,trial_entry=None,opening=False):
+        """保存实读值或扣减。clock 为独立刷新时钟，opening 仅用于正常日常第一笔体力观察，换页后须重读。"""
         if any(type(flag) is not bool for flag in (weekly,pending,settled)):
             raise ValueError("精力记账状态无效")
         if type(units) is not int or units not in (1,2) or units==2 and not settled:
@@ -1152,6 +1347,8 @@ class Session:
         # 日常开局、换号、账本不符或跨页读数仍按原规则重新识别，不把本地记录当作消费凭据。
         from devtools import receipts
         ticket=vars(ctx).get("_payment")
+        if (pending or settled) and isinstance(ticket,receipts.Ticket):
+            receipts.check_day(ctx,ticket)
         # 周本选阶页可先实读余额。进入周本领奖后，普通记账分支不能跳过对专用收据的验证。
         if not weekly and (isinstance(ticket,receipts.Ticket) and ticket.name=="case_run"
                            or vars(ctx).get("task_id")=="case_run" and (pending or settled)):
@@ -1163,7 +1360,21 @@ class Session:
                     and (pending and value==ticket.before or settled and value==ticket.before-ticket.cost
                          and units*COST==ticket.cost))
         paid=self.payment or self.profile==AUTO and (self.expected is not None or self.plan and self.plan.rows)
-        if trial_entry is not None:
+        if opening:
+            # 只有普通日常第一次只读余额才可离开当前页。复打、补药、选阶、待核回执和已发出的操作均不可进入。
+            if (opening is not True or ctx.task_id!="daily_plan" or ctx.phase!="energy_meter"
+                    or not self.payment or not self.plan or not self.plan.rows or not self.key
+                    or self.key!=ctx.ledger.owner or self.last is not None or self.completed or self._pending_ticket
+                    or pending or settled or weekly or ticket or units!=1 or clock is not None or trial_entry is not None
+                    or ctx.claim_attempted or any(vars(ctx).get(k) for k in ("_sent","_committing","cost_token","_monthly"))):
+                raise RuntimeError("当前并非日常开局，未切换体力页面")
+            frame,epoch=ctx._frame,ctx.focus_epoch
+            key=self.verify_account(ctx,startup=True)
+            # 补读结束会主动废弃旧画面。切窗或月卡处理也必须作废当时的余额，不允许拿旧值新记账。
+            if (frame is None or frame is not ctx._frame or epoch!=ctx.focus_epoch
+                    or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
+                raise ReadBalanceAgain("核对账号后需要重新读取当前体力")
+        elif trial_entry is not None:
             # 仅同步本号选阶页的实读值。入口与消费记账、恢复校时、使用道具及其他会话互斥。
             if paid or pending or settled or ticket or weekly or clock is not None or units!=1:
                 raise RuntimeError("试跑余额不可用于结算")
@@ -1217,6 +1428,11 @@ class Session:
                     from devtools import weekly_plan
                     weekly_plan.record(ctx,ticket)
         else:
+            # 玩家可以看到本次体力，但这条临时读数不会写进旧号，更不能成为正常日常的消费凭证。
+            if ctx.task_id=="energy_read":
+                from devtools import feedback
+                feedback.detail(ctx,"ac_temp")
+                ctx.log("已读到体力，左下角 UID 还没核实。仅本次显示，不记入其他账号")
             measured=Reading(stamp,value,self.reserve,0,pending,by_receipt=settled)
         # 成功提交之后才发布进度并取消余项检查。失败的事务不得推进内存计数。
         self.expected=None

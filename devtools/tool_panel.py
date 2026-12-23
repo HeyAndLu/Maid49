@@ -53,6 +53,9 @@ class Session:
                 story_skip.watch(self.stop,log,fight=self.fight)
         except Exception as exc:
             self.error=desktop.release_warning(exc)
+            if self.error and desktop.session_guard.desk is not None:
+                desktop.session_guard.desk.unsafe=True
+                desktop.session_guard.desk.cancel("小工具松键未确认")
             if not self.error and not (isinstance(exc,desktop.Stopped) and
                                        (self.withdrawn or getattr(self.stop,"_maid49_f9",False))):
                 self.error=safety.error_text(exc)
@@ -91,7 +94,7 @@ class Panel:
         card=owner._card(page,"自动战斗")
         self._line(card,self.battle)
         owner._note(card,"游戏里选简化模式。你来进战，阿芙用当前角色出招。")
-        owner._note(card,"两个工具可以一起开。F9 一键停下。",theme.ROSE)
+        owner._note(card,"两个工具可以一起开。后台请在分身窗口按 F9，或点「停止分身」。",theme.ROSE)
 
     def _line(self,card,var):
         """放置可立即使用的开关和状态提示。"""
@@ -121,7 +124,7 @@ class Panel:
     def paint(self):
         """反映是否正在运行、交还控制或等待任务结束。独立工具始终服从主任务的独占权。"""
         app=self.owner
-        disabled=app.offline or app.closing
+        disabled=app.offline or app.closing or app.desk.occupied or app.desk.background and (app.busy or bool(app.desk.host.waiting))
         for item in self.items:
             item.configure(state="disabled" if disabled else "normal")
         for var,badge in self.labels:
@@ -131,6 +134,9 @@ class Panel:
                 active=True
             elif var.get() and (app.busy or app.waiting or app.pending):
                 text="任务结束后开启"
+            elif var.get() and app.desk.background and app.desk.host.tools:
+                text="后台已开启"
+                active=True
             elif var.get() and self.live is not None and not self.live.withdrawn:
                 text="已开启"
                 active=True
@@ -143,13 +149,28 @@ class Panel:
 
     def changed(self,*_):
         """收到开关变化，在原会话切换，不额外启动日常或重启游戏。"""
+        if self.owner.desk.background:
+            from devtools import desk_order
+            if not self.owner.desk.host.start("tools",desk_order.switches(self.owner)):
+                self.cancel()
+            self.owner.refresh()
+            return
         self.sync()
         self.owner.refresh()
 
     def sync(self):
         """空闲时按玩家的独立开关启动一个会话。关掉其中一个，另外一个仍可工作。"""
         app=self.owner
+        if app.desk.background:
+            # 主端只按显式操作下发。任务终态、切页或定时刷新都不能在主桌面另起一个工具线程。
+            self.paint()
+            return
         story,battle=self.story.get(),self.battle.get()
+        if app.desk.occupied:
+            # 主桌面保留给分身，子端启动游戏时也不允许并开独立剧情或战斗输入。
+            self.cancel()
+            self.paint()
+            return
         if not (story or battle):
             self.transfer()
         elif self.live is not None:

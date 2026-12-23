@@ -12,7 +12,9 @@ from devtools import field
 LEVELS=((20,688),(40,602),(60,516),(80,429),(100,342))
 # 顺序与礼物中心完全一致，最终验收要求每一档都有勾，不能仅检查个数。
 TARGETS=tuple(level for level,_ in LEVELS)
+# GOAL 只表示末档门槛。总分按左下实读数字的三位宽度校验，达到末档后仍可继续累积。
 GOAL=TARGETS[-1]
+MAX_SCORE=999
 
 
 @dataclass(frozen=True)
@@ -29,7 +31,7 @@ class Meter:
 
     def describe(self):
         """给界面和日志同一份实测结果。缺分和满分漏领分别提示，绝不推算到账。"""
-        title=f"活跃 {self.score}/{GOAL} · 足迹已领 {len(self.opened)}/{len(TARGETS)}"
+        title=f"活跃 {self.score} · 足迹已领 {len(self.opened)}/{len(TARGETS)}"
         if self.complete:
             return title+" · 五档已核实"
         if self.score<GOAL:
@@ -43,6 +45,20 @@ class Meter:
             return vision.Label(f"足迹{value}",328,dict(LEVELS)[value])
 
 
+def checked_meter(meter):
+    """检查本机账本或分身传回的分数和两组档位，返回原值。未读到的空值由调用方另行处理。"""
+    if (type(meter) is not Meter or type(meter.score) is not int or not 0<=meter.score<=MAX_SCORE
+            or any(type(row) is not tuple or len(row)>len(TARGETS) or any(type(n) is not int for n in row)
+                   for row in (meter.opened,meter.ready))):
+        raise ValueError("活跃和足迹记录不符")
+    # 已到门槛的礼物须按顺序恰好出现在两组中的一组。不补全漏读、不把分数折算成勾。
+    earned=tuple(n for n in TARGETS if n<=meter.score)
+    if (meter.opened!=tuple(n for n in earned if n in meter.opened)
+            or meter.ready!=tuple(n for n in earned if n not in meter.opened)):
+        raise ValueError("活跃和足迹记录不符")
+    return meter
+
+
 def _numbers(frame,page):
     """只读真实总分。五档刻度是固定常量，图案与分数是否对应统一交给 read 判断。"""
     # 左下实机偶尔把装饰读成“.70”或“80.”。只去掉首尾点，不猜改数字。
@@ -50,7 +66,7 @@ def _numbers(frame,page):
     def score(text):
         """实机可累积到 130 以上。100 是最后一档门槛，显示保留游戏的实际分数。"""
         text=text.strip(".。")
-        if text.isascii() and text.isdigit() and 1<=len(text)<=3:
+        if text.isascii() and text.isdigit() and 1<=len(text)<=len(str(MAX_SCORE)):
             return int(text)
         return None
     if len(totals)==1 and (value:=score(totals[0])) is not None:

@@ -83,10 +83,10 @@ def remember(ctx, *, precision=False):
 
 def battle_header(page):
     """国服 PC 标题为小字号上下两行。战斗降到 0.61 分时额外要求同列的设置标题。"""
-    if page.only(("战斗",), HEADER):
+    if page.exact(("战斗",),HEADER):
         return True
     return bool(page.only(("设置",), (76, 31, 169, 65)) and
-                sum(t.text == "战斗" and 83 <= t.x <= 169 and 67 <= t.y <= 100 and t.confidence >= .60
+                sum(t.text == "战斗" and 83 <= t.x <= 169 and 67 <= t.y <= 100 and t.confidence>vision.PAGE_SCORE
                     for t in page.labels) == 1)
 
 
@@ -176,13 +176,26 @@ def ensure_simple(ctx):
         from devtools import affairs
         desk=affairs.target(page,"vine_open",frame)
         if desk and not page.has("结算","暂停","挑战中","放弃","确定"):
+            epoch=ctx.focus_epoch
+            for new_frame in vision.samples(ctx,observe_only=True):
+                if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
+                    raise RuntimeError("核实牌桌期间切窗，原目标已失效")
+                if not vision.clear_frame(new_frame):
+                    continue
+                try:
+                    fresh=panels.scene(new_frame,gate=False)
+                except vision.TimedOverlay:
+                    continue
+                if fresh.blocking_notice() or fresh.has("结算","暂停","挑战中","放弃","确定","确认","取消"):
+                    raise RuntimeError("牌桌旁出现其他交互，未打开菜单")
+                if (desk.near(affairs.target(fresh,"vine_open",new_frame))
+                        and panels.verify(ctx,frame,desk,"menu",fresh=new_frame)):
+                    break
+            else:
+                raise RuntimeError("多次未读清原牌桌旁的探索界面，未打开菜单")
             ctx.check()
-            fresh,new_frame=panels.start(ctx)
-            if (fresh.has("结算","暂停","挑战中","放弃","确定")
-                    or not desk.near(affairs.target(fresh,"vine_open",new_frame))
-                    or not panels.verify(ctx,frame,desk,"menu",fresh=new_frame)):
+            if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set() or new_frame is not ctx._frame:
                 raise RuntimeError("牌桌旁的探索界面发生变化，未打开菜单")
-            ctx.check()
             ctx.key("esc",.06)
             changed=panels.simple(ctx)
             return "已切换到简化模式，原为经典模式" if changed else "保持简化模式，没有更改设置"
@@ -193,14 +206,35 @@ def ensure_simple(ctx):
 
 def select_simple(ctx):
     """从探索、菜单或战斗设置页确认简化模式，只有本次实际切换并复查成功才返回真。"""
-    def observe():
-        """分开采集两帧并核对前台，返回前后两次文字和第二帧画面。"""
-        first = vision.scan(ctx.frame()).safe()
-        ctx.wait(.15)
-        frame = ctx.frame()
-        second = vision.scan(frame).safe()
-        ctx.check()
-        return first, second, frame
+    def observe(*,opened=None,attempted=False):
+        """连续确认同一导航页或模式行。opened 为展开前的模式；切换后只看结果，不再次选项。"""
+        first=None
+        epoch=ctx.focus_epoch
+        for frame in vision.pairs(ctx,pause=.15):
+            if frame is None or epoch!=ctx.focus_epoch or ctx.frame_epoch!=epoch:
+                epoch=ctx.focus_epoch
+                first=None
+                continue
+            second=vision.recognized(frame).safe()
+            if second.has("未解锁","无法切换","确认","取消"):
+                raise RuntimeError("战斗设置出现其他提示，未继续选择")
+            if first is not None:
+                if opened is not None:
+                    option=menu_option(second,opened)
+                    valid=option and option.near(menu_option(first,opened))
+                else:
+                    valid=decide(first,second,attempted=attempted)!="停止"
+                    if not attempted:
+                        valid=valid or any(check(first) and check(second) for check in
+                                           (vision.Page.world,vision.Page.main_menu,vision.Page.graphics))
+                if valid:
+                    ctx.check()
+                    if epoch==ctx.focus_epoch and not ctx.focus_pending.is_set() and frame is ctx._frame:
+                        return first,second,frame
+                    first=None
+                    continue
+            first=second
+        raise RuntimeError("战斗设置多次双帧核对仍未确认同一页面或操作模式，未重复操作")
 
     before, after, frame = observe()
     # 兼容从大世界或主菜单直接启动，每一段都要求连续两帧识别一致，最多经过三次导航。
@@ -218,19 +252,19 @@ def select_simple(ctx):
     if choice != "尝试选择简化模式" or after.has("未解锁", "无法切换", "确认", "取消"):
         raise RuntimeError("未找到稳定可用的操作模式选择行，未点击")
     previous = mode_row(after)
-    vision.unchanged(ctx, frame, previous)
+    vision.unchanged(ctx, frame, previous,progressive=True)
     ctx.click(previous.x, previous.y)
     ctx.wait(.55)
 
-    before, after, frame = observe()
+    before, after, frame = observe(opened=previous)
     option = menu_option(after, previous)
     if not option or not option.near(menu_option(before, previous)):
         raise RuntimeError("无法确认简化模式下拉选项，已停止，未点击选项")
-    vision.unchanged(ctx, frame, option)
+    vision.unchanged(ctx, frame, option,progressive=True)
     ctx.click(option.x, option.y)
     ctx.wait(.75)
 
-    before, after, _ = observe()
+    before, after, _ = observe(attempted=True)
     result = decide(before, after, attempted=True)
     if result != "已切换到简化模式":
         raise RuntimeError("切换后未能确认简化模式，不重复操作，请检查设置")

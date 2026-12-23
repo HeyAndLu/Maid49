@@ -171,12 +171,6 @@ class Plan:
             return None
         return replace(self,rows=missing,cap=sum(row.runs for row in missing)*COST,stabilizers=0,travel="off",cases=())
 
-    def skips_only_passbook(self,saved):
-        """比较本次计划与同号当日余项 saved，只有从勾选行令改为跳过这一处差异才返回真。"""
-        # 仅比较选择，不在计划模型里读账。调用方还须核实旧行令凭据确实未结清。
-        return (type(saved) is Plan and saved.passbook and not self.passbook
-                and self==replace(saved,passbook=False))
-
     def describe(self,balance):
         """离线展示假定余额下各本次数、合计和预计余额，实际运行必须重新读取。"""
         rows=self.allocate(balance)

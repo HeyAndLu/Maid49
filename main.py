@@ -96,8 +96,6 @@ def main():
                 print(item)
             for item in tasks.recovery.history():
                 print(item)
-            for token in tasks.receipts.Ledger().pending():
-                print("待核对  "+token.describe())
         elif flags.status:
             game = desktop.locate()
             print("游戏窗口", *game.size, "前台" if desktop.gui.GetForegroundWindow() == game.hwnd else "后台")
@@ -105,12 +103,32 @@ def main():
                 print("权限不匹配或无法核实，仅可识别")
         else:
             from app import Assistant, tk
-            window = tk.Tk()
-            # 组装主题和导航后再显示窗口，避免启动时逐层展示未完成的控件。
-            window.withdraw()
-            Assistant(window)
-            window.deiconify()
-            window.mainloop()
+            from devtools import desk_link
+            # 先核实真实桌面。外部会话若没有本包主端许可，不能回落到可输入的普通模式。
+            try:
+                action=desk_link.activation()
+                if action is None:
+                    return tasks.EXIT_OK
+                existing=desk_link.attach()
+            except RuntimeError as exc:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None,str(exc),"49号女仆 · 桌面分身",48)
+                return tasks.EXIT_OK
+            try:
+                window = tk.Tk()
+                # 组装主题和导航后再显示窗口，避免启动时逐层展示未完成的控件。
+                window.withdraw()
+                assistant=Assistant(window)
+                # 只在用户明确请求时显示已有分身界面，后台启动不遮挡游戏或另开第二个执行器。
+                if session_guard.desk is None:
+                    # 主界面重开只接回已核对的查看器。子端保留原进程、原任务和本地看护。
+                    assistant.desk.viewer=existing
+                    window.deiconify()
+                assistant.desk.ready(action)
+                window.mainloop()
+            finally:
+                if session_guard.desk is not None:
+                    session_guard.desk.close()
     except Exception as exc:
         # 看护或松键异常优先于 F9 和外层的普通停止。只显示白名单原因及固定警告。
         warning=desktop.release_warning(exc)

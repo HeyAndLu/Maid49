@@ -21,9 +21,11 @@ def _start(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,expecte
     bound_game 和 expected_account 用来锁定计划衔接时的窗口与账号，不替代界面实读。
     task_key 和 task_plan 指向用户确认的原任务及清单，预检不能扩大该任务的领取或导航范围。
     """
-    # 启动检查独立记账。未处理的旧收据必须在申请焦点及任何游戏输入之前拦下。
+    # 仅按本次勾选判断是否涉及消费，不从历史领取记录推算新任务的权限。
     paid=bool(receipts.CHARGES.intersection(kinds))
-    with desktop.exclusive(),run_history.managed("preflight",True,paid,on_update,log,stop) as (prefs,history):
+    # 本人手动切回仅在首次交接前等候。收据核对和所有游戏输入仍在查看器确认只读后进行。
+    manual=(stop,log,wait) if not settings.focus_game and bound_game is None else None
+    with desktop.exclusive(manual_start=manual) as original,run_history.managed("preflight",True,paid,on_update,log,stop) as (prefs,history):
         history.stage("foreground")
         _alive(stop)
         receipts.Ledger().require_clear(kinds,preflight=True)
@@ -34,7 +36,9 @@ def _start(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,expecte
             raise RuntimeError("有多个游戏进程，未接管任何窗口")
         # 不能把玩家新开的窗口当作原任务。一旦进程变化，只允许玩家重新发起。
         _alive(stop)
-        game=desktop.locate(restore=settings.focus_game,stop=stop,expected_pid=next(iter(existing)),expected_game=bound_game)
+        game=desktop.locate_ready(stop,next(iter(existing)),restore=settings.focus_game,expected_game=bound_game or original)
+        if original is not None:
+            original.verify()
         freshly_opened=bound_game is not None and getattr(stop,"_maid49_opened",None)==bound_game
         if freshly_opened:
             # 只在启动器交接到第一帧之间允许原客户区平移。进程创建时刻、文件、窗口句柄
@@ -78,13 +82,33 @@ def _start(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,expecte
         # 先拦截本帧的更新和身份验证。仅明确的资源检查进度可以等待，绝不点确认或换进程。
         first=duel.sample(ctx)
         page=vision.scan(first) if first is not None else None
-        progress=hot_update.check(page,allow_progress=True) if page is not None else None
+        progress=hot_update.check(page,allow_progress=True,frame=first) if page is not None else None
+        if task_key in ("energy_read","travel_read","daily_plan","sequence") and not freshly_opened:
+            # 重接时右侧整列可能在淡入。单个同位标记也能触发补读，但不能依据单标记进城。
+            pending_title=False
+            for number in range(1,vision.MAX_RETRIES+1):
+                if page is None or progress is not None or page.at_start() or page.world() or page.main_menu():
+                    break
+                positions={"公告":276,"设置":377,"登出":477,"修复":577,"退出":998}
+                pending_title=pending_title or any(abs(t.x-1858)<=35 and t.confidence>=.55
+                    and abs(t.y-positions.get(t.text,-100))<32 for t in page.labels)
+                if (not pending_title or page.blocking_notice() or page.has("待办事项","进入历练","日常营业",
+                        "暂停中","重新登录","验证码","扫码登录","选择服务器","协议","领取奖励","已获得")):
+                    break
+                vision.wait_retry(ctx,number)
+                first=duel.sample(ctx)
+                page=vision.scan(first) if first is not None else None
+                progress=hot_update.check(page,allow_progress=True,frame=first) if page is not None else None
         # 只有本轮官方入口刚拉起的同一窗口可能还在片头。这个标记只使用一次，
         # 未识别的片头允许等候，仍需由恢复流程独立核准已登录开始页后才可输入。
         if freshly_opened or page is None or progress is not None or page.at_start():
+            from devtools import job_catalog
+            if job_catalog.needs_scene(task_key,settings):
+                raise RuntimeError("本次操作需要原游戏现场，未执行进城")
             log("已核实游戏窗口，等待已登录开始页或城市场景")
             ctx._loading=True
-            recovery.return_to_city(ctx,dismiss=False)
+            # 只有本次已确认且确实要进入城市的任务发出一次进城意图。开启动器、核实画面都不进此处。
+            recovery.return_to_city(ctx,dismiss=False,progress_seen=progress is not None,enter_task=task_key)
             log("已连续核实两帧城市场景")
         ctx._loading=False
         ctx.check()
@@ -99,7 +123,12 @@ def _start(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,expecte
             ctx._travel_preflight=(task_key=="travel_read" and not paid and not ctx.auto_monthly and task_plan is None)
             try:
                 with closing(energy_clock.Book()) as book:
-                    if energy_clock.identify(ctx,book,warmup=True)!=expected_account:
+                    # 等待恢复、周本后续跑的日常也必须按原账号核对。周本本身仍从原入口接手。
+                    probe=task_key in ("daily_plan","energy_read") and "case_run" not in kinds
+                    owner=energy_clock.identify(ctx,book,warmup=True,startup=probe)
+                    if owner is None and probe:
+                        raise RuntimeError("多次核对仍未读清账号编号")
+                    if owner!=expected_account:
                         raise RuntimeError("重新进入后账号不符或无法核对，未领取或消费")
             finally:
                 ctx._travel_preflight=False

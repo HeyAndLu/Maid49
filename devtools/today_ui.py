@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import messagebox,ttk
 
 from app import label,FONT,INK,TEAL,LIGHT,DIM,PAPER,RED,CASE_CREDIT
-from devtools import daily_plan as dp,energy_clock as ec,gear,tiers,desk_theme as theme,receipts,monthly
+from devtools import daily_plan as dp,energy_clock as ec,gear,tiers,desk_theme as theme,monthly
 from devtools import travel_clock
 
 
@@ -29,6 +29,8 @@ class Editor:
         root=owner.root
         self.rows=[]
         self.phase=0
+        # 仅在当前执行段显示，不将另一桌面的执行项写回本机可编辑的副本安排。
+        self.live_item=None
         self.current=None
         self.current_key=None
         # 本次打开后只有执行任务或主动更新发来的完整自动账号键可绑定余项。缓存只供倒计时。
@@ -43,7 +45,6 @@ class Editor:
         self.cases={}
         self.travels={}
         self.travel_amount=None
-        self.pass_pending=False
         self.boost=tk.BooleanVar(root,True)
         self.drain=tk.BooleanVar(root,False)
         self.long_mode=tk.BooleanVar(root,False)
@@ -67,7 +68,6 @@ class Editor:
         self.picks={k:tk.BooleanVar(root,True) for k in FREE}
         self._home(owner.pages["today"])
         # 仅在新窗口初始化、尚未载入用户方案时调整默认勾选，不覆盖后来的显式选择。
-        self.pending_notice(initial=True)
         self._weekly(owner.pages["weekly"])
         self._rail()
         self.loading=False
@@ -155,8 +155,10 @@ class Editor:
         box.pack(fill="x",pady=(6,4))
         # 空计划没有伪造的表格行。给出当前实际执行范围，保留载入和保存入口。
         self.empty=empty=tk.Frame(box,bg=theme.QUIET,padx=14,pady=12)
-        label(empty," 暂未安排副本",10,INK,True,image=theme.icon(empty,"daily",TEAL,20),compound="left").pack(side="left")
-        label(empty,"在上方挑一个加入吧",9,DIM).pack(side="right")
+        self.empty_title=label(empty," 暂未安排副本",10,INK,True,image=theme.icon(empty,"daily",TEAL,20),compound="left")
+        self.empty_title.pack(side="left")
+        self.empty_note=label(empty,"在上方挑一个加入吧",9,DIM)
+        self.empty_note.pack(side="right")
         self.table=ttk.Treeview(box,columns=("order","name","tier","runs"),show="headings",
                                 height=2,selectmode="browse",style="Daily.Treeview")
         for key,name,width,flex in (("order","顺序",44,False),("name","目标副本",120,True),
@@ -171,10 +173,15 @@ class Editor:
         for action in ("<ButtonRelease-1>","<KeyRelease-Up>","<KeyRelease-Down>","<Return>"):
             self.table.bind(action,self.copy_selected)
         tools=ui._row(card)
+        # 保存和载入一直可用。只有主动编辑计划时才显示四个选中行操作，窄窗不挤占预算。
+        self.edit_toggle=ui._btn(tools,"调整顺序与内容  ▾",self.toggle_edits,style="Plain")
+        self.edit_toggle.configure(padding=(6,4))
+        self.edits=tk.Frame(card,bg=PAPER)
         self.edit_buttons=[]
         for name,command in (("上移",lambda:self.move(-1)),("下移",lambda:self.move(1)),
                              ("替换选中",self.update_selected),("移除",self.remove),("保存",self.save),("载入",self.load)):
-            widget=ui._btn(tools,name,command,style="Plain" if name not in ("载入","保存") else "Soft")
+            holder=tools if name in ("载入","保存") else self.edits
+            widget=ui._btn(holder,name,command,style="Plain" if holder is self.edits else "Soft")
             widget.configure(padding=(7,4))
             widget.pack(side="right" if name in ("载入","保存") else "left",padx=(0,4))
             if name not in ("载入","保存"):
@@ -219,7 +226,7 @@ class Editor:
         self.travel_hint=ui._note(options,"")
         line=ui._row(options)
         self.lasting=ui._toggle(line,self.long_mode,"长期运行")
-        self.lasting.configure(command=self.long_changed)
+        self.lasting.configure(command=self.change_schedule)
         self.lasting.pack(side="left")
         self.next_run=label(line,"",9,TEAL)
         self.next_run.pack(side="left",padx=6)
@@ -237,45 +244,31 @@ class Editor:
         monthly_toggle=ui._toggle(free,ui.auto_monthly,"领取当日月卡")
         monthly_toggle.configure(command=ui.save_monthly_choice)
         monthly_toggle.pack(fill="x")
-        self.free_warning=ui._note(free,"",RED)
-        self.free_warning.pack_forget()
+
+    def waiting(self):
+        """返回本机或当前分身已确认的等待状态，绝不在主端创建第二份唤醒计划。"""
+        ui=self.owner
+        return bool(ui.waiting or ui.desk.background and ui.desk.host.waiting)
+
+    def change_schedule(self):
+        """只有用户主动取消勾选才撤销等待。接收回执、刷新、收尾均不能触发停止指令。"""
+        if not self.long_mode.get() and self.waiting() and not self.owner.busy:
+            if self.owner.desk.background:
+                self.owner.stop_all()
+            else:
+                self.owner.cancel()
+        self.long_changed()
 
     def long_changed(self):
-        """仅主动勾选并确认今日计划后才启动。取消勾选时立即取消既有等待。"""
+        """只更新等待说明和附属选项。重新勾选仍须确认今日计划才会运行。"""
         if self.long_mode.get():
             self.stuck_choice.pack(anchor="w",padx=(24,0),pady=(1,2))
         else:
             self.finish_stuck.set(False)
             self.stuck_choice.pack_forget()
-            if self.owner.waiting and not self.owner.busy:
-                self.owner.cancel()
-        if not self.owner.waiting:
+        if not self.waiting():
             self.next_run.configure(text="完成后关游戏，体力够了或次日 04:00 再开" if self.long_mode.get()
                                     else "本次跑完，留在助手里")
-
-    def pending_notice(self,*,initial=False):
-        """刷新待核提示，不改变玩家勾选。待核行令另在本轮快照跳过，其他领取保持原有保护。"""
-        if self.owner.offline:
-            return
-        try:
-            # 行令凭据没有账号字段，旧记录会挡住包含行令的整个计划。其余项目继续让执行器独立核验。
-            pending={row.name for row in receipts.Ledger().pending()}
-        except (OSError,RuntimeError,ValueError):
-            message="暂时无法读取领取记录。运行前请到「安全与隐私」核对。"
-        else:
-            self.pass_pending="passbook" in pending
-            if not pending.intersection(("passbook","monthly")):
-                self.free_warning.pack_forget()
-                return
-            warnings=[]
-            if "passbook" in pending:
-                warnings.append("行令待核，本轮跳过。")
-            if "monthly" in pending:
-                warnings.append("上次月卡结果待核对，助手不会再次点击领取。")
-            message="".join(warnings)+" 请到「安全与隐私」查看。"
-        self.free_warning.configure(text=message)
-        self.free_warning.pack(fill="x",pady=(3,0))
-        return message
 
     def _fit_switches(self,event=None):
         """免费项目在小窗分两行，不让后两项被截掉。"""
@@ -370,12 +363,57 @@ class Editor:
             bubble.configure(pady=1 if compact else 3)
         self.owner.rail.configure(pady=9 if compact else 15)
 
+    def show_item(self,value):
+        """校验并显示联动任务的实际项目。返回是否可展示，缺一条读数只撤下项目名，不中止任务。"""
+        from devtools import sequence
+        ui=self.owner
+        if not ui.busy or ui.active!="sequence":
+            return False
+        try:
+            self.live_item=sequence.item_caption(value)
+        except (ValueError,KeyError,TypeError):
+            self.live_item=None
+        self._live_rail()
+        return self.live_item is not None
+
+    def _live_rail(self):
+        """两端运行中共用只读的进度区，返回是否已绘制。未提交的草稿不能充当分身本次的副本或费用说明。"""
+        from devtools import run_history
+        ui=self.owner
+        live=(ui.desk.background and ui.busy or ui.desk.executor is not None and
+              (ui.busy or ui.desk.worker is not None))
+        self.empty_title.configure(text=" 本页为下次计划" if live else " 暂未安排副本")
+        self.empty_note.configure(text="本轮进度见右侧" if live else "在上方挑一个加入吧")
+        if not live:
+            return False
+        # 只收起待发按钮与本地预计顺序。停止、查看分身、计时和运行记录保持在原来的位置。
+        for control in (self.workflow,self.launch,ui.run_button,ui.reset_button):
+            control.pack_forget()
+        ui.rail_title.configure(text="分身进度")
+        if ui.busy and ui.active=="sequence" and self.live_item:
+            heading,note=self.live_item
+        elif ui.busy and ui.active=="daily_plan":
+            heading="日常计划"
+            note=PHASES[self.phase-1] if 1<=self.phase<=len(PHASES) else "按已确认的计划执行"
+        elif not ui.busy or (ui.active or "").startswith("desk_"):
+            # 启动或核实期间只显示本次操作，不能把之前一轮的副本标题留在新请求上。
+            heading={"desk_panel":"打开启动器","desk_inspect":"核对游戏窗口","desk_close":"关闭分身游戏",
+                     "desk_tools":"同步小工具","desk_version":"核对游戏版本","desk_approve":"确认游戏版本"}.get(
+                         ui.active if ui.busy else None,"核实游戏")
+            note="本次操作由分身独立完成。"
+        else:
+            heading=run_history.task_name(ui.active) or "当前任务"
+            note="按本轮确认的设置执行。"
+        ui.queue_summary.configure(text=heading)
+        ui.summary.configure(text=note,fg=TEAL if self.live_item and ui.active=="sequence" else DIM)
+        return True
+
     def paint_rail(self):
         """按当前页切换持续可见的执行按钮。切回旧界面时恢复原多选队列。"""
         ui=self.owner
         self.paint_case()
         # 已生效的计划不接受静默改权。取消长期等待即可重新勾选并确认。
-        if ui.waiting:
+        if self.waiting():
             self.stuck_choice.configure(state="disabled")
         self.week_choice.configure(text=ui.case_summary() if ui.prioritize.get() else "每周共 3 次")
         self.travel_hint.configure(text="优先高效关卡，零头不足一局就保留" if self.drain.get() else
@@ -383,6 +421,8 @@ class Editor:
         if not self.rows:
             for button in self.edit_buttons:
                 button.configure(state="disabled")
+        if self._live_rail():
+            return
         # 独立玩法和设置页不承接旧队列的启动按钮。只有已确认、仍待继续的队列才需要保留入口。
         if not ui.pending and ui.current_page in ("cases","coffee","games","safety","daily","repeat","weekly","tools"):
             for control in (self.workflow,self.launch,ui.run_button,ui.reset_button):
@@ -393,7 +433,7 @@ class Editor:
                 "daily":("只跑一次","普通副本不领奖，按勾选执行免费日常。"),
                 "repeat":(ui.repeat_var.get(),"战后领取，按左侧设定停止。"),
                 "weekly":("本机记录","仅显示当前账号的进度。"),
-                "tools":("运行设置","随时按 F9 结束当前任务和等待。"),
+                "tools":("运行设置","分身获焦按 F9，或点「停止分身」。" if ui.desk.background else "随时按 F9 结束当前任务和等待。"),
                 "coffee":("独立营业","只运行左侧选中的关卡。"),
                 "games":("独立牌局","按选项决定胜局奖励。"),
                 "safety":("本机设置","修改后请保存。问题反馈由你选择是否导出。")}[ui.current_page]
@@ -420,7 +460,7 @@ class Editor:
                 detail+={"boost":"  ·  补活跃最多 10 行程","drain":"  ·  清空行程","off":"  ·  保留行程"}[plan.travel]
                 if blocked:
                     detail="资源保护已开，请调整计划或安全设置。"
-                self.launch.configure(text=" 更新长期计划" if ui.waiting else " 运行今日计划",
+                self.launch.configure(text=" 更新长期计划" if self.waiting() else " 运行今日计划",
                                       state="normal" if not blocked and self.unlocked() else "disabled")
                 ui.summary.configure(text=detail,fg=RED if blocked else DIM)
             except ValueError as exc:
@@ -436,6 +476,9 @@ class Editor:
     def progress(self,number):
         """用任务线程给出的阶段编号更新当前项，数字 5 仅表示四步处理结束。"""
         self.phase=number
+        # 分身主界面重开时，阶段回执可能比计划名晚到一帧。只重绘显示，绝不触发启动。
+        if self.owner.busy and self.owner.active=="daily_plan":
+            self._live_rail()
         for i,(marker,title) in enumerate(self.marks,1):
             done=i<number
             marker.configure(text=" ✓ " if done else f" {i:02d} ",bg=TEAL if number==i else LIGHT,
@@ -466,7 +509,7 @@ class Editor:
 
     def unlocked(self):
         """只在没有运行、待处理任务或额外工具占用时允许编辑和发起计划。"""
-        return not (self.owner.busy or self.owner.pending or self.owner.closing)
+        return not (self.owner.busy or self.owner.pending or self.owner.closing or self.owner.desk.occupied)
 
     def target_hint(self,*_):
         """显示行装掉落的两套名称，明确选择的关卡和单份费用。"""
@@ -510,6 +553,15 @@ class Editor:
         else:
             self.notice.pack_forget()
 
+    def toggle_edits(self):
+        """切换行操作区，不选择或改写计划。新一行插在预算和提示之前。"""
+        if self.edits.winfo_manager() or not self.rows:
+            self.edits.pack_forget()
+            self.edit_toggle.configure(text="调整顺序与内容  ▾")
+            return
+        self.edits.pack(fill="x",pady=(0,4),after=self.edit_toggle.master)
+        self.edit_toggle.configure(text="收起编辑  ▴")
+
     def draw(self,index=None):
         """按列表重绘最多八行，空态只作说明，不能被当作第一个副本。"""
         for item in self.table.get_children():
@@ -519,15 +571,14 @@ class Editor:
                 self.stabilizers.set("0")
             self.table.pack_forget()
             self.empty.pack(fill="x")
-            for button in self.edit_buttons:
-                button.pack_forget()
+            self.toggle_edits()
+            self.edit_toggle.pack_forget()
             self.edit_hint.pack(side="left")
         else:
             self.empty.pack_forget()
             self.edit_hint.pack_forget()
             self.table.pack(side="left",fill="x",expand=True)
-            for button in self.edit_buttons:
-                button.pack(side="left",padx=(0,4))
+            self.edit_toggle.pack(side="left")
         for i,row in enumerate(self.rows):
             self.table.insert("","end",iid=str(i),values=(i+1,row.stage,tiers.title(row.tier),row.runs or "剩余"),
                               tags=("even",) if i%2 else ())
@@ -928,7 +979,7 @@ class Editor:
         if value!=self.travel_amount:
             self.travel_amount=value
             self.paint_readings()
-        self.travel.configure(text="待核对" if uncertain else f"{value}/300" if value is not None else "— / 300")
+        self.travel.configure(text="待刷新" if uncertain else f"{value}/300" if value is not None else "— / 300")
         # 两种计时周期和起点彼此独立。余额不明确时隐藏倒计时，绝不推算消费。
         for item,current,delay,step in ((self.next_energy,amount,left,6),(self.next_travel,value,seconds,24)):
             item.configure(text=f"每 {step} 分钟" if current is None else
@@ -938,7 +989,7 @@ class Editor:
             follow=reset or self.example.get()==str(self.display_amount)
             self.display_amount=amount
             self.energy.configure(text=f"{amount}/240" if amount is not None else
-                                  "待核对" if reading and reading.pending else "— / 240")
+                                  "待刷新" if reading and reading.pending else "— / 240")
             if follow:
                 self.example.set(str(amount) if amount is not None else "180")
             self.paint_readings()
@@ -960,7 +1011,7 @@ class Editor:
         lines=[line.describe(int(time.time())) if line else "精力未读取"]
         travel,pending=self.travels.get(key,(None,False))
         if pending or travel:
-            lines.append("行程待核对" if pending else travel.describe(int(time.time())))
+            lines.append("行程待刷新" if pending else travel.describe(int(time.time())))
         if status:
             lines.append(status.usage())
             if status.meter:
@@ -1060,10 +1111,6 @@ class Editor:
         except ValueError as exc:
             self.alert(str(exc))
             return
-        self.pending_notice()
-        skip=self.pass_pending and plan.passbook
-        if skip:
-            plan=replace(plan,passbook=False)
         long=self.long_mode.get()
         finish_stuck=long and self.finish_stuck.get()
         if settings.profile!=ec.AUTO or self.expected is not None and self.expected!=self.live_key:
@@ -1092,8 +1139,6 @@ class Editor:
         if settings.battle.style=="配队" and plan.rows or plan.cases and self.owner.case_style.get()=="配队":
             lines.append("配队会关闭游戏内自动切人和自动大招。")
         lines.append(" → ".join([FREE[k] for k in plan.steps if k in FREE]+["漫游和足迹"]))
-        if skip:
-            lines.append("行令待核对，本次跳过。")
         if monthly.enabled("daily_plan",settings):
             lines.append("有月卡时领当日奖励。")
         lines.append({"boost":"活跃未满 100 时，咖啡第 1 和 3 关各一次。每天合计最多 10 行程。",
@@ -1103,7 +1148,12 @@ class Editor:
             lines.append("\n完成后关游戏，等体力足够或次日 04:00 再开。每天按这份计划运行，体力药不跨轮沿用。")
         if finish_stuck:
             lines.append("原窗口消失超过 2 分钟、账目已清时，可强制结束原游戏进程。未保存的设置可能丢失。")
-        lines.append("会使用键鼠，有账号风险。按 F9 停止任务和等待。")
+        lines.append(self.owner._launch_notice()+"登录、更新或验证请本人处理。")
+        if self.owner.desk.background or self.owner.desk.lease is not None:
+            lines.append("在分身内执行，有账号风险。"+self.owner._focus_notice(settings))
+            lines.append("分身获焦后按 F9，或点主界面「停止分身」，可停止任务和等待。")
+        else:
+            lines.append("会使用键鼠，有账号风险。按 F9 停止任务和等待。")
         if messagebox.askokcancel("确认长期计划" if long else "确认今日计划","\n".join(lines),
                                   parent=self.owner.root,default="cancel"):
             if today!=ec.day(int(time.time())):

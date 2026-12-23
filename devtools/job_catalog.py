@@ -44,7 +44,7 @@ def _catalog():
     # 首页有独立、逐行的精力预算。旧版免费联动依然可以在其他页勾选。
     city="空闲城市或主菜单"
     campus=city+"，也可以停在待办的历练页"
-    add("daily_plan","日常计划","已登录的开始页、城市或主菜单。请先手动打开游戏",surface=Surface.FLOW)
+    add("daily_plan","日常计划","游戏未开时通过官方启动器打开，已登录后从开始页、城市或主菜单继续",surface=Surface.FLOW)
     add("sequence","连续执行",city+"，按列出的项目逐项交接",surface=Surface.FLOW)
     add("chores","日常连领",city+"，也可以从城中漫游开始",surface=Surface.FLOW)
     check("energy_read","更新体力",city+"，也可从城中漫游或历练开始，同步体力和漫游进度后返回")
@@ -85,6 +85,12 @@ def _catalog():
 
 
 _JOBS=_catalog()
+
+
+def needs_scene(key,settings):
+    """前后台共用的原局限制。未登记任务和必须依赖当前场景的动作不能从冷启动开始。"""
+    return (key not in _JOBS or settings.resume or
+            key in ("single","seek","reward_reach","revive","vine_reward"))
 
 
 def lookup(key):

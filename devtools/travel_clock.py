@@ -1,4 +1,4 @@
-"""空闲行程的按号时钟。只记已核实的余额，玩家的待核对收据永远高于本机估计。"""
+"""空闲行程按账号保存最近读数。刷新以游戏内余额为准，不从余额差反推出消费。"""
 from dataclasses import dataclass
 import time
 
@@ -61,17 +61,8 @@ def load(book,key):
 
 
 def snapshot(book,keys):
-    """为本机已知号读出行程时钟和未决标记。不把其他号的待核余额移到当前账号。"""
-    pending={ticket.owner for ticket in receipts.Ledger().pending() if ticket.name in receipts.TRAVEL}
-    result={}
-    for key in keys:
-        if not key or key in ec.MANUAL:
-            continue
-        if key in pending or None in pending:
-            result[key]=(None,True)
-        else:
-            result[key]=(load(book,key),False)
-    return result
+    """只展示同号最近的行程时钟，旧收据不会把实读值遮住。"""
+    return {key:(load(book,key),False) for key in keys if key and key not in ec.MANUAL}
 
 
 def publish(ctx,owner):
@@ -112,7 +103,7 @@ def save(ctx,owner,value,*,ticket=None,next_at=None):
             actual=vars(ctx).get("_coffee_result")
             if (vars(ctx).get("_coffee_delivered") is not ticket or ctx.phase!="coffee_balance"
                     or actual not in (value,value+1) or actual==value+1 and prior!=before+1):
-                raise RuntimeError("行程收据缺少本轮到账结果，保留待核对状态")
+                raise RuntimeError("本局没有读清行程结果，未重复点击")
             before+=actual-value
             value=actual
         anchor=now-(PERIOD-left) if prior==before and left is not None else now
@@ -201,33 +192,54 @@ def timers(frame):
 def calibrate(ctx,first):
     """在本人点更新后记录真实首点秒数，离开时只点已连续复核的取消。返回已核实的余额。"""
     import barista
+    import vision
     previous=None
     sample=None
-    frame=first
-    # 倒计时、余额和身份必须属于同一段连续前台。先留取原画面代次，保存前再核对。
+    # 倒计时、余额和身份必须属于同一段连续前台。每组只用相邻两帧，不能将前一组的数字拼入新组。
     epoch=ctx.focus_epoch
     stamp=0
-    # 每次只看上方余额、底部时钟和两个按钮。首帧可能仍在淡入，不可直接写入时间。
-    for _ in range(8):
-        ctx.check()
-        if cancel_visible(frame):
-            stamp=int(time.time())
-            sample=timers(frame)
-            if (sample and previous and previous[0]==sample[0] and 0<=previous[1]-sample[1]<=2):
-                break
-            previous=sample
-        else:
+    frame=None
+    for frame in vision.pairs(ctx,initial=first):
+        if ctx.focus_epoch!=epoch or ctx.focus_pending.is_set():
+            raise RuntimeError("行程页已切换，不用旧倒计时校准")
+        if frame is None or not cancel_visible(frame):
             previous=None
-        ctx.wait(.10)
-        frame=ctx.frame()
+            continue
+        stamp=int(time.time())
+        sample=timers(frame)
+        if sample and previous and previous[0]==sample[0] and 0<=previous[1]-sample[1]<=2:
+            break
+        previous=sample
     else:
         sample=None
-    if not cancel_visible(frame):
-        raise RuntimeError("未读清空闲行程补充页，未确认任何资源")
+        sample=None
+    # 不借前一帧的取消按钮。最后一张没读清时，只补认同一行程弹窗。
+    if frame is None or not cancel_visible(frame):
+        frame=vision.require_view(ctx,cancel_visible,"行程补充页")
     session=ctx.energy_session
     owner=session.verify_account(ctx)
     if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
         raise RuntimeError("行程页已切换，不用旧倒计时校准")
+    if sample and stamp+sample[1]<=int(time.time())+1:
+        # 上次取样恰在自然恢复的最后一秒。过期时钟仅供丢弃，绝不靠推算给账号增加行程。
+        sample=None
+        for number in range(1,vision.MAX_RETRIES+1):
+            vision.wait_retry(ctx,number)
+            previous=None
+            for current in vision.samples(ctx,attempts=2,pause=.10,notify_after=2,observe_only=True):
+                if (current is None or ctx.frame_epoch!=epoch or ctx.focus_epoch!=epoch
+                        or not cancel_visible(current)):
+                    break
+                candidate=timers(current)
+                stamp=int(time.time())
+                if candidate and previous and previous[0]==candidate[0] and 0<=previous[1]-candidate[1]<=2:
+                    sample=candidate
+                previous=candidate
+            if ctx.focus_epoch!=epoch or session.verify_account(ctx)!=owner or ctx.focus_pending.is_set():
+                raise RuntimeError("行程页已切换，不使用旧倒计时")
+            if sample and stamp+sample[1]>int(time.time())+1:
+                break
+            sample=None
     if sample:
         value,left,full=sample
         save(ctx,owner,value,next_at=stamp+left)
@@ -235,19 +247,24 @@ def calibrate(ctx,first):
     if epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
         raise RuntimeError("行程校准时发生切窗，请核对当前页")
     ctx.phase="travel_cancel"
-    ctx.frame()
+    vision.require_view(ctx,cancel_visible,"行程页左侧取消")
+    if epoch!=ctx.focus_epoch or session.verify_account(ctx)!=owner:
+        raise RuntimeError("行程页切换了窗口或账号，未按下取消")
     ctx.click(*CANCEL)
-    for _ in range(12):
-        ctx.wait(.12)
-        frame=ctx.frame()
+    def listing_balance(frame):
+        """从同一张日常营业列表读取行程，不能用弹窗淡出下的单一余额。"""
         if barista.menu_label(frame) and (quote:=barista.daily_quote(frame)) and barista.inspect_levels(frame):
-            if not sample or quote[1]!=sample[0]:
-                if session.verify_account(ctx)!=owner or epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
-                    raise RuntimeError("退出行程页后账号或窗口有变化")
-                save(ctx,owner,quote[1])
-                ctx.log("已更新行程余额，下次恢复时间暂按整段估算")
             return quote[1]
-    raise RuntimeError("行程页已点取消，等待工坊列表，请检查游戏窗口")
+        return None
+    amount=vision.steady_value(ctx,listing_balance,pause=.12)
+    if amount is None:
+        raise RuntimeError("行程页已点取消，等待工坊列表，请检查游戏窗口")
+    if session.verify_account(ctx)!=owner or epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
+        raise RuntimeError("退出行程页后账号或窗口有变化")
+    if not sample or amount!=sample[0]:
+        save(ctx,owner,amount)
+        ctx.log("已更新行程余额，下次恢复时间暂按整段估算")
+    return amount
 
 
 def leave_listing(ctx,initial=None):
@@ -257,10 +274,12 @@ def leave_listing(ctx,initial=None):
             or ctx.energy_session.profile!=ec.AUTO or any(vars(ctx).get(k) for k in
             ("_payment","cost_token","coffee_ticket","_reward_opened","_committing"))):
         raise RuntimeError("当前不在独立刷新步骤，保留原页")
-    # 同一用户的旧行令只限制行令领取。行程待核时保留收费现场，不能从列表离开。
+    # 只在本次没有未完成动作、原账号仍一致且已回到空闲列表时才离开。
+    # 记下离开列表前的实读账号。回到城市后重新核对，不能凭上次档案或在途识别结果替代。
     owner=ctx.energy_session.verify_account(ctx)
-    if any(t.name in receipts.TRAVEL and t.owner in (None,owner) for t in receipts.Ledger().pending()):
-        raise RuntimeError("这笔行程尚未核实，保留工坊现场")
+    ledger=vars(ctx).get("ledger")
+    if ledger and any(t.name in receipts.TRAVEL for t in ledger.pending()):
+        raise RuntimeError("本次操作还在等结果，未离开工坊")
     # 工坊运行中、订单、领奖、补充页和未知弹窗都不能通过列表的双帧核验。
     action,button,data=affairs.wait(ctx,("coffee_back",),initial=initial)
     ctx.log("已核对空闲营业列表，返回城市")
@@ -278,7 +297,13 @@ def inspect(ctx):
     from devtools import activities
     if not ctx.energy_session or ctx.energy_session.profile!=ec.AUTO or ctx.task_id!="travel_read" or ctx.paid:
         raise RuntimeError("请选自动识别账号后更新行程")
-    frame=ctx.frame()
+    import vision
+    # 已在弹窗也可能暂时缺一个字。先排除暗场，疑似补充页只在原地找取消。
+    frame=vision.require_view(ctx,lambda current:True,"行程起点")
+    if not cancel_visible(frame):
+        hints=vision.words_at(frame,_TITLE,_BACK,_ACCEPT)
+        if any(text in ("空闲行程补充","取消","确认") for text,_ in hints):
+            frame=vision.require_view(ctx,cancel_visible,"行程补充弹窗")
     if not cancel_visible(frame):
         view,_=activities.prepare(ctx,"coffee")
         if view.tag!="营业列表" or not view.quote:
@@ -292,13 +317,14 @@ def inspect(ctx):
         ctx.phase="travel_info"
         ctx._travel_quote=quote
         try:
-            if not icon_visible(ctx,ctx.frame()):
-                raise RuntimeError("行程信息位置已变，未点击")
+            # 入口仍须原营业列表、相同报价与余额，目标仅为行程票图标。等待期间不切关或开局。
+            vision.require_view(ctx,lambda current:icon_visible(ctx,current),"营业列表行程图标",attempts=6)
+            ctx.energy_session.verify_account(ctx)
             ctx.click(*ICON)
             ctx.wait(.35)
         finally:
             ctx._travel_quote=None
-        frame=ctx.frame()
+        frame=vision.observe(ctx)
     value=calibrate(ctx,frame)
     # 不能把下次任务留在营业列表。这里只退出核对过的空闲列表，不结束正在经营的关卡。
     leave_listing(ctx)

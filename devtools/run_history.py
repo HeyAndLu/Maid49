@@ -10,10 +10,10 @@ from devtools import job_catalog
 
 # 内部使用固定代号，显示时只从表中取中文，绝不回显调用者或文件提供的任意文本。
 RESULTS={"started":"已开始","step":"进行中","ok":"已完成","skipped":"已处理，有跳过","stopped":"已停止",
-         "failed":"未完成","locked":"已锁定",
+         "failed":"未完成","locked":"本次结果未读清",
          "release_warning":"松键或看护退出待核实，请检查键鼠",
-         "release_pending":"请检查键鼠，另有回执待核对，勿重复操作"}
-# 释放告警与未结回执可能同时出现。只记固定结果代号，回执本身仍由原账本保管。
+         "release_pending":"请检查键鼠，本次操作未重复提交"}
+# 兼容旧日志代号。未读清的结果不作为下一次运行的拦截条件。
 TERMINAL=frozenset(("ok","skipped","stopped","failed","locked","release_warning","release_pending"))
 EXTRA={"estimate":"精力估算","field":"单步操作"}
 # 与异常记录相同的 4 MiB 本机容量上限。超过时保留旧记录并向主程序报告。
@@ -27,6 +27,8 @@ RECENT_LINES=60
 LINE_BYTES=512
 # 按非负 32 位有符号整数限制耗时，阻止伪造超长数字进入界面。
 MAX_SECONDS=2**31-1
+# 设置页和材料本都沿用 battle 操作代号。只细分展示名称，保持输入看护及本地历史代号不变。
+BATTLE_SETTINGS="战斗设置"
 
 
 def task_name(key, *, history=False):
@@ -90,7 +92,7 @@ def managed(task,active,paid,notify,log,stop):
             # 最后一帧之后才收到 F9 或失焦时也保留首因。纯界面取消没有独立按键来源。
             raise desktop.Stopped(desktop.STOP_MESSAGES[reason or "cancelled"])
         if history.pending:
-            raise RuntimeError("本次操作仍待核对，未确认完成")
+            raise RuntimeError("本次操作结果未读清，未重复点击")
     except BaseException as error:
         # 反馈写入失败不覆盖原故障，更不能妨碍看护释放按键。
         try:
@@ -105,8 +107,12 @@ def managed(task,active,paid,notify,log,stop):
             history.finish("locked" if history.pending else result)
         raise
     else:
-        # 仅正常收尾时区分是否有跳过。急停、失败、待核收据和松键告警仍由上方分支处理。
-        history.finish("skipped" if history._skipped else "ok")
+        # 退出失败页只证明未扣行程，不能把未达标写成过关。这里仅改记录，不发起重打或中断队列。
+        if history._task in ("coffee","fast","peak") and history._stage=="coffee_failure":
+            history._feedback_cause="brew_failed"
+            history.finish("failed")
+        else:
+            history.finish("skipped" if history._skipped else "ok")
     finally:
         if history.failed or getattr(history,"_feedback_warning",False):
             try:
@@ -125,6 +131,7 @@ class Run:
         self._start=monotonic()
         self._task=task if task_name(task) else "other"
         self._stage=stage_key(self._task)
+        self._settings_step=False
         self._sent=self._stage
         self._updates=deque(maxlen=STEPS_PER_SECOND)
         self._written=0
@@ -142,7 +149,10 @@ class Run:
         if self._ended:
             return
         # 最新阶段始终保留给结束通知。按上次实际送出的阶段去重，限频过后允许补发。
-        self._stage=stage_key(key)
+        current=stage_key(key)
+        if current!=self._stage:
+            self._settings_step=current=="battle" and self._stage=="settings"
+        self._stage=current
         if self._stage==self._sent:
             return
         now=monotonic()
@@ -170,7 +180,8 @@ class Run:
         seconds=min(MAX_SECONDS,max(0,int(now-self._start)))
         if self._notify is not None:
             try:
-                self._notify("progress",(task_name(self._task),stage_name(self._stage),RESULTS[result],seconds))
+                stage=BATTLE_SETTINGS if self._settings_step else stage_name(self._stage)
+                self._notify("progress",(task_name(self._task),stage,RESULTS[result],seconds))
             except Exception:
                 # 界面关闭或通知队列已满时丢弃该条提示，不阻塞任务。
                 pass

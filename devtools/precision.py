@@ -76,11 +76,13 @@ def _confirm(ctx, frame, opened=None, rows=ROWS, *, previous=None):
     for attempt in range(6):
         ctx.check()
         if attempt:
-            ctx.wait(.06)
-            frame=ctx.frame()
+            vision.wait_retry(ctx,attempt)
+            frame=vision.observe(ctx)
+            if frame is None:
+                continue
         try:
             values,_=_read(frame,opened,rows)
-        except ValueError:
+        except (ValueError,vision.TimedOverlay):
             continue
         ctx.check()
         # 此帧已经读清配队开关，后续滚轮和点击无需整页再识别。
@@ -113,13 +115,16 @@ def _scroll(ctx, before):
     ctx.scroll_settings()
     for _ in range(32):
         ctx.check()
-        frame=ctx.frame()
+        frame=vision.observe(ctx)
+        if frame is None:
+            ctx.wait(.06)
+            continue
         y=_mode_center(frame)
         if y is not None and 382<=y<=490:
             rows=_rows(y)
             try:
                 values,_=_read(frame,rows=rows)
-            except ValueError:
+            except (ValueError,vision.TimedOverlay):
                 ctx.wait(.04)
                 continue
             if any(values[name]!=value for name,value in before.items()):
@@ -142,8 +147,15 @@ def _after_click(ctx, opened=None, *, previous=None, rows=ROWS):
         needed = rows[-2:]
     for _ in range(24):
         ctx.check()
-        frame = ctx.frame()
-        gray = _surface(frame)
+        frame=vision.observe(ctx)
+        if frame is None:
+            ctx.wait(.06)
+            continue
+        try:
+            gray = _surface(frame)
+        except vision.TimedOverlay:
+            ctx.wait(.06)
+            continue
         if (_menu_matches(gray, opened, rows) and all(
                 np.count_nonzero(gray[y-12:y+12, X-14:X+14] > 160) > 30 for y in needed)):
             values = _confirm(ctx, frame, opened, rows, previous=previous)

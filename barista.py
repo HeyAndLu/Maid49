@@ -34,6 +34,10 @@ DAILY = "日常营业"
 PEAK = "峰值营业"
 PEAK_LOCKED = "峰值营业 · 需要通关经典模式"
 REWARD = "营业奖励待领取"
+# 本局已确认失败和余额未变，正常退出游戏结算页。供单局结果和界面共同识别。
+UNMET = "营业未达标，行程未扣，不再重开"
+# 结算动画中常先看见“重新挑战”或领取按钮。此标记只允许等新帧，不能用来授权领取或退出。
+SETTLING = "营业结算正在显示"
 
 
 def _check_plan(mode, level, resume):
@@ -214,16 +218,38 @@ def inspect_levels(frame):
     return tuple(opened)
 
 
+def _menu_titles(words):
+    """同一帧固定的工坊标题与两个页签均须存在。允许一字误差，不为开局、数值或退出提供证据。"""
+    return len(words)==3 and all(vision.page_word(word,q,(name,))
+                                  for (word,q),name in zip(words,("咖啡工坊",DAILY,PEAK)))
+
+
 def menu_label(frame):
     """同时读原图标题、两个页签和开始文字，返回日常开始按钮。仅用于识别，绝不自行点击。"""
     if not _tab(frame, False):
         return None
     # 本机两张报价图的开始按钮中心均为 (1666, 933)，两侧各保留 66 像素以包含四个字。
     words = _read(frame, (*_TABS, (1600, 908, 1732, 958)))
-    if (tuple(w for w, _ in words) == ("咖啡工坊", DAILY, PEAK, "开始制作")
-            and all(q >= .65 for _, q in words)):
+    if len(words)==4 and _menu_titles(words[:3]) and words[-1][0]=="开始制作" and words[-1][1]>=.65:
         return vision.Label("开始制作", 1666, 933, words[-1][1])
     return None
+
+
+def peak_tab(page,frame,*,from_daily=False):
+    """只核实顶栏的峰值页签。位置沿用实测中心 (422,124)，切换时还需日常列表和开始按钮。"""
+    tabs=[t for t in page.labels if 330<=t.x<=520 and 94<=t.y<=154
+          and (t.text in (PEAK,DAILY) or vision.tab_word(t,(PEAK,DAILY)))]
+    if len(tabs)!=1:
+        return None
+    tab=tabs[0]
+    if tab.text!=PEAK and vision.tab_word(tab,(PEAK,DAILY))!=PEAK:
+        return None
+    if from_daily and (abs(tab.x-422)>=16 or abs(tab.y-124)>=14
+                       or any(t is not tab and t.text==PEAK for t in page.labels)):
+        return None
+    if tab.confidence<=vision.PAGE_SCORE and not _menu_titles(_read(frame,_TABS)):
+        return None
+    return vision.Label(PEAK,tab.x,tab.y,tab.confidence)
 
 
 def peak_page(page, frame):
@@ -235,13 +261,7 @@ def peak_page(page, frame):
         return False
     # 国服峰值已开放时，白色选中页签的整页识别约 .63，三处固定裁切均约 .79。仅补读该行，
     # 仍要求标题和两页签文字完整且唯一，不降低开始按钮、行程价签或消费确认的阈值。
-    tab=[t for t in page.labels if t.text==PEAK and 330<=t.x<=520 and 94<=t.y<=154]
-    if len(tab)!=1:
-        return False
-    if page.only((PEAK,), (330,94,520,154)):
-        return True
-    words=_read(frame,_TABS)
-    return tuple(t for t,_ in words)==("咖啡工坊",DAILY,PEAK) and all(q>=.65 for _,q in words)
+    return bool(peak_tab(page,frame))
 
 
 def daily_tab(page, frame):
@@ -253,8 +273,7 @@ def daily_tab(page, frame):
         return None
     button = clean.only((DAILY,), (105,94,261,157))
     words = _read(frame, _TABS)
-    if (button and tuple(t for t,_ in words) == ("咖啡工坊", DAILY, PEAK)
-            and all(confidence >= .65 for _,confidence in words)):
+    if button and _menu_titles(words):
         return button
     return None
 
@@ -285,14 +304,32 @@ def peak_state(page, frame):
     return None
 
 
+def guide_loading(page):
+    """只在教学标题和底部原位确定同框时允许等正文。没有完整说明时不给点击资格。"""
+    buttons=[t for t in page.labels if t.text=="确定"]
+    return bool(len(buttons)==1 and abs(buttons[0].x-960)<=15 and abs(buttons[0].y-1011)<=12
+                and page.safe().only(tuple(GUIDES),(532,147,735,209))
+                and not page.has(*_DIALOG,"价格","行程","协议","登录"))
+
+
+def _guide_title(page):
+    """只认实拍教学框的唯一标题。原文低分时仍交给窄框复读，不把正文或按钮改写成标题。"""
+    found=[]
+    for t in page.labels:
+        if 532<=t.x<=735 and 147<=t.y<=209:
+            name=t.text if t.text in GUIDES else vision.page_word(t.text,t.confidence,tuple(GUIDES))
+            if name:
+                found.append(vision.Label(name,t.x,t.y,t.confidence))
+    return found[0] if len(found)==1 else None
+
+
 def _guide(page, frame):
     """从首次教学画面核对标题、独立正文、底部按钮两种裁剪，返回标题和按钮或空。"""
     if not _valid(frame) or page.safe().has(*_DIALOG, "价格", "行程"):
         return None
-    titles = [t for t in page.labels if t.text in GUIDES and 532 <= t.x <= 735 and 147 <= t.y <= 209]
-    if len(titles) != 1:
+    title=_guide_title(page)
+    if not title:
         return None
-    title = titles[0]
     if not any(GUIDES[title.text] in t.text and 626 < t.x < 1293 and 705 < t.y < 889
                and t.confidence >= .65 for t in page.labels):
         return None
@@ -303,12 +340,12 @@ def _guide(page, frame):
     words = _read(frame, ((924, 992, 995, 1036), (928, 994, 994, 1033)))
     if not words or not all(w == "确定" and q >= .65 for w, q in words):
         return None
-    # 首屏整页的标题分数只有 .602，局部读到 .659 才能作为导航的标题。
-    if title.confidence < .65:
+    # 首屏整页的标题实测仅 .602。低分原文或错字都需另一裁剪，加上独立正文和两处确定原文。
+    if not page.exact((title.text,),(532,147,735,209)):
         check = _read(frame, ((541, 152, 702, 201),))
-        if not check or check[0][0] != title.text or not check[0][1] >= .65:
+        if not check or vision.page_word(*check[0],tuple(GUIDES))!=title.text:
             return None
-        title = vision.Label(title.text, title.x, title.y, check[0][1])
+        title = vision.Label(title.text,title.x,title.y,check[0][1])
     return title, vision.Label("确定", 960, 1011, min(q for _, q in words))
 
 
@@ -333,12 +370,13 @@ def menu_page(page, frame):
     if page.has("购买", "兑换") and peak_page(page, frame):
         # 动画中部分行仍在出现。只丢弃属于右侧解释的那一行，其他消费关键词仍交给安全检查。
         return vision.Page(tuple(t for t in page.labels if not peak_description(t)))
-    if any(t.text in GUIDES and 147 <= t.y <= 209 for t in page.labels):
+    if _guide_title(page):
         found = _guide(page, frame)
         if found:
             title, button = found
             keep = tuple(t for t in page.labels if t.text != "确定"
-                         and not (t.text == title.text and (t.x, t.y) == (title.x, title.y)))
+                         and not ((t.x,t.y)==(title.x,title.y) and (t.text==title.text
+                                  or vision.page_word(t.text,t.confidence,tuple(GUIDES))==title.text)))
             return vision.Page((*keep, title, button))
     return page
 
@@ -381,15 +419,16 @@ class _Listing:
 
 
 def _read_frame(ctx, *, transition=False):
-    """获取经过尺寸与亮度检查的原帧。只有刚提交过的转场允许短暂黑屏，提交前复核、失焦和急停绝不重试。"""
+    """按当前阶段读取新画面。普通暗帧最多五次，已知转场沿用原等待上限；急停和权限错误直接传回。"""
     # 标准截图的明确定义见 desktop.normalize。最多观察约 2.4 秒，全程不补发点击。
-    for attempt in range(33):
+    limit=33 if transition else 5
+    for attempt in range(limit):
         ctx.check()
         try:
             frame=ctx.frame()
             break
         except RuntimeError as exc:
-            if not transition or attempt==32 or str(exc)!="截图为空或过暗，未执行操作":
+            if attempt+1==limit or not vision.dark_frame(exc):
                 raise
             ctx.wait(.075)
     if not _valid(frame):
@@ -406,7 +445,8 @@ def _counter(frame):
     # 牛奶打发和布粉使用同一条竖槽。左下的真实步骤名与上方倒计时共同确认。
     if (frame[310:756:4,1271:1286:3,:].max(axis=2)<65).mean()>.64:
         result=vision.words_at(frame,(38,856,160,902),(910,26,1009,78),(42,862,154,897),(44,860,141,897))
-        if (len(result)==4 and any(result[k][0] in ("牛奶打发","牛奶打") and result[k][1]>.57 for k in (0,2,3))
+        if (len(result)==4 and any((result[k][0] in ("牛奶打发","牛奶打") and result[k][1]>.57)
+                                   or vision.page_word(*result[k],("牛奶打发",)) for k in (0,2,3))
                 and re.fullmatch(r"[0-9][:：][0-5][0-9]",result[1][0])):
             return vision.Page((vision.Label("牛奶打发",97,878),))
     # 根据国服首单固定货架核对页签和订单阶段；弹窗遮挡时不采用本快速路径。
@@ -415,6 +455,8 @@ def _counter(frame):
     data=vision.words_at(frame,*boxes)
     if not data:
         return None
+    if vision.page_word(*data[0],("基础配料选择",)) and data[1][0]=="糖浆":
+        data[0]=("基础配料选择",data[0][1])
     if data[0][0] not in ("咖啡豆","基础配料选择"):
         crop=(1438,145,1518,187)
         data=[*vision.words_at(frame,crop),*data[1:]]
@@ -448,8 +490,14 @@ def _workbench(ctx,transition):
     saved=vars(ctx).get("_coffee_panel")
     while True:
         frame=_read_frame(ctx,transition=transition)
+        if not vision.clear_frame(frame):
+            # 结算与暂停确认都可能盖在计时器上。先分离弹层，不能复用下方货架或把它当成一帧黑屏。
+            ctx._coffee_panel=None
+            page=vision.recognized(frame).safe()
+            if _paused(page) or page.has("营业失败","营业完成","营业结束","领取奖励","确定"):
+                return page,frame
+            raise vision.TimedOverlay("制作台被临时面板遮挡，等待新帧")
         if (saved and saved[0]==ctx.focus_epoch and _same_counter(saved[1],frame)):
-            vision.check_timed_panel(frame)
             return saved[2],frame
         if page:=_counter(frame):
             if _stage(page) in ("咖啡豆","配料"):
@@ -498,18 +546,37 @@ def _listing(page, frame, mode):
     selected = highlighted(frame, levels)
     if (button is None or not button.near(page.only(("开始制作",), (1572, 876, 1760, 994)))
             or selected is None or not page.only(("咖啡工坊",), (75, 26, 252, 103))
-            or not page.only((DAILY,), (80, 92, 252, 164)) or not page.has(PEAK)):
+            or not page.only((DAILY,), (80, 92, 252, 164)) or not peak_tab(page,frame)):
         raise ListingMoving("未核实日常营业列表和高亮关卡，未开局")
     y = _row(selected)
     labels = [t for t in page.labels if 88 <= t.x <= 330 and y-36 <= t.y <= y+2
               and len(t.text) >= 3 and t.confidence >= .65]
-    if len(labels) != 1 or not page.only((labels[0].text,), (542, 213, 1085, 293)):
+    if len(labels) != 1 or not page.exact((labels[0].text,), (542, 213, 1085, 293)):
         raise ListingMoving("列表与详情中的关名不同，未开局")
     return _Listing(DAILY, button, daily_quote(frame), levels, selected)
 
 
 def _fresh(ctx, frame, button, shot):
     """临点击再取新帧，检查按钮、标题、报价及弹窗区域。没有输入，返回已复核的截图。"""
+    epoch=ctx.focus_epoch
+    for attempt in range(vision.MAX_RETRIES+1):
+        if attempt:
+            vision.wait_retry(ctx,attempt)
+        if ctx.focus_epoch!=epoch or ctx.focus_pending.is_set():
+            raise RuntimeError("营业菜单已切窗，请重新核对关卡")
+        try:
+            fresh=_fresh_once(ctx,frame,button,shot)
+        except (ListingMoving,vision.FrameChanged,vision.TimedOverlay):
+            if attempt==vision.MAX_RETRIES:
+                raise
+            continue
+        if ctx.focus_epoch!=epoch or ctx.frame_epoch!=epoch or fresh is not ctx._frame:
+            raise RuntimeError("营业菜单复核期间已切窗，未点击")
+        return fresh
+
+
+def _fresh_once(ctx,frame,button,shot):
+    """在一张新帧中核对原列表。缺字段可补读，已读到不同档位、星数或报价必须拒绝。"""
     ctx.check()
     fresh = vision.unchanged(ctx, frame, button)
     ctx.check()
@@ -525,33 +592,75 @@ def _fresh(ctx, frame, button, shot):
     if not vision.same_feature(frame,fresh,header,.46):
         raise ListingMoving("营业标题仍在变化，未点击")
     if shot.tag == DAILY:
-        if (not menu_label(fresh) or inspect_levels(fresh) != shot.levels
-                or highlighted(fresh, shot.levels) != shot.selected or daily_quote(fresh) != shot.quote):
+        levels=inspect_levels(fresh)
+        selected=highlighted(fresh,levels) if levels else None
+        quote=daily_quote(fresh)
+        if (levels and levels!=shot.levels or selected is not None and selected!=shot.selected
+                or quote is not None and shot.quote is not None and quote!=shot.quote):
             raise RuntimeError("日常营业关卡或报价变化，未点击")
-    elif not _peak_start(fresh, button) or peak_quote(fresh) != shot.quote:
-        raise RuntimeError("峰值营业页面或报价变化，未点击")
+        if not menu_label(fresh) or not levels or selected is None or quote is None:
+            raise ListingMoving("日常营业关名、星数或报价尚未齐全，未点击")
+    else:
+        quote=peak_quote(fresh)
+        if quote is not None and quote!=shot.quote:
+            raise RuntimeError("峰值营业报价变化，未点击")
+        if not _peak_start(fresh,button) or quote is None:
+            raise ListingMoving("峰值营业按钮与报价尚未齐全，未点击")
+    if ctx.phase=="coffee_start":
+        # 这里还没有消耗一次授权、开票或移动鼠标。用与输入看护一致的同帧列表检查，
+        # 让关名、开始按钮漏字在开票前按组补齐，避免开票后才因整页缺字中断。
+        page=menu_page(vision.recognized(fresh),fresh).safe()
+        complete=_listing(page,fresh,"peak" if shot.tag==PEAK else "daily")
+        if complete.tag==PEAK_LOCKED:
+            raise RuntimeError("峰值营业已锁定，未开局")
+        if not complete.quote or not complete.button:
+            raise ListingMoving("营业列表与实价尚未全部显示，未开局")
+        if not shot.agrees(complete):
+            raise RuntimeError("营业模式、关名或报价有变化，未开局")
     ctx.check()
     return fresh
 
 
 def _current(ctx,mode):
-    """读取一份完整营业列表，淡入时最多补读三帧。遇到确认、购买或错误窗口立即交回调用方。"""
-    for attempt in range(4):
-        page,frame=_read_page(ctx,transition=bool(attempt))
+    """静止列表在开票之前渐进补读。实价、开局按钮和关名始终按原条件核实。"""
+    for attempt in range(vision.MAX_RETRIES+1):
+        if attempt:
+            vision.wait_retry(ctx,attempt)
         try:
+            page,frame=_read_page(ctx,transition=True)
             shot=_listing(page,frame,mode)
-            if shot.tag!=PEAK_LOCKED and not shot.quote and attempt<3:
-                ctx.wait(.08)
-                continue
+            if shot.tag!=PEAK_LOCKED and not shot.quote:
+                raise ListingMoving("关卡列表仍缺少本关报价，未开局")
             return shot,frame
-        except ListingMoving:
-            if attempt==3:
+        except (ListingMoving,vision.TimedOverlay):
+            if attempt==vision.MAX_RETRIES:
                 raise
-            ctx.wait(.08)
+
+
+def _listing_route(ctx,mode,read):
+    """开票前的只读和切行操作。只有重新进入工坊才可重新选择，调用方的开票、开局绝不放入回调。"""
+    from devtools import activities,menu_recovery
+    returning=False
+    def visit():
+        nonlocal returning
+        if returning:
+            activities.prepare(ctx,"peak" if mode=="peak" else "coffee")
+        try:
+            return read(returning)
+        except (ListingMoving,vision.FrameChanged,vision.TimedOverlay) as exc:
+            returning=True
+            raise menu_recovery.Unreadable(str(exc)) from exc
+    return menu_recovery.route(ctx,visit)
 
 
 def select(ctx,mode,level=None):
+    """只选择本次指定关或首个零星关。没有开票时，原地补读失败才允许按相同参数重新进入。"""
+    return _listing_route(ctx,mode,lambda returning:_select(ctx,mode,level))
+
+
+def _select(ctx,mode,level):
     """打开已解锁的指定关，或首个未得星关卡。只选关，返回此关的实际报价与星数；无目标返回空。"""
+    from devtools import screen_guard
     shot,frame=_current(ctx,mode)
     if mode=="peak":
         return shot
@@ -565,11 +674,26 @@ def select(ctx,mode,level=None):
     ctx.phase="coffee_select"
     _fresh(ctx,frame,mark,shot)
     # 选关只授权这一次左侧行切换。输入层只读列表标题、星数与原高亮，开局价格由下一步单独核对。
-    ctx._coffee_row=(shot.levels,shot.selected,target)
-    try:
-        ctx.click(mark.x,mark.y)
-    finally:
-        ctx._coffee_row=None
+    before=ctx.delivered
+    for attempt in range(vision.MAX_RETRIES+1):
+        if attempt:
+            vision.wait_retry(ctx,attempt)
+            again,frame=_current(ctx,mode)
+            if not shot.agrees(again):
+                raise RuntimeError("重新选关时原高亮、报价或星级已变，未开局")
+            _fresh(ctx,frame,mark,again)
+        ctx._coffee_row=(shot.levels,shot.selected,target)
+        try:
+            ctx.click(mark.x,mark.y)
+            break
+        except (screen_guard.NavChanged,screen_guard.FrameUnclear,vision.TimedOverlay) as exc:
+            ctx.check()
+            if ctx.delivered!=before:
+                raise
+            if attempt==vision.MAX_RETRIES:
+                raise ListingMoving("选关临按时列表一直在变化，尚未开局") from exc
+        finally:
+            ctx._coffee_row=None
     def chosen(frame):
         """先看七行中唯一的目标高亮，右侧标题、星级与报价仍须在同帧完整核实。"""
         return highlighted(frame,shot.levels)==target
@@ -596,7 +720,7 @@ def select(ctx,mode,level=None):
             raise RuntimeError("关卡开放状态已变，未开局")
         if current.selected==target and current.quote:
             return current
-    raise RuntimeError("所选营业关卡或价格未显示，未重复点击")
+    raise ListingMoving("所选营业关卡或价格未显示，未重复点击")
 
 
 def _start(ctx, mode, level, cost, *, selected=None):
@@ -619,11 +743,19 @@ def _start(ctx, mode, level, cost, *, selected=None):
     if not shot.quote or shot.quote[0] != cost or shot.quote[1] < cost:
         raise RuntimeError("行程报价未读清、与本次确认金额不同或余额不足，未开局")
     ctx.wait(.055)
-    current,frame=_current(ctx,mode)
-    if not shot.agrees(current):
-        raise RuntimeError("营业模式、关卡、价格或余额变化，未开局")
-    ctx.phase = "coffee_start"
-    _fresh(ctx, frame, current.button, current)
+    def verify(returning):
+        if returning:
+            # 自动推关也固定刚才的同一关，不能在退层后跳去另一个零星关。
+            again=_select(ctx,mode,target+1 if mode=="daily" else None)
+            if not shot.agrees(again):
+                raise RuntimeError("重新进入工坊后原关或单价变化，未开局")
+        current,frame=_current(ctx,mode)
+        if not shot.agrees(current):
+            raise RuntimeError("营业模式、关卡、价格或余额变化，未开局")
+        ctx.phase = "coffee_start"
+        _fresh(ctx, frame, current.button, current)
+        return current
+    current=_listing_route(ctx,mode,verify)
     if type(ctx.coffee_cost) is not int or ctx.coffee_cost != cost:
         raise RuntimeError("本次确认金额已改变，未开局")
     # 先用掉单次授权，再核对账号和标价。实际输入在按下前写账本并读回，结果不明时禁止重发。
@@ -642,6 +774,7 @@ def _start(ctx, mode, level, cost, *, selected=None):
     # 本轮开局许可与结算收据分离。只有成功发出开局操作的原执行器可以自动领取。
     ctx._coffee_opened=(ctx.coffee_ticket,ctx.game)
     ctx._coffee_delivered=None
+    ctx._coffee_failed_closed=None
     ctx._fast_perfect=(mode=="fast" and target==6 and current.levels[target]==3)
     ctx._coffee_chain=0
     ctx._coffee_score=None
@@ -651,15 +784,22 @@ def _start(ctx, mode, level, cost, *, selected=None):
 
 def _finish(page):
     """只读取营业结果，返回停留提示。奖励、失败、重置和补充页面都没有可执行操作。"""
+    if page.has("竞秘","桌边服务","重置","重新开始"):
+        raise RuntimeError("遇到重置或其他活动，未再次操作")
+    if page.has("营业失败"):
+        # 失败页必须由 failed 按完整布局核实。标题先于其它元素出现时不能借用成功页。
+        return SETTLING
     if page.has("营业完成") and page.has("经营评分","获得道具"):
         if page.has("领取奖励"):
             return REWARD
         return "营业完成"
-    if page.has("失败", "重置", "重新开始", "重新挑战", "竞秘", "桌边服务"):
+    if page.has("失败"):
         raise RuntimeError("遇到失败、重置或其他活动，未再次操作")
+    if page.has("重新挑战","跳过并退出") and not page.has("营业完成","营业结束"):
+        return SETTLING
     if page.has("领取奖励", "领取全部", "领取行程", "立即领取"):
         if not page.has("营业完成","营业结束","营业评分","营业评价"):
-            raise RuntimeError("未确认咖啡营业结算标题，未操作领取按钮")
+            return SETTLING
         return REWARD
     if page.has("营业完成", "营业结束") and page.has("营业评分", "营收额", "营业评价"):
         return "营业完成"
@@ -712,7 +852,12 @@ def _temperature(frame):
 
 def _heat(ctx, frame):
     """按实机第三步的进度条控制火候，最多 4 秒或 220 帧。动作出错时由持键上下文松开。"""
-    target, _ = _temperature(frame)
+    from devtools import coffee_targets,screen_guard
+    try:
+        target, _ = _temperature(frame)
+    except (coffee_targets.HeatMoving,vision.TimedOverlay) as exc:
+        # 这里还没按空格。只退回制作循环对准新刻度，按下后的异常由托管器先松开。
+        raise screen_guard.BrewMoving("火候目标正在显现，未按空格") from exc
     ctx.log(f"火候控制 · 目标 {target}")
     ctx.check()
     deadline = time.monotonic() + 4
@@ -721,8 +866,14 @@ def _heat(ctx, frame):
             ctx.check()
             if time.monotonic() > deadline:
                 break
-            picture=ctx.frame()
-            vision.check_timed_panel(picture)
+            try:
+                picture=ctx.frame()
+                vision.check_timed_panel(picture)
+            except RuntimeError as exc:
+                if not (vision.dark_frame(exc) or isinstance(exc,vision.TimedOverlay)):
+                    raise
+                # 空格已经按下，画面中断时必须立即离开托管区松开。外层只读后继阶段，不补第二次加热。
+                return
             # 火焰盖住刻度后，继续使用同一轮的首帧目标，只追踪从底部向上填充的进度。
             band=picture[287:788,1268:1289].astype(np.int16)
             marked=np.flatnonzero((band.max(axis=2)>92).sum(axis=1)>=14)
@@ -734,7 +885,8 @@ def _heat(ctx, frame):
             if now-target<=26:
                 return
             ctx.wait(.012)
-    raise RuntimeError("未在时限内读到合适火候，已停止加热")
+    # 空格已按过，无论读数是否完整都交还外层等下一步。不能从头再加热或错过结算。
+    ctx.log("火候读数未确认，已松开空格，等本局下一步")
 
 
 def _pointer(frame):
@@ -770,20 +922,36 @@ def _foam_ring(frame):
 
 def _foam(ctx, frame):
     """打发只在指针进入亮区时点按。环增量与仍在打发的步骤文字同时成立，才允许下一次。"""
-    from devtools import screen_guard
+    from devtools import coffee_targets,screen_guard
     # 一次通常推进半圈。允许多轮追踪，按键至多四次，未发出的瞄准不占用按键次数。
     until=time.monotonic()+14
     missed=0
     last_press=0.0
+    next_result=0.
     previous=None
     pressed=0
     while time.monotonic()<until:
         ctx.check()
-        frame=ctx.frame()
+        frame=next(vision.samples(ctx,attempts=1))
+        if frame is None:
+            ctx.wait(.035)
+            continue
         ring=_foam_ring(frame)
         if ring is None or ring>=94:
-            if pressed and (ring is not None or _stage(_counter(frame) or vision.scan(frame))!="奶泡"):
+            # 环线与标题可能同时掉字。打发尚未按键也可能已到营业时间，最多每 0.4 秒读一次后继页。
+            if pressed and ring is not None:
                 return
+            if time.monotonic()>=next_result:
+                next_result=time.monotonic()+.4
+                shown=vision.scan(frame).safe()
+                if _paused(shown):
+                    if pressed:
+                        return
+                    raise screen_guard.BrewMoving("奶泡阶段出现暂停，重新核对本局")
+                result=_finish(shown)
+                if (coffee_targets.failed(shown) or result and result!=SETTLING
+                        or pressed and not result and _stage(shown) in ("咖啡豆","配料","加热")):
+                    return
             ctx.wait(.035)
             continue
         if previous is not None:
@@ -791,14 +959,23 @@ def _foam(ctx, frame):
             if ring<previous+12 and time.monotonic()-last_press<1.1:
                 ctx.wait(.035)
                 continue
-            detected=_counter(frame) or vision.scan(frame)
-            if _stage(detected)!="奶泡":
-                if _stage(detected) is not None or _finish(detected):
+            detected=_counter(frame) or vision.scan(frame).safe()
+            if _paused(detected):
+                return
+            end=_finish(detected)
+            if end==SETTLING:
+                if coffee_targets.failed(detected):
+                    return
+                ctx.wait(.035)
+                continue
+            if end or _stage(detected)!="奶泡":
+                if end or _stage(detected) is not None:
                     return
                 ctx.wait(.035)
                 continue
             if ring<previous+12:
-                another=_foam_ring(ctx.frame())
+                follow=next(vision.samples(ctx,attempts=1))
+                another=_foam_ring(follow) if follow is not None else None
                 if another is None or abs(another-ring)>3:
                     continue
                 ctx.log(f"牛奶打发仍为 {ring}% · 再对准一次")
@@ -809,7 +986,7 @@ def _foam(ctx, frame):
         try:
             target,allowance,tip=_pointer(frame)
         except RuntimeError as exc:
-            if not any(t in str(exc) for t in ("指针尚未稳定","目标条缺失")):
+            if not isinstance(exc,vision.TimedOverlay) and not any(t in str(exc) for t in ("指针尚未稳定","目标条缺失")):
                 raise
             ctx.wait(.025)
             continue
@@ -833,7 +1010,13 @@ def _foam(ctx, frame):
         previous=ring
         ctx.log(f"牛奶打发 · 第 {pressed} 次命中窗口，按前进度 {ring}%")
         ctx.wait(.24)
-    raise RuntimeError("牛奶打发进度未确认，已松键")
+    if not pressed:
+        raise screen_guard.BrewMoving("未找到奶泡时机，未输入，回到原步骤重读")
+    ctx.log("牛奶打发进度未确认，已松键，等待切步或本局结算")
+
+
+class RecipeMoving(RuntimeError):
+    """材料图案、对勾与按钮处于过渡。仅退回原订单复核，不能代替失焦、急停或资源提示。"""
 
 
 def _match(frame, sample, row=None):
@@ -864,24 +1047,57 @@ def _match(frame, sample, row=None):
                     and any(s>.72 and sx==col and sy==490 for s,sx,sy in results)):
                 return col,490
     if score<.67 or score-results[1][0]<.08:
-        raise RuntimeError(f"材料匹配未分清，最高 {score:.2f}、其次 {results[1][0]:.2f}")
+        raise RecipeMoving(f"材料匹配未分清，最高 {score:.2f}、其次 {results[1][0]:.2f}")
     return x,y
+
+
+def _marks(frame,stage):
+    """返回当前货架的全部实读对勾。1080p 实测三列，咖啡豆两排、配料三排，右上角绿色亮点为勾。"""
+    rows=(264,490) if stage=="咖啡豆" else (264,490,716)
+    # 沿用原 18 像素方框的亮点阈值，既看订单要求的格子，也看同排可能残留的其它勾。
+    return frozenset((x,y) for x in (1507,1652,1797) for y in rows
+                     if np.count_nonzero(frame[y-49:y-31,x+33:x+51,1]>145)>=25)
+
+
+def _mix_in_second(ctx,sample):
+    """仅在本局日常营业中，用核过的九张货架图识别无杯型的订单。返回分类，不返回旧落点。"""
+    # 第 1、3 关均实见豆袋后直接跟配料。按本局实际货架判断，不根据关号假定杯型。
+    ticket=vars(ctx).get("coffee_ticket")
+    saved=vars(ctx).get("_coffee_mix_tiles")
+    if (ticket is None or ticket.name!="coffee" or not saved or saved[0]!=ctx.focus_epoch
+            or len(saved[1])!=9 or sample.std()<16):
+        return False
+    # 只在现有杯型行无唯一匹配时使用。沿用原菜单的四个图标倍率，并要求比基础匹配更大的领先幅度。
+    tiles=[cv2.resize(sample,None,fx=s,fy=s) for s in (1.26,1.30,1.34,1.38)]
+    scores=sorted((max(cv2.minMaxLoc(cv2.matchTemplate(area,tile,cv2.TM_CCOEFF_NORMED))[1]
+                       for tile in tiles) for area in saved[1]),reverse=True)
+    return scores[0]>=.72 and scores[0]-scores[1]>=.10
 
 
 def _recipe(ctx, frame, stage):
     """按首个订单的横向槽位查当前步骤的材料和勾选。返回目标格及已勾选集合，不操作输入。"""
     wanted=[]
     # 左侧订单每个槽间隔约 101 像素，豆子必选，杯型和其余配料按真实订单识别。
-    for slot in range(4):
+    # 先限定本步骤的槽位。配料列不能因为前一阶段的豆子图案短暂缺失就提前读成空单。
+    gap=False
+    # 上一步确认没有杯型且第二格是配料时，从第二格读。切页后仍要在当前货架重新定位。
+    second=vars(ctx).get("_coffee_second_mix") if stage=="配料" else None
+    if second is not None:
+        # 工坊背景在转动。明暗改变时复核同一格的图案边缘，仍须在当前货架独立匹配材料。
+        visible=frame[237:295,273:329]
+        if (second[0]!=ctx.focus_epoch or
+                (cv2.absdiff(second[1],visible).mean()>=7
+                 and not vision.same_feature(second[1],visible,(0,0,56,58),.90))):
+            raise RecipeMoving("第二格配料正在切换，等待原单稳定")
+    for slot in (range(2) if stage=="咖啡豆" else range(1 if second is not None else 2,4)):
         ctx.check()
         x=200+slot*101
         image=frame[237:295,x-28:x+28]
         if image.std()<16 or slot>=2 and np.count_nonzero(image.max(axis=2)>112)<34:
-            break
-        if stage=="咖啡豆" and slot>1:
-            break
-        if stage!="咖啡豆" and slot<2:
+            gap=True
             continue
+        if gap:
+            raise RecipeMoving("订单中间有空格，暂不选择材料")
         try:
             # 同一张订单内复用已核过的材料，仅限订单图案和目标格未变。换步骤、失焦或换单重新识别。
             cache=vars(ctx).get("_coffee_parts")
@@ -896,24 +1112,25 @@ def _recipe(ctx, frame, stage):
                 if cache is not None:
                     sx,sy=hit
                     cache[slot]=(ctx.focus_epoch,stage,image.copy(),hit,frame[sy+58:sy+85,sx-51:sx+51].copy())
-        except RuntimeError as exc:
-            raise RuntimeError(f"第 {slot+1} 格未确认 · {exc}") from exc
+        except RecipeMoving as exc:
+            # 杯型匹配失败才检查配料。此处只能跳过杯型，豆子勾选和下一步亮起仍须另行核实。
+            if stage=="咖啡豆" and slot==1 and len(wanted)==1 and _mix_in_second(ctx,image):
+                continue
+            raise RecipeMoving(f"第 {slot+1} 格未确认 · {exc}") from exc
         if hit in wanted:
-            raise RuntimeError("材料槽重复，未提交订单")
+            raise RecipeMoving("材料槽重复，未提交订单")
         wanted.append(hit)
     if not wanted and stage=="咖啡豆":
-        raise RuntimeError("没有读到订单所需的咖啡材料，未点击")
-    selected=set()
+        raise RecipeMoving("没有读到订单所需的咖啡材料，未点击")
+    if not wanted and stage=="配料":
+        # 无配料也须看到订单首格和可用的下一步。_click_order 会在另一帧重读两处并核对原单。
+        if frame[237:295,172:228].std()<16 or not _next_lit(frame):
+            raise RecipeMoving("订单或空配料步骤尚未显示完整")
+    selected=_marks(frame,stage)
     # 每个卡片右上角是独立圆形勾选区，未选中为黑色。仅允许已确认订单中的选中项。
-    for x in (1507,1652,1797):
-        for y in ((264,490) if stage=="咖啡豆" else (264,490,716)):
-            patch=frame[y-49:y-31,x+33:x+51]
-            if np.count_nonzero(patch[:,:,1]>145)>=25:
-                if (x,y) in wanted:
-                    selected.add((x,y))
-                elif not any(yy==y for xx,yy in wanted):
-                    raise RuntimeError("材料架有其他已选材料，未代为修改")
-    return tuple(wanted),frozenset(selected)
+    if not selected.issubset(wanted):
+        raise RecipeMoving("货架有其它勾选，等待原订单稳定，未代为修改")
+    return tuple(wanted),selected
 
 
 def _next_lit(frame):
@@ -932,7 +1149,7 @@ def _click_order(ctx,page,frame,stage,order,missing):
         if not next_page or _stage(next_page)!=stage:
             raise RuntimeError("步骤正在切换，未输入")
     vision.check_timed_panel(current)
-    if _recipe(ctx,current,stage)!=order:
+    if not vision.same_feature(frame,current,(160,238,537,300),.80) or _recipe(ctx,current,stage)!=order:
         raise RuntimeError("订单或勾选状态已经变化，未点击")
     if missing is None and not (_next_lit(frame) and _next_lit(current)):
         raise RuntimeError("没有核实下一步按钮已经可用")
@@ -953,7 +1170,7 @@ def check_choice(ctx,base,fresh,point):
     wanted,marked=order
     if (base is not source or epoch!=ctx.focus_epoch or ctx.focus_pending.is_set() or point!=(missing if missing is not None else (1752,989))
             or missing is not None and (missing not in wanted or missing in marked)
-            or missing is None and set(wanted)!=marked):
+            or missing is None and (set(wanted)!=marked or not _next_lit(fresh))):
         return False
     vision.check_timed_panel(fresh)
     if not _same_counter(base,fresh):
@@ -963,11 +1180,7 @@ def check_choice(ctx,base,fresh,point):
     # 落点前不再重复匹配整排货架，只核对本张订单的图样和选中标记。
     if not vision.same_feature(base,fresh,(160,238,537,300),.80):
         return False
-    for x,y in wanted:
-        patch=fresh[y-49:y-31,x+33:x+51]
-        if bool(np.count_nonzero(patch[:,:,1]>145)>=25)!=((x,y) in marked):
-            return False
-    return True
+    return _marks(fresh,stage)==marked
 
 
 def _exit_button(page, confirm):
@@ -987,55 +1200,192 @@ def _exit_button(page, confirm):
     return None
 
 
-def _after_five(ctx, frame):
+def ending_allowed(ctx,step):
+    """五杯速刷的三段动作只认可本局第七关三星、连续五单和当前一步。普通暂停没有确认弃单权限。"""
+    from devtools import coffee_targets
+    mark=vars(ctx).get("_coffee_ending")
+    if (not mark or ctx.phase!="coffee_end" or mark[0] is not vars(ctx).get("coffee_ticket")
+            or mark[0].name!="fast" or mark[0].level!=7 or not vars(ctx).get("_fast_perfect")
+            or vars(ctx).get("_coffee_chain",0)<5 or mark[1]!=ctx.focus_epoch or mark[1]!=ctx.frame_epoch
+            or mark[2]!=step or mark[3]!=ctx.delivered or time.monotonic()>=mark[4]
+            or vars(ctx).get("_sent") is not True or ctx.focus_pending.is_set() or ctx.stop.is_set()):
+        return False
+    coffee_targets.authorize(ctx,mark[0])
+    return True
+
+
+def _after_five(ctx, frame, deadline):
     """第五份订单提交且第六杯已出现后才暂停，一次结束、一次确认，然后只看结算。"""
     # 门钮只依赖制作台与已完成的五次交单，不需要猜测正在移入的第六张菜单。
-    from devtools import coffee_targets
-    check,fresh=_read_page(ctx)
-    if (_stage(check)!="咖啡豆" or coffee_targets.revenue(fresh)!=coffee_targets.revenue(frame)
-            or not coffee_targets.streak(ctx,check,fresh)):
-        raise RuntimeError("五杯后营业台或营收变化，未结束")
-    ctx.phase = "coffee_end"
-    ctx.check()
-    ctx.key("esc", .06)
-    # 三段依次等暂停、确认、结算。每段至多 12 帧，任何一步延迟都不重发上一动作。
-    for step in range(3):
+    from devtools import coffee_targets,menu_recovery,screen_guard
+    epoch=ctx.focus_epoch
+    score=coffee_targets.revenue(frame)
+    def observe(*,submitted=False):
+        # 已确认结束后只看结果。没到确认时如有暂停就退回本局，绝不从头再跑一遍结束流程。
+        ctx.phase="coffee_play"
+        return _wait_coffee_result(ctx,deadline,ending=submitted)
+    # 只重读第六杯。暂时没看清时不重复交单、累计连击或按 Esc，若已经结算就交回本局。
+    for fresh in vision.samples(ctx,observe_only=True,deadline=deadline):
+        if time.monotonic()>=deadline or epoch!=ctx.focus_epoch:
+            return _wait_coffee_result(ctx,deadline)
+        if not vision.clear_frame(fresh):
+            continue
+        check=_counter(fresh) or menu_page(vision.recognized(fresh),fresh).safe()
+        if _paused(check) or _finish(check):
+            return _wait_coffee_result(ctx,deadline)
+        if (score is not None and coffee_targets.revenue(fresh)==score and coffee_targets.streak(ctx,check,fresh)
+                and fresh is ctx._frame and epoch==ctx.frame_epoch==ctx.focus_epoch):
+            before=ctx.delivered
+            ctx.phase="coffee_end"
+            ctx._coffee_ending=(ctx.coffee_ticket,epoch,"暂停",before,deadline)
+            try:
+                ctx.key("esc",.06)
+            except (screen_guard.FrameUnclear,screen_guard.NavChanged,vision.TimedOverlay):
+                ctx.check()
+                if ctx.delivered!=before:
+                    raise
+                ctx.phase="coffee_play"
+                continue
+            finally:
+                ctx._coffee_ending=None
+            if ctx.delivered!=before+1:
+                raise RuntimeError("五杯后暂停未核实，不重复按 Esc")
+            break
+    else:
+        return _wait_coffee_result(ctx,deadline)
+    # 先核实暂停页，再核实结束询问。每层仅未发送时重读，已经结算直接交还原领取逻辑。
+    for step in ("退出","确认"):
         ctx.check()
-        deadline = time.monotonic() + 8
-        for _ in range(12):
+        until = min(deadline,time.monotonic()+12)
+        changes=0
+        for _ in range(162):
             ctx.check()
-            if time.monotonic() > deadline:
-                raise RuntimeError("等待结束营业超时，未补点")
+            if time.monotonic()>=until or epoch!=ctx.focus_epoch:
+                return observe()
             ctx.wait(.075)
-            page, frame = _read_page(ctx,transition=True)
+            frame=vision.observe(ctx)
+            if frame is None:
+                continue
+            page=coffee_targets.closing_page(frame) or menu_page(vision.recognized(frame),frame).safe()
+            if time.monotonic()>=until:
+                return observe()
+            if coffee_targets.failed(page):
+                if coffee_targets.settle_failure(ctx,frame):
+                    coffee_targets.exit_failure(ctx)
+                    return UNMET
+                raise RuntimeError("营业未达标，未核实行程余额，不自动重开")
             if result := _finish(page):
                 if result==REWARD:
-                    from devtools import coffee_targets
                     return coffee_targets.claim(ctx,page,frame)
                 continue
-            if step == 2:
-                continue
-            button = _exit_button(page, step == 1)
+            button = _exit_button(page, step=="确认")
             if button is None:
                 continue
-            check, _ = _read_page(ctx)
-            if not button.near(_exit_button(check, step == 1)):
-                # 两次看见的按钮不一致，只等动画完成后再核对，当前步骤还没有发送输入。
-                ctx.wait(.05)
+            ctx.wait(.075)
+            fresh=vision.observe(ctx)
+            if fresh is None or epoch!=ctx.focus_epoch:
                 continue
-            ctx.check()
-            ctx.click(button.x, button.y)
-            break
+            fresh_page=coffee_targets.closing_page(fresh) or vision.recognized(fresh).safe()
+            if fresh_page.has("营业失败","营业完成","营业结束"):
+                continue
+            current=_exit_button(fresh_page,step=="确认")
+            if not button.near(current):
+                continue
+            ctx._coffee_ending=(ctx.coffee_ticket,epoch,step,ctx.delivered,until)
+            try:
+                if menu_recovery.try_exit(ctx,(current.x,current.y)):
+                    break
+            finally:
+                ctx._coffee_ending=None
+            changes+=1
+            if not vision.wait_retry(ctx,changes,deadline=until):
+                return observe()
         else:
-            raise RuntimeError("未看到下一步结束营业画面，未重复操作")
+            return observe()
+    return observe(submitted=True)
+
+
+def _wait_coffee_result(ctx,deadline,*,ending=False):
+    """在原局制作读图超时后只观察至原截止时间，返回本局核实的结算结果，不开新局或补发材料。"""
+    from devtools import coffee_targets,feedback
+    ticket=vars(ctx).get("coffee_ticket")
+    # 仅持有本次原窗开局凭据的控制器能等到结算。接手局、开局不明和已提交领取均无此权限。
+    if not ticket or vars(ctx).get("_sent") is not True or ctx.phase!="coffee_play":
+        raise RuntimeError("咖啡营业画面没有及时更新，未重复输入")
+    coffee_targets.authorize(ctx,ticket)
+    ctx._coffee_panel=None
+    ctx._coffee_parts={}
+    if ending:
+        ctx.log("五杯结束确认已发出，等待本局结算")
+    else:
+        ctx.log("制作步骤多次未读清，不重复点材料。保留本局，等待游戏结算")
+        feedback.detail(ctx,"brew_wait")
+    # 使用已验证的国服营业台顶部倒计时和营业完成标题框。计时中仅做小框读取，不依赖得分推定胜负。
+    # 最后能辨认的画面之后给出与普通制作阶段相同的 15 秒过场预算。时钟停止也不超过原局 6 分钟。
+    last_seen=time.monotonic()
+    while time.monotonic()<min(deadline,last_seen+15):
+        ctx.check()
+        ctx.wait(.35)
+        frame=next(vision.samples(ctx,attempts=1))
+        if frame is None:
+            continue
+        # 局部识别器可能在淡入时返回不完整的行数，缺字时转完整画面判断，不能拆包报错。
+        rows=vision.words_at(frame,(914,27,1007,77),(873,164,1050,236))
+        timer,title=rows if len(rows)==2 else (("",0),("",0))
+        if (timer[1]>=.55 and re.fullmatch(r"[0-9][:：][0-5][0-9]",timer[0])
+                and title[0] not in ("营业完成","营业失败","营业结束")):
+            # 有中心遮罩须整页核对，不能把对话框后的倒计时当成正在营业。
+            try:
+                vision.check_timed_panel(frame)
+            except vision.TimedOverlay:
+                pass
+            else:
+                # 暂停菜单靠左，计时器与中心可能仍露出。只在等待结果时补读左上角。
+                if not vision.fixed_page(frame,((99,56,288,156),)).has("暂停中"):
+                    last_seen=time.monotonic()
+                    continue
+        page=menu_page(vision.recognized(frame),frame).safe()
+        if _paused(page):
+            if not ending and coffee_targets.repair(ctx,frame,deadline):
+                last_seen=time.monotonic()
+            continue
+        if page.blocking_notice() or page.has("请确认","是否结束","取消","放弃","补充","行程不足"):
+            raise RuntimeError("等待营业结算时出现其他提示，未按领取")
+        ctx.check()
+        # 只把同一局的结果交给原来的双帧报价、余额、账号与临按检查。失败也只认完整失败页。
+        if coffee_targets.failed(page):
+            if coffee_targets.settle_failure(ctx,frame):
+                coffee_targets.exit_failure(ctx)
+                return UNMET
+            raise RuntimeError("营业未达标，未核实行程余额，不自动重开")
+        result=_finish(page)
+        if result==REWARD:
+            feedback.detail(ctx,"brew_finish")
+            return coffee_targets.claim(ctx,page,frame)
+        if result:
+            # 标题可能早于报价和按钮出现。保持本局，不把过场送回制作台识别器。
+            continue
+        if _stage(page) is not None:
+            last_seen=time.monotonic()
+    raise RuntimeError("等待本局营业结果超时，未重开或点击领取")
+
+
+def _paused(page):
+    """标志只供补读。真正操作还要重新核实完整布局、同局凭据和临按新帧。"""
+    return page.has("暂停中","继续制作","退出经营","结束经营","是否结束当前")
 
 
 def _play(ctx, mode, resume):
-    """从制作中或刚点开始的画面继续一局。每个材料及每阶段提交仅发一次，超时或未知状态即停。"""
-    from devtools import screen_guard,feedback
+    """继续本局制作。未选料时可重新读首单，已选材料不重复提交，结算始终受本局凭据约束。"""
+    from devtools import screen_guard,feedback,coffee_targets
+    ctx._coffee_repaired=set()
+    ctx._coffee_drift=0
     ctx._coffee_panel=None
     ctx._coffee_parts={}
+    # 图片仅为本局当前前台代次的九个材料小框，不保存屏幕、订单或用户数据。
+    ctx._coffee_mix_tiles=ctx._coffee_second_mix=None
     stage,wanted=None,()
+    pinned=frozenset()
     sent = set()
     advanced = False
     # 只在「配料」提交成功后计入一杯，停在同页的多帧永远不会增加次数。
@@ -1044,20 +1394,64 @@ def _play(ctx, mode, resume):
     progress=time.monotonic()
     deadline=progress+360
     guides=set()
+    # 四秒提示一次，十五秒后按本步是否已发送操作区分继续读首单或只看结算。
+    reported=False
+    watching=False
+    last_miss=""
     while time.monotonic()<deadline:
         ctx.check()
-        if time.monotonic()-progress>(55 if stage is None else 15):
-            break
-        page, frame = _workbench(ctx,advanced or not resume and stage is None)
+        elapsed=time.monotonic()-progress
+        if stage in ("咖啡豆","配料") and elapsed>=4 and not reported:
+            reported=True
+            feedback.detail(ctx,"brew_read")
+            ctx.log("咖啡制作 · "+(last_miss or "正在重新核对当前订单和对勾")+"，已选材料不会再点")
+        if elapsed>(55 if stage is None else 15):
+            ticket=vars(ctx).get("coffee_ticket")
+            if resume or not ticket or ctx.phase!="coffee_play":
+                break
+            if (stage!="咖啡豆" or ticket.name!="coffee" or advanced or sent or pinned
+                    or vars(ctx).get("_sent") is not True):
+                return _wait_coffee_result(ctx,deadline)
+            # 顾客超时会换单。仅当前选豆步骤一次都没有发出、也没读到勾时继续看首单。
+            # 仍在原局六分钟截止内，缓慢取新帧，不清空已发集合，不用旧订单代点。
+            if not watching:
+                from devtools import coffee_targets
+                coffee_targets.authorize(ctx,ticket)
+                watching=True
+                ctx._coffee_panel=None
+                ctx._coffee_parts={}
+                feedback.detail(ctx,"brew_orders")
+                ctx.log("咖啡制作 · 尚未选料，继续核对首单，换单后可继续制作")
+            ctx.wait(.25)
+            if time.monotonic()>=deadline:
+                break
+        try:
+            page, frame = _workbench(ctx,advanced or not resume and stage is None)
+        except RuntimeError as exc:
+            # 这里只在取图，未发送操作。几何遮挡或暂时暗帧不授予输入，实名、费用、急停仍传给上层。
+            if not (vision.dark_frame(exc) or isinstance(exc,vision.TimedOverlay)):
+                raise
+            ctx._coffee_panel=None
+            ctx.wait(.055)
+            continue
+        if _paused(page) and not resume:
+            if coffee_targets.repair(ctx,frame,deadline):
+                progress=time.monotonic()
+            ctx._coffee_panel=None
+            ctx.wait(.10)
+            continue
         if page.has("营业失败"):
             from devtools import coffee_targets
             if coffee_targets.failed(page):
                 if coffee_targets.settle_failure(ctx,frame):
                     coffee_targets.exit_failure(ctx)
-                    return "营业未达标，行程未扣，不再重开"
+                    return UNMET
                 raise RuntimeError("营业未达标，已停止。请核对结算余额，不自动重开")
         if result := _finish(page):
             from devtools import coffee_targets
+            if result==SETTLING:
+                ctx.wait(.09)
+                continue
             if result==REWARD:
                 return coffee_targets.claim(ctx,page,frame)
             if page.has("营业完成") and vars(ctx).get("coffee_ticket"):
@@ -1077,29 +1471,53 @@ def _play(ctx, mode, resume):
                 progress=time.monotonic()
             ctx.wait(.08)
             continue
+        if guide_loading(page):
+            ctx.wait(.10)
+            continue
         current = _stage(page)
         if current is None:
-            if resume and stage is None or page.has("开始制作", "开始营业") and stage is not None:
+            if (resume and stage is None and time.monotonic()-progress>5
+                    or page.has("开始制作", "开始营业") and stage is not None):
                 raise RuntimeError("接手需要在制作中，未重新开始")
             ctx.wait(.075)
             continue
+        if ctx._coffee_repaired:
+            # 确认原制作台已经恢复后才解除同层防重，订单、勾选、交单和总截止时间都保留。
+            ctx._coffee_repaired.clear()
+            ctx._coffee_drift=0
         if current != stage:
-            if stage and not advanced:
-                raise RuntimeError("材料未核实完毕却已跳到下一阶段，未继续")
-            if mode == "fast" and current == "配料" and stage != "咖啡豆":
-                raise RuntimeError("五杯速刷没有从咖啡豆开始，停止计数")
+            if stage and not advanced or mode=="fast" and current=="配料" and stage!="咖啡豆":
+                # 步骤标题偶尔先于操作区出现。撤销本帧而不清空已选材料、不重算杯数、不延长原截止。
+                # 未能回到原步骤时，由循环顶部在本场凭据有效的前提下转为只等结算。
+                ctx._coffee_panel=None
+                ctx.wait(.09)
+                continue
             if mode=="fast" and current=="咖啡豆" and vars(ctx).get("_fast_perfect"):
                 # 只拿每一杯完成并换到下张订单后的营收计数。进入下一杯前重新读取第一单位置。
                 from devtools import coffee_targets
                 coffee_targets.note_cup(ctx,frame,cups)
-                page,frame=_read_page(ctx)
-                if _stage(page)!=current:
-                    raise RuntimeError("交单后画面已变化，未开始下一杯")
+                # 本杯只记一次营收。交单动画缺字时保留杯数，复核同一订单；到结算则交原结算逻辑。
+                for frame in vision.samples(ctx,observe_only=True,deadline=deadline):
+                    if frame is None:
+                        continue
+                    page=_counter(frame) or menu_page(vision.recognized(frame),frame).safe()
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError("营业制作超时，未继续点选材料")
+                    if _paused(page) or _finish(page) or page.has("营业失败") or _stage(page)==current:
+                        break
+                else:
+                    return _wait_coffee_result(ctx,deadline)
+                if _paused(page) or _finish(page) or page.has("营业失败"):
+                    continue
                 if cups>=5 and coffee_targets.streak(ctx,page,frame):
-                    return _after_five(ctx,frame)
+                    return _after_five(ctx,frame,deadline)
                 if cups==5:
                     ctx.log("连续交单尚未核实，继续营业")
             stage, wanted, sent, advanced = current, (), set(), False
+            reported=False
+            watching=False
+            last_miss=""
+            pinned=frozenset()
             ctx._coffee_parts={}
             # 用户明确启用诊断截图时，才把可识别的标题和按钮交给脱敏模块。
             if stage in ("咖啡豆","配料") and getattr(ctx.preferences,"save_feedback_image",False):
@@ -1112,16 +1530,32 @@ def _play(ctx, mode, resume):
             continue
         if stage in ("加热", "奶泡"):
             # 确认文本和计时图形属于同一个步骤，再交给逐帧测量。旧步骤滞留时只观察。
-            current_page, latest = _read_page(ctx)
+            try:
+                current_page, latest = _read_page(ctx)
+            except RuntimeError as exc:
+                if not (vision.dark_frame(exc) or isinstance(exc,vision.TimedOverlay)):
+                    raise
+                ctx.wait(.04)
+                continue
+            if _paused(current_page) or _finish(current_page):
+                # 从计时页直接到结算时不再输入空格，下一帧沿用本局结算与失败分支。
+                ctx._coffee_panel=None
+                ctx.wait(.04)
+                continue
             verified=_stage(current_page)
             if verified is None and time.monotonic()-progress<6:
                 ctx.wait(.04)
                 continue
             if verified!=stage:
-                raise RuntimeError("计时步骤已经改变，未按键")
+                ctx._coffee_panel=None
+                ctx.wait(.06)
+                continue
             # 只为本次刚核实标题及空格提示的计时步骤提供快速核对。任何异常都立即撤销。
             # 识别完整步骤后，只在当前帧上寻找竖槽。无有效槽时不按空格。
-            latest=ctx.frame()
+            latest=next(vision.samples(ctx,attempts=1))
+            if latest is None:
+                ctx.wait(.035)
+                continue
             ctx._brewing=(stage,latest)
             try:
                 if stage == "加热":
@@ -1138,39 +1572,70 @@ def _play(ctx, mode, resume):
             continue
         try:
             order=_recipe(ctx,frame,stage)
-        except RuntimeError:
-            # 订单切换有滑动过程，未发键时只补看同一小块，时限仍由外层检查。
-            if not sent and time.monotonic()-progress<3.5:
-                ctx.wait(.045)
+        except RecipeMoving as exc:
+            # 未选料也要先读完这一帧，顾客正好换成可识别的新单时无需暂停。
+            last_miss=str(exc)
+            ctx._coffee_parts={}
+            if (watching and stage=="咖啡豆" and not (advanced or pinned or sent)
+                    and time.monotonic()-progress>15 and coffee_targets.repair(ctx,frame,deadline,refresh=True)):
+                progress=time.monotonic()
                 continue
-            raise
+            ctx.wait(.12 if reported else .045)
+            continue
+        last_miss=""
         items, checked = order
-        if wanted and wanted != items:
-            raise RuntimeError("步骤未变但订单图案发生变化，未继续")
+        if not pinned.issubset(checked) or wanted and wanted != items and (sent or checked or pinned):
+            ctx._coffee_parts={}
+            ctx.wait(.12 if reported else .055)
+            continue
+        # 未点击、未勾选时允许用两张完整的新帧纠正首帧漏格。已有选择后只接受原订单。
         wanted = items
+        pinned=checked
         missing = next((xy for xy in wanted if xy not in checked), None)
         # 订单已勾满且按钮仍灰时只等待，继续使用上方的次数和时限约束。
-        if missing in sent and missing is not None or missing is None and not _next_lit(frame):
+        if not sent.issubset(checked) or missing in sent and missing is not None or missing is None and not _next_lit(frame):
             ctx.wait(.055)
             continue
+        delivered=ctx.delivered
         try:
             button = _click_order(ctx, page, frame, stage, order, missing)
-        except screen_guard.OrderChanged:
+        except (screen_guard.OrderChanged,RecipeMoving,vision.TimedOverlay):
             # 保护层已在实际按下前否决。仅限当前订单窗口，向后等新画面，保留已发出的材料集合。
             ctx._coffee_panel=None
-            if time.monotonic()-progress>4:
+            if not sent and not checked:
+                wanted=()
+                ctx._coffee_parts={}
+            if ctx.delivered!=delivered:
                 raise
-            ctx.wait(.035)
+            ctx.wait(.12 if reported else .035)
             continue
         except RuntimeError as exc:
             # 悬停和步骤切换可能使按钮稍晚亮起，仅未提交任何输入时重新读屏。
-            if str(exc) in ("没有核实下一步按钮已经可用","步骤正在切换，未输入","订单或勾选状态已经变化，未点击") and time.monotonic()-progress<4:
+            if (ctx.delivered==delivered and (vision.dark_frame(exc) or str(exc) in
+                    ("没有核实下一步按钮已经可用","步骤正在切换，未输入","订单或勾选状态已经变化，未点击"))
+                    and time.monotonic()<deadline):
+                if not sent and not checked:
+                    wanted=()
+                    ctx._coffee_parts={}
                 ctx.wait(.09)
                 continue
             raise
         sent.add(button)
+        watching=False
         advanced = missing is None
+        if advanced and stage=="咖啡豆":
+            # 同一帧确认原单与实际提交的材料。豆子单选且第二格已识别为配料时保留该格证据。
+            ctx._coffee_second_mix=None
+            sample=frame[237:295,273:329]
+            if len(wanted)==1 and _mix_in_second(ctx,sample):
+                ctx._coffee_second_mix=(ctx.focus_epoch,sample.copy())
+                feedback.detail(ctx,"brew_mix")
+                ctx.log("已确认第二格为配料，切到配料页重新核实")
         if advanced and stage == "配料":
+            # 仅在订单与全部勾选通过、下一步已经实际提交后记住图案。坐标和倍率与 _match 相同。
+            ctx._coffee_mix_tiles=(ctx.focus_epoch,tuple(frame[y-77:y+72,x-61:x+61].copy()
+                                       for y in (264,490,716) for x in (1507,1652,1797)))
+            ctx._coffee_second_mix=None
             cups += 1
         progress=time.monotonic()
         ctx.wait(.018 if not advanced else .045)
@@ -1193,14 +1658,14 @@ def run(ctx, mode, *, level=None, resume=False):
     ctx.check()
     ctx.phase = "coffee_play"
     result=_play(ctx, mode, resume)
-    # 完成真实领取才从左侧退出。未付、失败及只接手的玩家保留原界面。
+    # 成功局只在真实领取后按左侧退出。失败局由专用流程核对，接手局不使用本次凭据。
     delivered=vars(ctx).get("_coffee_delivered")
-    if not resume and mode!="peak" and delivered and vars(ctx).get("coffee_ticket") is None:
+    if not resume and delivered and vars(ctx).get("coffee_ticket") is None:
         from devtools import coffee_series
         if not coffee_series._back_to_list(ctx,delivered.level):
             raise RuntimeError("营业奖励已核账，尚未确认返回关卡列表")
-    if vars(ctx).get("coffee_ticket") is not None and "待核对" not in result:
-        return result+" · 开局行程待核对，已锁定同账号行程消费"
+    if vars(ctx).get("coffee_ticket") is not None and "下次刷新" not in result:
+        return result+" · 未重复操作，行程以下次刷新为准"
     return result
 
 

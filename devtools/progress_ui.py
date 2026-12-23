@@ -233,6 +233,7 @@ class Meter:
         self._hide()
 
     def finish(self):
-        """任务结束时回收进度展示并恢复主窗口标题。"""
+        """任务结束时回收进度展示。后台主窗口的标题归连接状态管理，不能冲掉停止和释放回执。"""
         self.detach()
-        self.owner.root.title(self.title)
+        if not self.owner.desk.background:
+            self.owner.root.title(self.title)

@@ -95,8 +95,9 @@ def lens(frame, page):
 
 
 def _allowed(balance, quota):
-    """地图及进本不扣精力，只有已安排领取的连刷才按保留量和预算判断。"""
-    return quota is None or balance is not None and quota.remaining(balance)>0
+    """临按只按本帧余额试算能否入场，剩余份数仍由选阶页的两帧核对提交。"""
+    # 切回和高亮特效会触发这里的重读。单帧余额只可否决这一次按下，不能永久缩掉原预算。
+    return quota is None or balance is not None and quota.preview(balance)>0
 
 
 def books(frame, page, *, quota=None):
@@ -104,7 +105,9 @@ def books(frame, page, *, quota=None):
     if quota is not None and quota.stage!="实战锻炼":
         return None
     balance = energy.on_page(frame, page) if quota is not None else None
-    if (frame is None or cost(frame, page) != 30 or not _allowed(balance, quota)
+    # 卡片只是导航候选，低余额的错读不能永久缩掉原额度。入场双帧核实后才提交缩额。
+    if (frame is None or cost(frame, page) != 30
+            or quota is not None and (balance is None or not quota.preview(balance))
             or not page.only(("阅历提升材料",), (755, 344, 905, 379))):
         return None
     return page.only(("前往",), (830, 432, 913, 484))

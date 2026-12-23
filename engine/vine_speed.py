@@ -77,13 +77,15 @@ def ensure(ctx,page,frame):
         return False
     # 读取时若因失焦抛错可在归焦后重新检查。一旦尝试切速，本轮不再从头发起。
     value=read(frame)
-    # 牌桌刚展开时倍速角标可能比手牌晚绘制。只在初次检查内追加两次只读采样。
+    # 牌桌刚展开时倍速角标可能比手牌晚绘制。只在初次检查内追加只读采样。
     # 即使画面没有恢复也不能让后面的每手牌反复进入本段逻辑。
-    for _ in range(2):
+    for number in range(1,vision.MAX_RETRIES+1):
         if value:
             break
-        ctx.wait(.07)
-        other=ctx.frame()
+        vision.wait_retry(ctx,number)
+        other=vision.observe(ctx)
+        if other is None:
+            continue
         check=vision.scan(other)
         if vine_ui.guide_topic(check.safe()):
             state.checked=state.unread=True
@@ -95,19 +97,30 @@ def ensure(ctx,page,frame):
     button=vision.Label("倍速",205,59)
     sent=False
     # 允许 1→2 或 1→1.5→2。只接受新的已核实档位，停在旧档绝不重复点击。
-    for _ in range(3):
+    misses=0
+    for _ in range(3+vision.MAX_RETRIES):
         ctx.check()
         if not value:
             break
-        other=ctx.frame()
+        if misses and not vision.wait_retry(ctx,misses):
+            break
+        other=vision.observe(ctx)
+        if other is None:
+            misses+=1
+            continue
         check=vision.scan(other)
         if vine_ui.guide_topic(check.safe()):
             if not sent:
                 state.checked=state.unread=True
                 after_guide(ctx)
             return True
-        if not _active(check) or read(other)!=value:
-            break
+        observed=read(other) if _active(check) else None
+        if observed!=value:
+            # 玩家已手动切到另一档时，以最新候选重新取证。已发切速不得倒回旧档。
+            if observed and (not sent or observed>before):
+                value=observed
+            misses+=1
+            continue
         if value==2:
             state.checked=True
             ctx.log("本次运行已核实红藤 2 倍速，后续牌局直接复用")
@@ -118,9 +131,11 @@ def ensure(ctx,page,frame):
             fresh=vision.unchanged(ctx,other,button)
         except vision.FrameChanged:
             # 还未发出本次切速，放弃旧按钮。失焦、急停和账户提示继续向上报告。
-            break
+            misses+=1
+            continue
         if read(fresh)!=value:
-            break
+            misses+=1
+            continue
         ctx.check()
         # 只使用本轮同一绑定下的读数。发出点击前先记下本次尝试，失焦打断不能重复补点。
         if _state(ctx) is not state:
@@ -128,13 +143,16 @@ def ensure(ctx,page,frame):
         state.checked=True
         ctx.click(button.x,button.y)
         sent=True
+        misses=0
         ctx.log(f"红藤当前 {value:g} 倍，已点击一次，等待倍速变化")
         before=value
         value=None
         # 最多等待约两秒的刷新，切走、F9 和未见变化均不得继续轮点。
         for _ in range(12):
             ctx.wait(.07)
-            newer=ctx.frame()
+            newer=vision.observe(ctx)
+            if newer is None:
+                continue
             current=read(newer)
             if current and current>before:
                 value=current

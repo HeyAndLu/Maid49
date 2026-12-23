@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import re
 import vision
-from devtools import city, receipts
+from devtools import city, receipts, menu_recovery
 
 
 # 实机 1920×1080 左上角。只取“当前可领取”文字中心，不碰投资、指派或左侧的里程碑。
@@ -13,6 +13,8 @@ CLAIM=vision.Label("当前可领取",367,114)
 # 右上圆钮、右下确认入口均为已核实的国服 1080p 落点，不随识别到的提示文字移动。
 ASSIST=vision.Label("协助完成",1839,164)
 DISPATCH=vision.Label("一键协助",1218,989)
+# 同一份报告上的左侧黑色关闭按钮中心。实机仅在已确认本次领取后允许使用，不能借此确认其它弹窗。
+CLOSE=vision.Label("关闭",706,989)
 TOPICS=("estate_assist","estate_dispatch")
 
 
@@ -39,12 +41,16 @@ class EstateChoice(RuntimeError):
     """原始地产页含选择或交易字样。仅允许等待器区分固定任务说明，其他调用者仍按错误拦截。"""
 
 
+class SlotDrift(RuntimeError):
+    """协助人数行暂缺或相互矛盾。整帧不能用于操作，交给原观察时限重新读数。"""
+
+
 def safe(page):
     """仅排除已确认区域的固定说明，任何购买弹窗或其他收费内容仍然阻止本次操作。"""
-    milestone=(page.only(("城市地产",),TITLE) and page.only(("计划阶段",),(886,115,1033,188))
-               and page.only(("里程碑",),(62,244,176,292)))
-    if (page.only(("里程碑",),(62,244,176,292)) or page.only(("可获得奖励",),(69,420,194,469))
-            or page.only(("城市地产",),TITLE) and page.only(("计划阶段",),(886,115,1033,188))):
+    # 普通标题允许容错，豁免右下购买率和里程碑说明仍要用原文原位，不凭近似标题过滤价格。
+    title=page.exact(("城市地产",),TITLE) and page.exact(("计划阶段",),(886,115,1033,188))
+    milestone=title and page.exact(("里程碑",),(62,244,176,292))
+    if title or page.exact(("里程碑",),(62,244,176,292)) or page.exact(("可获得奖励",),(69,420,194,469)):
         # 交易字样在场景过渡时仍可见。过滤后 read 还会强制核对三个页眉，缺一项都不能进行操作。
         def static(t):
             """仅接受已知地标全名，不能用地标前缀排除其他交易或购买确认。"""
@@ -112,16 +118,16 @@ def slots(page,frame):
             return None
         used,total=map(int,found.groups())
         if used>total:
-            raise RuntimeError("协助人数大于总位数，停止核对")
+            raise SlotDrift("协助人数大于总位数，重新核对")
         return used,total
     full=[mark for mark in page.labels if abs(mark.x-1839)<=22 and abs(mark.y-208)<=14
           and ("/" in mark.text or "／" in mark.text)]
     if len(full)>1:
-        raise RuntimeError("协助位读数重复，未继续操作")
+        raise SlotDrift("协助位读数重复，未继续操作")
     if full:
         value=parse(full[0].text)
         if not value:
-            raise RuntimeError("协助位比例不合法，未继续操作")
+            raise SlotDrift("协助位比例不完整，未继续操作")
         return value if full[0].confidence>=.65 else None
     # 1920×1080 实机整页漏掉 2/2，三个像素倍数下的窄框和宽框分别得到约 .72 和 .75。
     # 扩容后若第一组因位数增多而截断，只接收两种宽框一致的完整比例。没有斜线绝不自行补齐。
@@ -130,7 +136,7 @@ def slots(page,frame):
     rows,_=vision.reader().text_recognizer(tiles)
     good=[value for text,score in rows if .65<=score<=1 and (value:=parse(text))]
     if len(set(good))>1:
-        raise RuntimeError("局部协助位读数冲突，未继续操作")
+        raise SlotDrift("局部协助位读数冲突，未继续操作")
     return good[0] if len(good)>=2 else None
 
 
@@ -159,7 +165,10 @@ def read(page,frame):
     assist=_assist(page,frame)
     if assist is None:
         return None
-    occupied=None if assist else slots(page,frame)
+    try:
+        occupied=None if assist else slots(page,frame)
+    except SlotDrift:
+        return None
     # 只排除已独立验证的右上提示，其他位置的重复领取目标仍须阻断。
     labels=[t for t in page.labels if "可领取" in t.text and not (assist and "协助完成" in t.text)]
     if len(labels)>1:
@@ -181,27 +190,34 @@ def read(page,frame):
 class Report:
     """仅保存本次报告中已辨认的奖励行，用于比对相邻帧。"""
     rows:tuple
+    free:bool
 
     def signature(self):
         """金额允许因报告不同而变化，同一张报告的行和金额须保持稳定。"""
         return self.rows
 
 
-def report(page,frame):
-    """仅接受标题、奖励列及两处按钮齐全的免费协助报告，其他操作一律不接手。"""
+def received(page,frame):
+    """只核已经发出的协助领取。返回本次报告和独立的免费派遣判断，派遣资格不能替代领取回执。"""
     safe(page)
     heading=page.only(("协助报告",),(893,215,1020,265))
     if frame is None or not heading:
         return None
     close=page.only(("关闭",),(661,968,751,1011))
-    send=page.only(("一键协助",),(1160,968,1275,1011))
-    if not close or not send:
+    # 同一实测区域只有一项且文字准确时，可以把它从左侧奖励行中排除。
+    # 弱读只证明这是右侧标签，绝不据此授权派遣。重复或框外同名仍交由下方拒绝。
+    labels=[t for t in page.labels if t.text=="一键协助" and 1160<=t.x<=1275 and 968<=t.y<=1011]
+    option=labels[0] if len(labels)==1 else None
+    send=option if option and option.confidence>=.65 else None
+    # 右侧是另一个尚未授权的动作。缺字只能撤下派遣资格，不能掩盖已到的奖励。
+    if not close or page.blocking_notice():
         return None
     # 已观察到奖励列在 x=664，前两行中心 y=402、564。允许行数和金额变化，不放行其他数字。
     rewards={}
+    counts={}
     places=set()
     for mark in page.labels:
-        if mark in (close,send,heading):
+        if mark in (close,option,heading):
             continue
         # 右上角帧率可分成两段，客户端会把小字号 F 误作 r。只排除最上方的纯帧率区域。
         if (1850<=mark.x<1920 and 12<=mark.y<=38 and
@@ -219,9 +235,16 @@ def report(page,frame):
                 places.add(place)
                 continue
         row=round((mark.y-402)/162)
+        # 双奖励报告在金额左侧还可能有一项整数数量。限同一奖励行、建筑图标列和唯一正数，
+        # 位于派遣按钮、标题或其它栏的数字一律不能借用。下面还会逐行检查右侧实读金额。
+        if (0<=row<=3 and abs(mark.y-402-162*row)<=24 and 504<=mark.x<=590
+                and re.fullmatch(r"[1-9][0-9]?",mark.text) and mark.confidence>=.70 and row not in counts):
+            counts[row]=mark.text
+            continue
         if (not 0<=row<=3 or row in rewards or abs(mark.x-664)>45 or abs(mark.y-402-162*row)>24
                 or not re.fullmatch(r"[1-9][0-9]{0,7}",mark.text)):
-            raise RuntimeError("协助报告出现额外金额或未知选项，未点击一键协助")
+            # 多一个数字、图标误识别或其它文字时作废本帧，由原限时循环再读，不允许输入。
+            return None
         if mark.confidence<.65:
             # 地产收益图标会压住数字左上角。只补读同一行的原数字，冲突不接受。
             cy=402+162*row
@@ -229,14 +252,22 @@ def report(page,frame):
             if value!=mark.text or score<.70:
                 return None
         rewards[row]=mark.text
-    if not rewards or sorted(rewards)!=list(range(len(rewards))) or not places<=rewards.keys():
+    if (not rewards or sorted(rewards)!=list(range(len(rewards))) or not places<=rewards.keys()
+            or not counts.keys()<=rewards.keys()):
         return None
+    rows=tuple((counts.get(i),rewards[i]) for i in range(len(rewards)))
+    if frame[964:1010,581:831].mean(axis=(0,1)).max()>38:
+        return None
+    return Report(rows,bool(send and _free_dispatch(frame)))
+
+
+def _free_dispatch(frame):
+    """单独检查右侧派遣按钮与两侧图标。证据不足返回假，不撤销已核实的左侧报告。"""
     # 实测两个按钮的 BGR 均值分别为 (10,10,10)、(163,202,217)。亮度不符或按钮边缘
     # 出现图标、货币、数字时，即使文字识别漏掉这些内容也不点击。
-    left=frame[964:1010,581:831]
     right=frame[964:1010,1090:1340]
-    if (left.mean(axis=(0,1)).max()>38 or np.abs(right.mean(axis=(0,1))-(163,202,217)).max()>22):
-        return None
+    if np.abs(right.mean(axis=(0,1))-(163,202,217)).max()>22:
+        return False
     sides=np.concatenate((right[:,4:62],right[:,193:246]),axis=1).astype(np.int16)
     # 夜间界面的金色底有横向扫光，不能全框减一个常量。按各列中位数核对局部异常，
     # 并检查整体底色，以防贯穿整列的额外图标被抵消。普通字不在两侧的判定区。
@@ -248,9 +279,20 @@ def report(page,frame):
     patches=cv2.connectedComponentsWithStats(warm)[2][1:,4]
     edge=(np.abs(sides-np.median(sides,axis=0)).max(axis=2)>48)
     dim=(sides[:,:,1]<148)|(sides[:,:,2]<168)
-    if icon.sum()>12 or (patches>3).any() or (edge|dim).sum()>12:
-        raise RuntimeError("一键协助按钮旁有额外图标或金额，未操作")
-    return Report(tuple(rewards[i] for i in range(len(rewards))))
+    return not (icon.sum()>12 or (patches>3).any() or (edge|dim).sum()>12)
+
+
+def report(page,frame):
+    """仅返回派遣按钮本帧已确认为免费的报告。无报告和仅允许关闭都不授予派遣许可。"""
+    result=received(page,frame)
+    return result if result and result.free else None
+
+
+def current_report(ctx,page,frame):
+    """在操作前和临按时核实本次报告的行及本阶段唯一按钮，返回是否仍允许当前动作。"""
+    item=report(page,frame) if ctx.phase=="estate_dispatch" else received(page,frame)
+    return bool(item and ctx.phase in ("estate_dispatch","assist_close")
+                and vars(ctx).get("_assist_rows")==item.rows)
 
 
 def _click(ctx,view,label,reader,topic):
@@ -271,13 +313,48 @@ def _click(ctx,view,label,reader,topic):
 
 
 def _assist_once(ctx,view):
-    """领取和一键协助分别等两帧回执，任一异常保留当前凭据，绝不重发。"""
+    """领取只核本次报告，派遣另核两张连续新帧。返回当前主页及是否确认派出，任何已发动作都不补点。"""
     token=_click(ctx,view,ASSIST,read,"estate_assist")
     # 标题中心与 report 的复核范围相同，左右各留出边距以容纳整行。
-    dialog=city.stable(ctx,report,"协助报告",heading=("协助报告",(874,211,1043,269)))
+    dialog=city.stable(ctx,received,"协助报告",heading=("协助报告",(874,211,1043,269)))
     ctx.check()
     receipts.finish(ctx,token)
-    return _dispatch(ctx,dialog)
+    ctx._assist_rows=dialog.info.rows
+    try:
+        ctx.phase="estate_dispatch"
+        epoch=ctx.focus_epoch
+        consecutive=0
+        current=None
+        # 首张沿用刚确认的报告，再取最多五张。右侧按钮扫光反复干扰时，只接受原报告左侧关闭。
+        for image in vision.pairs(ctx,initial=dialog.frame):
+            current=None
+            if (image is None or ctx.focus_epoch!=epoch or image is not ctx._frame
+                    or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
+                epoch=ctx.focus_epoch
+                consecutive=0
+                continue
+            page=vision.recognized(image)
+            item=received(page,image)
+            if not item:
+                consecutive=0
+                continue
+            if item.rows!=ctx._assist_rows:
+                raise RuntimeError("协助报告奖励行变化，未派遣或关闭")
+            current=city.View(page,image,item)
+            consecutive=consecutive+1 if item.free else 0
+            if consecutive>=2:
+                return _dispatch(ctx,current),True
+        if current is None or ctx.focus_epoch!=epoch or current.frame is not ctx._frame:
+            # 只有原报告的奖励行连续一致才允许关闭。此处不能恢复派遣，也不重领。
+            current=city.stable(ctx,received,"原协助报告",heading=("协助报告",(874,211,1043,269)),
+                                accept=lambda item:item.rows==ctx._assist_rows)
+        ctx.phase="assist_close"
+        city.verify(ctx,current,CLOSE,received)
+        ctx.click(CLOSE.x,CLOSE.y)
+        home=city.stable(ctx,_observe(ctx),"关闭协助报告后的地产主页",heading=("城市地产",TITLE))
+        return home,False
+    finally:
+        ctx._assist_rows=None
 
 
 def _dispatch(ctx,dialog):
@@ -371,14 +448,17 @@ def run(ctx,*,preview=False):
     """分别处理普通收益及免费协助；预览只读取主页，不领取、不派出。"""
     # 左边的一次性标记不能跳过右边后续完成的协助。已在地产页面且无事可做时保持原页。
     sent=ctx.estate_sent.is_set() if not preview else False
-    initial=city.enter(ctx,"estate")
     observe=_observe(ctx)
-    view=city.stable(ctx,observe,"城市地产",initial=initial,heading=("城市地产",TITLE))
+    def open_estate():
+        """只重做领取前的入口识别，返回已确认的地产画面以及是否在本页直接接手。"""
+        initial=city.enter(ctx,"estate")
+        return city.stable(ctx,observe,"城市地产",initial=initial,heading=("城市地产",TITLE)),initial is not None
+    view,already_open=menu_recovery.route(ctx,open_estate)
     if preview:
         return view.info.summary()+"，未收取"
     if sent:
         result="本次启动已经点击过普通收益，已跳过"
-        if initial is not None and not view.info.assist and vars(ctx).get("task_id","estate")=="estate":
+        if already_open and not view.info.assist and vars(ctx).get("task_id","estate")=="estate":
             return result+(" · "+slot_label(view.info.occupied) if view.info.occupied else "")
     elif view.info.ready:
         city.verify(ctx,view,CLAIM,read)
@@ -398,11 +478,14 @@ def run(ctx,*,preview=False):
     else:
         result="普通收益正在冷却，已跳过"
     if view.info.assist:
-        view=_assist_once(ctx,view)
-        # 只按实际分母判断满员。部分派出也不再补点或自动选人。
-        label=slot_label(view.info.occupied)
-        result+=" · 已点一键协助，"+label
-        ctx.log("地产协助 · "+label)
+        view,dispatched=_assist_once(ctx,view)
+        if dispatched:
+            # 只按实际分母判断满员。部分派出也不再补点或自动选人。
+            label=slot_label(view.info.occupied)
+            result+=" · 已点一键协助，"+label
+            ctx.log("地产协助 · "+label)
+        else:
+            result="跳过一键协助 · 已核实领取并关闭报告，免费派遣未确认 · "+result
     elif view.info.occupied:
         result+=" · "+slot_label(view.info.occupied)
     city.verify(ctx,view,view.page.only(("城市地产",),TITLE),read)

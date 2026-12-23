@@ -55,18 +55,35 @@ def _training(frame, page):
                 and page.only(("历练",), (65, 66, 245, 125)))
 
 
+def section_word(label):
+    """按五类左栏标题统一辨字，保留原始文本供落点复核。"""
+    return vision.tab_word(label,tuple(_HINTS))
+
+
+def other_section(label,expected):
+    """同一标志下读到另一类别时拒绝，不能把低分的完整冲突当成缺字。"""
+    actual=label.text if label.text in _HINTS else section_word(label)
+    return bool(actual and actual!=expected)
+
+
+def section_title(page,section,box):
+    """在原列内区分五种分类。只允许同一位置有唯一分类，真实关名和前往按钮另行核对。"""
+    left,top,right,bottom=box
+    labels=[(t,section_word(t)) for t in page.labels
+            if left<=t.x<=right and top<=t.y<=bottom]
+    found=[t for t,name in labels if name==section]
+    if len(found)!=1 or any(abs(other.y-found[0].y)<22 and other_section(other,section) for other,_ in labels):
+        return None
+    t=found[0]
+    return vision.Label(section,t.x,t.y,t.confidence)
+
+
 def category(frame, page, section):
     """传入同一帧的图像和文字页、左栏完整分类名，返回对应的真实标题位置或 None。"""
     if section not in _HINTS or not _training(frame, page):
         return None
     # 新左栏包含培养目标，重案回顾在未滚动时中心约为 813。只读列表可见范围内的完整分类名。
-    labels = [t for t in page.labels if t.text == section and 287 <= t.x <= 415
-              and 340 <= t.y <= 830 and t.confidence >= .55]
-    if len(labels) != 1:
-        return None
-    title = labels[0]
-    # 同列四类名称互异，标题足以定位。说明文字会随更新变化。
-    return title
+    return section_title(page,section,(287,340,415,830))
 
 
 def _active(frame, title):
@@ -74,6 +91,27 @@ def _active(frame, title):
     # 1080p 样本中左栏蓝红通道差均值选中约 86，未选中约 30。取两者之间的 55 作为分界。
     band = frame[title.y:title.y+38, 270:296].astype(np.int16)
     return np.mean(band[:, :, 0] - band[:, :, 2]) >= 55
+
+
+def list_page(frame,name):
+    """用本关真实列读取分类、卡名和按钮。周本在竖卡底部，其余三列包括滚动后的第二排。"""
+    zones=(((531,292,1095,380),(540,803,1094,862)) if name in CASES else
+           ((741,272,949,825),(1119,272,1345,715),(1498,272,1715,715)))
+    return vision.sections(frame,((66,17,260,125),(255,300,492,856),*zones)).safe()
+
+
+def same_choice(frame,choice,point):
+    """临按时按原任务名、栏目和前往位置复核。仅返回布尔值，不凭上一帧的按钮轮廓授权。"""
+    if not choice:
+        return False
+    name,old=choice
+    if point!=(old.x,old.y) or name not in DESTINATIONS:
+        return False
+    page=list_page(frame,name)
+    if old.text=="前往":
+        return old.near(card(frame,page,name))
+    tab=category(frame,page,tab_for(name))
+    return old.near(tab) and not _active(frame,tab)
 
 
 def card(frame, page, name):
@@ -98,8 +136,17 @@ def card(frame, page, name):
         return None
     # 前往中心相对标题约为 (+22,+135)。整页若已有其他按钮或出现重名，不允许通过复读覆盖歧义。
     bx, by = x + 22, y + 135
-    # 每一列的“前往”与卡名固定偏移。这里仅打开地图，实际单价与扣费在领奖页独立核对。
-    return vision.Label("前往",bx,by)
+    # 偏移量只定位读字框。原处出现其他按钮即否决，漏字时复用手法卡同尺寸的两组局部裁切。
+    actual=[t for t in page.labels if abs(t.x-bx)<=32 and abs(t.y-by)<=22]
+    if actual:
+        if len(actual)!=1 or actual[0].text!="前往":
+            return None
+        if actual[0].confidence>=.65:
+            return actual[0]
+    words=vision.words_at(frame,(bx-25,by-16,bx+25,by+18),(bx-30,by-19,bx+30,by+20))
+    if all(text=="前往" and .60<score<=1 for text,score in words):
+        return vision.Label("前往",bx,by,min(score for _,score in words))
+    return None
 
 
 def _method(frame,page,name):

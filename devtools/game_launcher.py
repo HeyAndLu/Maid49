@@ -1,8 +1,8 @@
-"""长时日常专用。只从本次核实的官方入口正常开一次游戏，不保存启动器路径或登录资料。"""
+"""长时日常和桌面分身共用的一次性官方启动流程，不保存启动器路径或登录资料。"""
 from contextlib import contextmanager
 import ctypes as ct
 from ctypes import wintypes as wt
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import msvcrt
 import ntpath
@@ -17,7 +17,7 @@ from uuid import UUID
 
 import desktop
 import vision
-from devtools import input_release, run_history, safety, session_guard
+from devtools import input_release, run_history, safety, session_guard, desk_lease
 from devtools.input_guard import MODIFIERS
 from engine.vine_focus import input_stamp
 
@@ -30,6 +30,14 @@ _SELECT = "请先打开白银之城官方启动器，或手动选择其安装目
 _CHANGED = "官方启动器或客户端已变化，请本人核实后重新开始"
 _GUI = desktop.gui
 _KERNEL = ct.WinDLL("kernel32", use_last_error=True)
+# 仅读取当前输入桌面的 Windows 桌面窗口。按 HWND 位宽取值，不能用固定进程号认定重启后的桌面。
+_SHELL_WINDOW=ct.WinDLL("user32",use_last_error=True).GetShellWindow
+_SHELL_WINDOW.argtypes=()
+_SHELL_WINDOW.restype=wt.HWND
+# 当前打包的 win32gui 未导出此函数。按 Windows 的 HWND 签名查询组件是否另有活动弹窗。
+_ACTIVE_POPUP=ct.WinDLL("user32",use_last_error=True).GetLastActivePopup
+_ACTIVE_POPUP.argtypes=(wt.HWND,)
+_ACTIVE_POPUP.restype=wt.HWND
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -42,15 +50,58 @@ class Binding:
     approved: str
     original: tuple
 
+    @property
+    def metadata(self):
+        """返回原游戏实测的文件身份，不依赖当前路径再次推断。"""
+        return self.original[3:]
 
-def _check(stop):
-    """检查本轮停止事件、F9 和便携入口，已撤销时抛出急停异常。"""
-    if desktop.USER.GetAsyncKeyState(desktop.wc.VK_F9) & 0x8001:
-        session_guard.mark_f9(stop)
-        raise desktop.Stopped(desktop.STOP_MESSAGES["f9"])
+    @property
+    def after(self):
+        """重开时必须晚于原进程的创建时间。"""
+        return self.original[2]
+
+
+@dataclass(frozen=True,slots=True,repr=False)
+class ColdBinding:
+    """没有旧游戏进程时的真实文件证据。独立记录核实时刻，不伪造原进程或窗口。"""
+    boot: Path
+    panel: Path
+    files: tuple
+    client: Path
+    approved: str
+    metadata: tuple
+    after: int
+    bridge: Path
+    bridge_meta: tuple
+    # 仅用户主动发起的主桌面新任务携带本机控制台会话号。分身始终依赖真实连接，不得回落到主桌面。
+    console: int | None=None
+    # 自动拉起官方面板与接手新游戏分开。手动切回的任务不申请激活新游戏。
+    focus: bool=True
+
+    def check_desktop(self):
+        """复核准备时的桌面类型和会话。主桌面检查实际控制台，子桌面继续检查原有独立许可。"""
+        if self.console is None:
+            if session_guard.desk is None or desk_lease.is_console():
+                raise RuntimeError("没有本次分身授权")
+            session_guard.desk.check()
+        elif (session_guard.desk is not None or not desk_lease.is_console()
+              or self.console!=desk_lease._session(os.getpid())):
+            raise RuntimeError("本轮前台启动桌面已变化，未切换执行位置")
+
+
+def _check_liveness(stop):
+    """检查传入的停止事件和便携入口，失效时抛出停止异常。只读检查不读取键盘状态。"""
     if stop.is_set() or not session_guard.launcher_alive():
         stop.set()
         raise desktop.Stopped("已取消本轮游戏启动")
+
+
+def _check(stop):
+    """在执行游戏启动的桌面检查 F9、停止事件和便携入口，已撤销时抛出急停异常。"""
+    if desktop.USER.GetAsyncKeyState(desktop.wc.VK_F9) & 0x8001:
+        session_guard.mark_f9(stop)
+        raise desktop.Stopped(desktop.STOP_MESSAGES["f9"])
+    _check_liveness(stop)
 
 
 class _Entry(ct.Structure):
@@ -65,9 +116,38 @@ class _PanelTransition(RuntimeError):
     """官方入口唤起已运行的启动器时，可能瞬间出现两个同名进程。期间禁止选择或输入。"""
 
 
-def _running(stop):
-    """一次快照返回客户端和官方窗口进程各自的父进程表。枚举不完整时绝不按空表处理。"""
-    _check(stop)
+class _BridgePending(RuntimeError):
+    """官方引导程序已在运行。只允许等它交接给原游戏，不能另外发出启动请求。"""
+
+    def __init__(self,pid):
+        """记录同一会话中已见的引导进程及创建时刻，传递给只读交接，不记录路径到日志。"""
+        super().__init__("游戏引导进程仍在运行，未重复启动")
+        self.pid=pid
+        self.image=_image(pid)
+
+
+class _DeskInput(RuntimeError):
+    """分身里刚有操作，废弃尚未按下的启动器证据，只能回到原窗重新读取。"""
+
+
+# 两个启动器读图间隔。分身里有人操作时先让出这段时间，避免与玩家拖动鼠标竞争。
+_DESK_QUIET=.5
+
+
+class _ButtonChanged(RuntimeError):
+    """仅限原窗口内实际按下之前的按钮笔画变化。返回启动器的双帧取证，不重放点击。"""
+
+
+def _running(stop,*,cold=False,watch=None,host_probe=False,bridges=None):
+    """按本次启动类型和看护检查进程，返回游戏与启动器的父进程表。host_probe 只供主端展开前查冲突。"""
+    # 主端只枚举进程，不能让别的应用刚按过的 F9 取消分身。真正启动及所有子端检查仍用本桌面 F9。
+    check=_check_liveness if host_probe and cold and watch is None and session_guard.desk is None else _check
+    check(stop)
+    # 主端复用已断开的本机子会话时，允许那个桌面的原进程留给子端复核。其他会话仍是冲突。
+    resume_session=None
+    if check is _check_liveness:
+        from devtools import desk_bus
+        resume_session=desk_bus.current_child()
     _KERNEL.CreateToolhelp32Snapshot.restype = wt.HANDLE
     snap = _KERNEL.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
     if snap == ct.c_void_p(-1).value:
@@ -78,8 +158,35 @@ def _running(stop):
         row.size = ct.sizeof(row)
         valid = _KERNEL.Process32FirstW(wt.HANDLE(snap), ct.byref(row))
         while valid:
-            _check(stop)
+            check(stop)
             name = row.exe.casefold()
+            # 不能只枚举本桌面再把其他会话误当空闲。跨会话的引导器也可能转发启动请求。
+            if name in (desktop.PROCESS,_PANEL.casefold(),"silverpalaceclient.exe"):
+                if resume_session is not None and desk_lease._session(row.pid)==resume_session:
+                    valid=_KERNEL.Process32NextW(wt.HANDLE(snap),ct.byref(row))
+                    continue
+                desk_lease.require_here(row.pid)
+            if name=="silverpalaceclient.exe" and bridges is not None:
+                # 启动请求的第一次枚举就保留原引导。验签耗时期间它可能先退出，不能把短空档当作可启动。
+                pending=_BridgePending(row.pid)
+                if bridges and (pending.pid!=bridges[0].pid or pending.image!=bridges[0].image):
+                    raise RuntimeError("游戏引导进程变化或不唯一，未重复启动")
+                if not bridges:
+                    bridges.append(pending)
+            if cold and name=="silverpalaceclient.exe" and bridges is None:
+                raise _BridgePending(row.pid)
+            if name=="silverpalaceclient.exe" and watch is not None:
+                # 任一启动方式看到引导进程后只等本体。它不能替代游戏文件、进程与窗口核验。
+                watch.bridge_seen=True
+            if name=="silverpalaceclient.exe" and watch is not None and watch.cold is not None:
+                image=_image(row.pid)
+                # 早于任务的引导只允许是本单预先核实的同一实例，后续游戏仍须严格晚于该引导。
+                if (image[0]!=watch.cold.bridge
+                        or image[1]<=watch.cold.after and watch.bridge_id!=(row.pid,image[1])
+                        or not _bridge_unchanged(image[0],watch.cold.bridge_meta)
+                        or watch.bridge_id is not None and watch.bridge_id!=(row.pid,image[1])):
+                    raise RuntimeError("本次游戏引导程序身份不符，未继续")
+                watch.bridge_id=(row.pid,image[1])
             if name == desktop.PROCESS:
                 games[row.pid] = row.parent
             elif name == _PANEL.casefold():
@@ -196,6 +303,12 @@ def _meta(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def _bridge_unchanged(path,metadata):
+    """核对已验签引导器的固定盘路径、文件标识、长度与最后写入时间，不访问进程内存。"""
+    _local(path,"SilverPalaceClient.exe")
+    return _meta(path.stat())==metadata
+
+
 def _fingerprint(path, src, stop):
     """对同一只读文件核对签名、版本和实际字节，分块响应停止，返回内存比较值。"""
     before = _meta(os.fstat(src.fileno()))
@@ -289,9 +402,13 @@ def _permit(binding, stop):
     prefs = safety.load()
     prefs.require(False)
     _local(binding.client, desktop.PROCESS)
-    if (prefs.approved != binding.approved or _meta(binding.client.stat()) != binding.original[3:]
+    if (prefs.approved != binding.approved or _meta(binding.client.stat()) != binding.metadata
             or not session_guard.unlocked()):
         raise RuntimeError(_CHANGED)
+    if isinstance(binding,ColdBinding):
+        binding.check_desktop()
+        if not _bridge_unchanged(binding.bridge,binding.bridge_meta):
+            raise RuntimeError(_CHANGED)
 
 
 def verify(binding, stop):
@@ -323,13 +440,22 @@ def _idle(*, starting=False):
 class _Watch:
     """启动阶段独立看护。只有确认启动器窗口到发出一次点击之间才要求前台始终为它。"""
 
-    def __init__(self, stop):
-        """绑定本轮停止事件。最多等两分钟，包含身份检查、启动器绘制和游戏加载。"""
+    def __init__(self,stop,cold=None):
+        """绑定停止事件和可选的本次分身启动凭据。两分钟总时限包含等待按键松开。"""
         self.stop = stop
         self.done = threading.Event()
         self.ready = threading.Event()
         self.target = None
-        self.stamp = _idle(starting=True)
+        self.cold=cold
+        self.lease=session_guard.desk if cold is not None else None
+        self.ticket=self.lease.view_proof()[0] if self.lease is not None else None
+        self.focus_changed=threading.Event()
+        self.panel_identity=None
+        self.bridge_seen=False
+        self.bridge_id=None
+        # 主桌面刚确认的本轮和分身等键鼠短暂松开。无人值守的长期唤醒保留十五秒空闲条件。
+        self.quiet=_DESK_QUIET if cold is not None else 15
+        self.stamp=None
         self.until = time.monotonic() + 120
         self.pulse = 0.
         self.reason = "cancelled"
@@ -342,9 +468,10 @@ class _Watch:
             self.stop.set()
 
     def changed(self, hwnd):
-        """识别按钮期间切出再切回同样停止，避免沿用切换前的画面。"""
-        if self.target is not None and hwnd != self.target:
-            self.fail("focus_lost")
+        """焦点变化撤回旧按钮。分身只等同一原窗，不从看护线程发起任何切换。"""
+        if self.target is not None and hwnd!=self.target:
+            # 只撤销临按证明。原窗口还在时允许等候，不切到其他应用发键。
+            self.focus_changed.set()
 
     def run(self):
         """单独注册 F9，看护输入桌面、睡眠和前台通知。只置停止标记，不切窗口。"""
@@ -377,18 +504,38 @@ class _Watch:
                 # 即便退出时注销热键失败，也要让等待中的任务收到停止信号。
                 self.ready.set()
 
+    def _desk_idle(self):
+        """依本次启动类型等键鼠松开。临按冲突先退出托管再重读。"""
+        while True:
+            self.check(passive=True)
+            if session_guard.desk is not self.lease or self.lease is not None and self.lease.view_proof()[0]!=self.ticket:
+                raise desktop.Stopped("本次分身执行段已变")
+            info=input_stamp()
+            if not info:
+                raise RuntimeError("无法核对启动器输入状态")
+            if self.target is not None:
+                if self.focus_changed.is_set() or _busy() or info[0]!=self.stamp:
+                    raise _DeskInput("刚有操作，启动器按钮尚未按下")
+                return
+            # 还没有目标时可以等待，不能在按键托管锁中等待或重新授权。
+            if not _busy() and (info[0]==self.stamp or info[1]>=self.quiet):
+                self.stamp=info[0]
+                return
+            self.stop.wait(.025)  # 与独立看护的轮询间隔一致，保留 F9 和任务总限。
+
     def check(self,*,passive=False):
         """默认检查全部输入条件。只读等待已启动的客户端时仍核对 F9、心跳、锁屏和原入口。"""
         if self.stop.is_set():
             raise desktop.Stopped(desktop.STOP_MESSAGES[self.reason])
         _check(self.stop)
+        if self.cold is not None:
+            self.cold.check_desktop()
         if time.monotonic() >= self.until:
             raise RuntimeError("启动游戏超时，请本人查看官方启动器")
         if not self.thread.is_alive() or time.monotonic() - self.pulse > session_guard.MAX_GAP_MS / 1000:
             raise desktop.Stopped(desktop.STOP_MESSAGES["watchdog"])
-        if (not passive or self.target is not None) and _idle() != self.stamp:
-            self.fail("interference")
-            raise desktop.Stopped(desktop.STOP_MESSAGES["interference"])
+        if not passive:
+            self._desk_idle()
         _check(self.stop)
 
     def ready_client(self,game):
@@ -398,7 +545,7 @@ class _Watch:
         if not info or self.target is not None:
             raise RuntimeError("无法确认启动交接时的桌面状态")
         # 不刷新点击前的授权时间戳，也不触碰其他窗口。有人操作只占用原本的启动等待时间。
-        if _busy() or info[0]!=self.stamp and info[1]<15 or _GUI.IsIconic(game.hwnd):
+        if _busy() or info[0]!=self.stamp and info[1]<self.quiet or _GUI.IsIconic(game.hwnd):
             return False
         # 校验客户端摘要期间可能切走。只接住这一次前台变化，不吞掉停机、锁屏或身份异常。
         try:
@@ -416,24 +563,32 @@ _BLOCK = ("更新", "下载", "安装", "修复游戏", "登录", "同意", "扫
           "支付", "购买", "重新启动", "继续游戏", "实名", "协议", "重试", "密码", "授权", "二维码")
 
 
+def _panel_clear(window,point=None):
+    """返回启动器九处实测位置是否都属于原窗口。只看窗口归属，不截屏，临按时再加入具体落点。"""
+    # 基于 1080p 归一位置，四边内缩 12 像素以避开边框，中心与四边十字点共同排查遮挡。
+    points = [window.point(x, y) for x in (12, 960, 1908) for y in (12, 540, 1068)]
+    if point is not None:
+        points.append(point)
+    return all(_GUI.WindowFromPoint(pos)==window.hwnd for pos in points)
+
+
 def _window(watch, window, identity, point=None):
     """复核前台国服 Qt 窗口、创建时刻、权限、角点和按钮归属。不激活或还原任何窗口。"""
     watch.check()
     hwnd = window.hwnd
     w, h = window.size
     # 已知国服原生启动器布局允许窄边框，最小宽 960，归一化后使用同一套按钮范围。
-    if (not _GUI.IsWindowVisible(hwnd) or _GUI.IsIconic(hwnd) or not _GUI.IsWindowEnabled(hwnd)
-            or _GUI.GetForegroundWindow() != hwnd or _GUI.GetWindowText(hwnd).strip() != "白银之城"
-            or _GUI.GetClassName(hwnd) != "Qt693QWindowOwnDCIcon"
-            or desktop.Game.inspect(hwnd) != window or _image(window.pid) != identity
-            or desktop.input_mismatch(window) or w < 960 or h <= 0 or not 1.70 <= w / h <= 1.82):
-        raise RuntimeError("官方启动器前台、布局或权限已变化")
-    # 以 1080p 画面四周内缩 12 像素，避开透明边缘，同时检查中心和实际落点。
-    points = [window.point(x, y) for x in (12, 960, 1908) for y in (12, 540, 1068)]
-    if point is not None:
-        points.append(point)
-    if any(_GUI.WindowFromPoint(pos) != hwnd for pos in points):
-        raise desktop.Obscured("启动器被遮挡，停止启动")
+    if (not _GUI.IsWindow(hwnd) or _GUI.GetWindowText(hwnd).strip()!="白银之城"
+            or _GUI.GetClassName(hwnd)!="Qt693QWindowOwnDCIcon" or _image(window.pid)!=identity
+            or desktop.input_mismatch(window) or not _GUI.IsWindowEnabled(hwnd) or _ACTIVE_POPUP(hwnd)!=hwnd):
+        raise RuntimeError("官方启动器身份、权限或可用状态已变化，未操作")
+    # 已确认同一窗口后，短暂失焦、布局抖动和遮挡只作废旧证据。重读仍需逐项核实原身份。
+    current=desktop.Game.inspect(hwnd)
+    if current.pid!=window.pid:
+        raise RuntimeError(_CHANGED)
+    if (not _GUI.IsWindowVisible(hwnd) or _GUI.IsIconic(hwnd) or _GUI.GetForegroundWindow()!=hwnd
+            or current!=window or w<960 or h<=0 or not 1.70<=w/h<=1.82 or not _panel_clear(window,point)):
+        raise _DeskInput("启动器原窗口位置或遮挡发生变化，未按下")
 
 
 def _frame(watch, window, identity):
@@ -472,21 +627,32 @@ def _click(watch, window, identity, binding, button, frame):
 
     def confirm(code=None):
         """移动前 code 为空，左键登记后再核对悬停落点及同一按钮，不在这里重试。"""
-        games, panels = _running(watch.stop)
-        if games or set(panels) != {window.pid}:
+        games, panels = _running(watch.stop,watch=watch)
+        if games or watch.bridge_seen:
+            # 官方入口自行启动时终止这一对尚未发出的证据，等待循环只核对新游戏，不得再按。
+            watch.bridge_seen=True
+            watch.target=None
+            raise _ButtonChanged("游戏已开始启动，未按启动器")
+        if set(panels) != {window.pid}:
             raise RuntimeError("启动状态已变化，未点击开始游戏")
         fresh = _frame(watch, window, identity)
         if not vision.same_feature(frame, fresh, box):
-            raise RuntimeError("开始游戏按钮已变化，未操作")
+            raise _ButtonChanged("开始游戏按钮已变化，未操作")
         _window(watch, window, identity, point)
         if code is not None and (code != desktop.wc.VK_LBUTTON or desktop.win32api.GetCursorPos() != point):
+            if code==desktop.wc.VK_LBUTTON:
+                raise _DeskInput("指针已移动，未按旧位置")
             raise desktop.Stopped(desktop.STOP_MESSAGES["interference"])
-        if _GUI.GetForegroundWindow() != window.hwnd or _GUI.WindowFromPoint(point) != window.hwnd:
-            raise desktop.Obscured("按钮已被遮挡，停止启动")
+        if _GUI.GetForegroundWindow()!=window.hwnd or _GUI.WindowFromPoint(point)!=window.hwnd:
+            raise _DeskInput("启动器临按落点被挡住，未发送")
         watch.check()
 
+    release_error=None
     def failed(error=None):
         """托管或松键失败时锁存停机，不重放任何按下事件。"""
+        nonlocal release_error
+        if error is not None and release_error is None:
+            release_error=error
         watch.fail("release")
 
     try:
@@ -495,9 +661,16 @@ def _click(watch, window, identity, binding, button, frame):
             held = input_release.Ownership(relay, confirm, failed)
             _permit(binding, watch.stop)
             confirm()
-            desktop.win32api.SetCursorPos(point)
-            # 仅在本次定位与松开后重取输入刻度。等待期间新的操作仍会取消授权。
-            watch.stamp = _idle()
+            try:
+                desktop.win32api.SetCursorPos(point)
+            except desktop.pywintypes.error as exc:
+                watch.check()
+                raise _DeskInput("启动器指针尚未定位，未按下") from exc
+            # 自己移动后只更新这次定位的时间。分身同时有人移动或按住鼠标就让出按钮，不发送。
+            mark=input_stamp()
+            if not mark or _busy() or desktop.win32api.GetCursorPos()!=point:
+                raise _DeskInput("鼠标正在操作，未按启动器")
+            watch.stamp=mark[0]
             watch.stop.wait(.04)  # 留一帧给按钮悬停绘制，真正按下前由 confirm 再核实。
             try:
                 with held.press(desktop.wc.VK_LBUTTON):
@@ -517,63 +690,509 @@ def _click(watch, window, identity, binding, button, frame):
     except input_release.RelayCloseError as exc:
         failed()
         raise desktop.ReleaseUnconfirmed("release") from exc
+    finally:
+        if release_error is not None:
+            raise desktop.ReleaseUnconfirmed("release") from release_error
+
+
+def _window_pid(hwnd):
+    """只把窗口枚举时已经消失的临时句柄视为未找到。绑定原窗的变化仍由调用方核实。"""
+    if not hwnd:
+        return None
+    try:
+        return desktop.win32process.GetWindowThreadProcessId(hwnd)[1]
+    except desktop.pywintypes.error as error:
+        if error.winerror!=1400 or _GUI.IsWindow(hwnd):
+            raise
+        return None
+
+
+def _main_panel(pid):
+    """只在指定官方面板进程内找唯一可见国服主窗口。没有主窗时返回空，不选取弹窗。"""
+    matches=[]
+    def find(hwnd,unused):
+        """按国服标题、窗口类和进程共同筛选。只登记候选，不向枚举到的窗口发消息。"""
+        try:
+            if (_GUI.IsWindowVisible(hwnd) and _window_pid(hwnd)==pid
+                    and _GUI.GetClassName(hwnd)=="Qt693QWindowOwnDCIcon" and _GUI.GetWindowText(hwnd).strip()=="白银之城"):
+                matches.append(hwnd)
+        except desktop.pywintypes.error as error:
+            if error.winerror!=1400 or _GUI.IsWindow(hwnd):
+                raise
+        return True
+    _GUI.EnumWindows(find,None)
+    if not matches:
+        return None
+    if len(matches)!=1:
+        raise RuntimeError("发现多个启动器窗口，未选择")
+    return matches[0]
+
+
+def _still_waiting(watch,panels):
+    """启动准备中再次查询原面板。已见官方引导或游戏时只等本体，即使随后消失也不再唤起。"""
+    watch.check()
+    games,current=_running(watch.stop,watch=watch)
+    if games or watch.bridge_seen:
+        watch.bridge_seen=True
+        return False
+    return current==panels
 
 
 def _reuse(binding,panels,watch):
-    """仅激活唯一签名已核实的可见主窗。没有可见窗口时返回 False，留给官方入口正常唤起。"""
+    """只激活唯一已核实的可见主窗。返回真表示本次已有原窗或已启动，不得再次拉起入口。"""
     if not panels:
         return False
     pid,=panels
     identity=_image(pid)
     if identity[0]!=binding.panel:
         raise RuntimeError(_CHANGED)
-    matches=[]
-    def find(hwnd,unused):
-        """按国服标题、窗口类和进程共同筛选。只登记候选，不向枚举到的窗口发消息。"""
-        if (_GUI.IsWindowVisible(hwnd) and desktop.win32process.GetWindowThreadProcessId(hwnd)[1]==pid
-                and _GUI.GetClassName(hwnd)=="Qt693QWindowOwnDCIcon" and _GUI.GetWindowText(hwnd).strip()=="白银之城"):
-            matches.append(hwnd)
-        return True
-    _GUI.EnumWindows(find,None)
-    if not matches:
+    hwnd=_main_panel(pid)
+    if not hwnd:
         return False
-    if len(matches)!=1:
-        raise RuntimeError("发现多个启动器窗口，未选择")
-    hwnd,=matches
     watch.check()
-    if (not _GUI.IsWindowEnabled(hwnd) or _image(pid)!=identity or _running(watch.stop)!=({},panels)
+    waiting=_still_waiting(watch,panels)
+    if watch.bridge_seen:
+        return True
+    if (not waiting or not _GUI.IsWindowEnabled(hwnd) or _ACTIVE_POPUP(hwnd)!=hwnd or _image(pid)!=identity
             or desktop.win32process.GetWindowThreadProcessId(hwnd)[1]!=pid):
         raise RuntimeError("启动器有其他窗口等待处理，保留现场")
+    if watch.cold is not None and watch.cold.console is not None:
+        # 本机由同一恢复循环等待窗口稳定，避免这里先同步请求一次，再从头重复计次。
+        watch.panel_identity=(hwnd,identity)
+        return True
     if _GUI.IsIconic(hwnd):
         _GUI.ShowWindow(hwnd,desktop.wc.SW_RESTORE)
+    elif watch.cold is not None and _GUI.GetForegroundWindow()!=hwnd:
+        # 断开再接回后面板可见却未激活。只在本机分身内对本轮唯一官方主窗请求正常显示。
+        _GUI.ShowWindow(hwnd,desktop.wc.SW_SHOW)
     if _GUI.GetForegroundWindow()!=hwnd:
         watch.check()
         try:
             _GUI.SetForegroundWindow(hwnd)
         except desktop.pywintypes.error:
-            # 系统暂拒切窗时只请求原窗口到前台。输入前 _window 仍会复核遮挡和身份。
+            # Windows 可能拒绝或延迟切换。统一按实际前台回读判断，不把调用返回当作获得焦点。
+            pass
+        if _GUI.GetForegroundWindow()!=hwnd:
             watch.check()
-            if _image(pid)==identity and desktop.win32process.GetWindowThreadProcessId(hwnd)[1]==pid:
+            if (_still_waiting(watch,panels) and _image(pid)==identity and _main_panel(pid)==hwnd
+                    and _GUI.IsWindowEnabled(hwnd) and not _GUI.IsIconic(hwnd)):
                 desktop.USER.BringWindowToTop(hwnd)
     return True
 
 
+def _focus_state(hwnd):
+    """按原前台句柄返回安全的桌面进程号和固定提示。其他程序只分类，不披露标题、路径或账号。"""
+    changed=(0,"前台正在切换")
+    try:
+        if _GUI.GetForegroundWindow()!=hwnd:
+            return changed
+        shell=_SHELL_WINDOW()
+        if not shell:
+            return 0,"桌面尚未就绪"
+        pid=desktop.win32process.GetWindowThreadProcessId(shell)[1]
+        if not pid:
+            return changed
+        if not hwnd:
+            # Windows 切换时可能暂时没有活动窗口。只允许申请切回，绝不据此认定启动器已获焦。
+            return pid,"没有活动窗口"
+        owner=desktop.win32process.GetWindowThreadProcessId(hwnd)[1]
+        kind=_GUI.GetClassName(hwnd)
+        if owner==pid:
+            # 兼容系统桌面、任务栏和已实见的资源管理器外壳，排除文件夹、对话框及开始菜单。
+            if kind in ("BaseGui","Progman","WorkerW","Shell_TrayWnd"):
+                return pid,"系统桌面占焦"
+            return 0,"资源管理器的其他窗口占焦"
+        if kind=="#32770":
+            return 0,"有对话框等待处理"
+        if owner==os.getpid():
+            return 0,"分身执行端占焦"
+        if not _GUI.IsWindowVisible(hwnd):
+            return 0,"其他程序的隐藏窗口占焦"
+        if _GUI.IsIconic(hwnd):
+            return 0,"其他程序的最小化窗口占焦"
+        # 仅分类本机实际出现的组件。切换的目标始终是已核实的启动器，不向这些组件发消息。
+        try:
+            name=_image(owner)[0].name.casefold()
+        except (OSError,RuntimeError,desktop.pywintypes.error):
+            return 0,"前台程序身份未确认"
+        if name in ("todowidget.exe","codex-minibar.exe"):
+            # 同名不代表浮窗。排除等待处理的子窗、不可用窗口及有活动弹窗的组件。
+            if (_GUI.GetWindow(hwnd,desktop.wc.GW_OWNER) or not _GUI.IsWindowEnabled(hwnd)
+                    or _ACTIVE_POPUP(hwnd)!=hwnd):
+                return 0,"桌面小组件有待处理窗口"
+            return pid,"桌面小组件占焦"
+        if name in ("textinputhost.exe","iflyinput.exe","chsime.exe"):
+            return 0,"输入法窗口占焦"
+        if name in ("searchapp.exe","startmenuexperiencehost.exe","sihost.exe"):
+            return 0,"系统菜单占焦"
+        return 0,"其他程序窗口占焦"
+    except desktop.pywintypes.error:
+        # 旧窗口销毁时重新等下一帧，不向消失的窗口发消息。
+        return changed
+
+
+def _shell_front(hwnd):
+    """只有原前台未变化且桌面可供切回时才允许请求，不能将临时空句柄当成实际启动器。"""
+    return bool(_focus_state(hwnd)[0])
+
+
+def _outside_panel(foreground,panel):
+    """对浮窗补查边界，只允许原启动器客户区外的桌面组件占焦，不移动、关闭或点击该组件。"""
+    shell,reason=_focus_state(foreground)
+    if not shell:
+        return False
+    if reason!="桌面小组件占焦":
+        return True
+    # 九点检查未必能发现悬在按钮旁的小组件，补核实原组件的整个窗口矩形。
+    left,top,right,bottom=_GUI.GetWindowRect(foreground)
+    x,y=panel.origin
+    w,h=panel.size
+    return (right>left and bottom>top and
+            (right<=x or bottom<=y or left>=x+w or top>=y+h))
+
+
+def _clear_panel(binding,panels,watch,foreground):
+    """在已知的分身桌面占焦状态下验证原始面板、身份和覆盖点。返回同窗快照与创建信息，不合格时返回空。"""
+    if (watch.cold is not binding or watch.target is not None or watch.bridge_seen or not panels
+            or not _shell_front(foreground)):
+        return
+    watch.check()
+    pid,=panels
+    identity=_image(pid)
+    if identity[0]!=binding.panel:
+        raise RuntimeError(_CHANGED)
+    hwnd=_main_panel(pid)
+    if not hwnd or not _GUI.IsWindowEnabled(hwnd) or _GUI.IsIconic(hwnd):
+        return
+    panel=desktop.Game.inspect(hwnd)
+    # 和启动器实际截屏前使用同一最小宽度、宽高比与覆盖点。面板启动绘制期间只等待，不点空白处。
+    w,h=panel.size
+    if (panel.pid!=pid or w<960 or h<=0 or not 1.70<=w/h<=1.82 or
+            desktop.input_mismatch(panel) or not _panel_clear(panel)):
+        return
+    _permit(binding,watch.stop)
+    if (not _still_waiting(watch,panels) or _image(pid)!=identity or _main_panel(pid)!=hwnd or
+            not _GUI.IsWindowEnabled(hwnd) or _GUI.IsIconic(hwnd) or desktop.Game.inspect(hwnd)!=panel
+            or not _outside_panel(foreground,panel) or not _panel_clear(panel)):
+        return
+    watch.check()
+    return panel,identity
+
+
+def _request_panel(binding,panels,watch,foreground,log):
+    """先向系统申请显示已核实的官方主窗，不发送按键、移动鼠标或操作其它程序。"""
+    verified=_clear_panel(binding,panels,watch,foreground)
+    if not verified:
+        return
+    hwnd=verified[0].hwnd
+    # HWND_TOP 仅申请进入普通窗口前列，保留位置、大小和所有者层次。异步提交防止等待外部窗口卡住看护。
+    # 请求后仍需回到主循环核实真实前台。这里不使用置顶样式，也不会移动用户的其他窗口。
+    flags=desktop.wc.SWP_NOSIZE|desktop.wc.SWP_NOMOVE|desktop.wc.SWP_NOOWNERZORDER|desktop.wc.SWP_ASYNCWINDOWPOS
+    try:
+        _GUI.SetWindowPos(hwnd,desktop.wc.HWND_TOP,0,0,0,0,flags)
+    except desktop.pywintypes.error:
+        log("系统未接受启动器显示请求，等原窗口自行获得焦点。")
+    else:
+        log("已请求显示分身内原启动器。尚未点击开始游戏。")
+
+
+def _settle_switch(watch,verified,lease,proof,issued,log):
+    """只读核对系统切回的结果。原窗、执行段编号和提交刻度都匹配且重新空闲后才接受新输入基线。"""
+    panel,identity=verified
+    ticket,prior=proof
+    # 任务栏切换可能产生输入时间变化。先等半秒，再校验同一窗口和新心跳。
+    # 玩家在这期间操作也只撤回旧证据，专门的切换请求只提交一次。
+    mark=None
+    while True:
+        watch.check(passive=True)
+        current,pulse=lease.view_proof()
+        if (session_guard.desk is not lease or current!=ticket or watch.target is not None
+                or watch.cold is None or watch.done.is_set()):
+            raise desktop.Stopped("分身执行段已变化，未点击开始游戏")
+        now=desk_lease._ticks()
+        stamp=input_stamp()
+        if not stamp:
+            raise desktop.Stopped("未核实分身输入状态，未点击开始游戏")
+        if now-issued<500:
+            watch.stop.wait(.025)
+            continue
+        if mark is None and stamp[0]==watch.stamp:
+            # 系统没有产生输入变化时仍按原规则等切回，绝不放宽后续看护。
+            watch.check()
+            return
+        if mark is None:
+            log("分身输入时间有变化，正在核对原启动器。")
+        mark=stamp[0]
+        # 切回后每次只认原始进程与主窗。任何新游戏引导都交给上层被动等待，不能再点开始。
+        games,panels=_running(watch.stop,watch=watch)
+        if games or watch.bridge_seen:
+            watch.bridge_seen=True
+            return
+        if (set(panels)!={panel.pid} or _image(panel.pid)!=identity or _main_panel(panel.pid)!=panel.hwnd
+                or desktop.Game.inspect(panel.hwnd)!=panel or not _GUI.IsWindowEnabled(panel.hwnd)
+                or _GUI.IsIconic(panel.hwnd)):
+            raise RuntimeError("等待切回时原启动器已变化，未点击开始游戏")
+        # 允许系统异步切回两秒。之后必须一直是同一启动器，无法确认时不接受变化的输入时间。
+        if now-issued>=2000 and (_GUI.GetForegroundWindow()!=panel.hwnd or not _panel_clear(panel)):
+            raise desktop.FocusLost("未能核对任务栏切回后的原窗口，未点击开始游戏")
+        if not _busy() and stamp[1]>=_DESK_QUIET and pulse>prior and pulse>issued:
+            watch.check(passive=True)
+            if lease.view_proof()[0]!=ticket:
+                raise desktop.Stopped("分身执行段已变化，未点击开始游戏")
+            latest=input_stamp()
+            if not latest or latest[0]!=mark or _busy():
+                watch.stop.wait(.025)
+                continue
+            watch.stamp=mark
+            watch.check()
+            return
+        watch.stop.wait(.15)  # 每次心跳间隔复核一次，不影响独立的 25 毫秒急停线程。
+
+
+def _running_button(binding,panels,watch,foreground,log):
+    """在分身桌面或无干扰的浮窗占焦时请求一次系统切换。返回待重新验焦的窗口，未申请则返回空。"""
+    from devtools import launcher_switch
+    verified=_clear_panel(binding,panels,watch,foreground)
+    shell,reason=_focus_state(foreground)
+    if not verified or not shell:
+        log("未申请任务栏切回，"+(reason if not shell else "原启动器可见状态尚未确认")+"。")
+        return None
+    # 取系统实际安装目录，防止凭同名进程或外部传入路径判断外壳身份。260 为常规系统目录缓冲长度。
+    folder=ct.create_unicode_buffer(260)
+    if not 0<_KERNEL.GetSystemWindowsDirectoryW(folder,len(folder))<len(folder):
+        return None
+    source=_image(shell)
+    if source[0]!=Path(folder.value)/"explorer.exe":
+        return None
+    # 外壳进程和实际占焦进程可能不同。只用后者固定原现场，切换始终由前者的唯一运行项发起。
+    occupant=desktop.win32process.GetWindowThreadProcessId(foreground)[1] if foreground else None
+    prior=_image(occupant) if occupant else None
+
+    def unchanged():
+        """提交前要求原前台、进程创建时刻及面板外浮窗边界均未变化。"""
+        return (_focus_state(foreground)==(shell,reason) and _image(shell)==source
+                and (not occupant or (desktop.win32process.GetWindowThreadProcessId(foreground)[1]==occupant
+                                     and _image(occupant)==prior)) and _outside_panel(foreground,verified[0]))
+
+    def authorize():
+        """查询完唯一运行项才交回原启动线程，再验本次许可、系统外壳、启动器、按键和引导状态。"""
+        session_guard.desk.check()
+        return unchanged() and _clear_panel(binding,panels,watch,foreground)==verified
+
+    def eligible():
+        """仅在交接的最后一刻使用。核实原来的一对窗口、输入时间和看护，不在查询线程修改启动状态。"""
+        panel,_=verified
+        stamp=input_stamp()
+        return (not watch.done.is_set() and not watch.bridge_seen and watch.target is None
+                and stamp and stamp[0]==watch.stamp and not _busy()
+                and unchanged() and _panel_clear(panel)
+                and _GUI.IsWindowEnabled(panel.hwnd) and not _GUI.IsIconic(panel.hwnd)
+                and desktop.win32process.GetWindowThreadProcessId(panel.hwnd)[1]==panel.pid)
+
+    lease=session_guard.desk
+    proof=lease.view_proof()
+    receipt=launcher_switch.request(shell,watch.stop,watch.check,authorize,eligible)
+    if receipt:
+        log("已申请切回分身任务栏中唯一运行的官方启动器。等待实际前台，不会重复切换。")
+        _settle_switch(watch,verified,lease,proof,receipt[0],log)
+        return verified
+    log("分身任务栏未确认唯一运行窗口，未点击开始游戏。")
+    return None
+
+
+def _console_taskbar(binding,panels,watch,panel,identity):
+    """主端普通激活多次未获焦时，只申请一次系统任务栏中唯一的已运行启动器。绝不按屏幕坐标。"""
+    from devtools import launcher_switch
+    shell=_SHELL_WINDOW()
+    if not shell or watch.lease is not None or binding.console is None:
+        return False
+    explorer=_window_pid(shell)
+    folder=ct.create_unicode_buffer(260)
+    if not explorer or not 0<_KERNEL.GetSystemWindowsDirectoryW(folder,len(folder))<len(folder):
+        return False
+    shell_image=_image(explorer)
+    if shell_image[0]!=Path(folder.value)/"explorer.exe":
+        return False
+    occupant=_GUI.GetForegroundWindow()
+    stamp=input_stamp()
+    if not stamp or stamp[1]<1.5 or occupant==panel.hwnd or _window_pid(occupant)==panel.pid:
+        return False
+
+    def eligible():
+        """查询线程没有点击权。交给系统前再比对桌面、输入、窗口、进程和启动状态。"""
+        mark=input_stamp()
+        return (watch.cold is binding and watch.lease is None and not watch.done.is_set()
+                and watch.target is None and not watch.bridge_seen and not watch.stop.is_set()
+                and session_guard.unlocked() and not _busy() and mark and mark[0]==stamp[0]
+                and _GUI.GetForegroundWindow()==occupant and _SHELL_WINDOW()==shell
+                and _window_pid(shell)==explorer and _image(explorer)==shell_image
+                and _main_panel(panel.pid)==panel.hwnd and _image(panel.pid)==identity
+                and _GUI.IsWindowEnabled(panel.hwnd) and _ACTIVE_POPUP(panel.hwnd)==panel.hwnd
+                and not _GUI.IsIconic(panel.hwnd) and desktop.Game.inspect(panel.hwnd)==panel
+                and not desktop.input_mismatch(panel)
+                and _running(watch.stop,cold=True)==({},panels))
+
+    def authorize():
+        """唯一按钮已找到，回原看护线程核实文件和当前授权。没有焦点时绝不点击开始游戏。"""
+        watch.check()
+        _permit(binding,watch.stop)
+        return _still_waiting(watch,panels) and eligible()
+
+    return bool(launcher_switch.request(explorer,watch.stop,lambda:watch.check(passive=True),
+                                       authorize,eligible,console=binding.console))
+
+
+class _Front:
+    """一次本机启动的焦点重查。面板与游戏分开计时，开始按钮发送后不会再调回面板。"""
+
+    def __init__(self,watch,history,log):
+        self.watch,self.history,self.log=watch,history,log
+        self.active=watch.cold is not None and watch.cold.console is not None
+        self.stage=None
+        self.taskbar=False
+        self.panel=watch.panel_identity
+        self.due=0.
+        self.attempts=0
+
+    def ready(self,stage):
+        """回到原窗后的判断必须来自新画面。清除本次失焦的节奏，不重置任务栏提交标记。"""
+        if self.stage is not None:
+            self.history.stage(stage)
+            self.stage=None
+            self.attempts=0
+            self.due=0.
+
+    def recover(self,binding,*,panels=None,game=None,identity=None,pinned=None):
+        """只申请恢复已核实窗口。每次返回后由主循环重查真实焦点、遮挡和进程，不能凭系统回值放行。"""
+        watch=self.watch
+        if not self.active or watch.target is not None or watch.cold is not binding:
+            return
+        client=game is not None
+        if not client and (watch.bridge_seen or not panels):
+            return
+        stage="client_front" if client else "panel_front"
+        now=time.monotonic()
+        if self.stage!=stage:
+            self.stage=stage
+            self.history.stage(stage)
+            self.due=now
+            self.attempts=0
+            if client:
+                self.log("正在恢复本次游戏窗口，未向其他应用输入。" if binding.focus else "已启动游戏，等待手动切回原窗口。")
+            else:
+                self.log("正在恢复官方启动器，等待原窗口无遮挡。F9 可停止。")
+        if now>=watch.until-1:
+            raise RuntimeError("新游戏前台未就绪" if client else "启动器前台未就绪")
+        if now<self.due or client and not binding.focus:
+            return
+        mark=input_stamp()
+        if not mark or mark[1]<_DESK_QUIET or _busy() or not session_guard.emergency_ready(watch.stop):
+            return
+        watch.check(passive=True)
+        _permit(binding,watch.stop)
+        if client:
+            hwnd,pid=game.hwnd,game.pid
+            if (_image(pid)!=identity or identity[0]!=binding.client or identity[1]<=binding.after
+                    or desktop.game_pids()!={pid} or _GUI.GetClassName(hwnd)!="UnrealWindow"
+                    or _GUI.GetWindowText(hwnd).strip() not in ("SilverPalace","白银之城","Silver Palace")):
+                raise RuntimeError(_CHANGED)
+            window=game
+        else:
+            pid,=panels
+            hwnd=_main_panel(pid)
+            if not hwnd:
+                return  # 还没出现可用的主窗，不消耗激活次数。
+            identity=_image(pid)
+            if (identity[0]!=binding.panel or pinned is not None and pinned!=(hwnd,identity)
+                    or self.panel is not None and self.panel!=(hwnd,identity)):
+                raise RuntimeError(_CHANGED)
+            if not _still_waiting(watch,panels):
+                return
+            window=desktop.Game.inspect(hwnd)
+            # 过渡小窗不能占用恢复次数，也不能把它绑定为后续可点击的主窗。
+            w,h=window.size
+            if not _GUI.IsIconic(hwnd) and (w<960 or h<=0 or not 1.70<=w/h<=1.82):
+                return
+            self.panel=(hwnd,identity)
+        if (_window_pid(hwnd)!=pid or not _GUI.IsWindowVisible(hwnd) or desktop.input_mismatch(window)
+                or not _GUI.IsWindowEnabled(hwnd) or _ACTIVE_POPUP(hwnd)!=hwnd):
+            return
+        if not client and self.attempts>=5 and not self.taskbar and mark[1]>=1.5 and _GUI.GetForegroundWindow()!=hwnd:
+            self.taskbar=True
+            if _console_taskbar(binding,panels,watch,window,identity):
+                self.log("已请任务栏切回唯一的官方启动器，正在核实前台。")
+                self.due=time.monotonic()+5
+                return
+        latest=input_stamp()
+        if (not latest or latest[0]!=mark[0] or _busy() or _image(pid)!=identity or _window_pid(hwnd)!=pid
+                or _ACTIVE_POPUP(hwnd)!=hwnd or not _GUI.IsWindowEnabled(hwnd)
+                or not client and (watch.bridge_seen or _main_panel(pid)!=hwnd)):
+            return
+        watch.check(passive=True)
+        # 普通恢复按立即、1、2、3、4 秒重试，此后每五秒最多一次，全部包含在原两分钟内。
+        self.attempts+=1
+        self.due=time.monotonic()+min(self.attempts,5)
+        if _GUI.IsIconic(hwnd):
+            from devtools import desk_link
+            desk_link._show_async(hwnd,desktop.wc.SW_RESTORE)
+            return
+        try:
+            _GUI.SetForegroundWindow(hwnd)
+        except desktop.pywintypes.error:
+            pass  # 系统可能拒绝本次切换，必须用下一帧的真实前台决定。
+        if _GUI.GetForegroundWindow()==hwnd and _panel_clear(window):
+            return
+        watch.check(passive=True)
+        mark_after=input_stamp()
+        if (not mark_after or mark_after[0]!=mark[0] or _busy() or _window_pid(hwnd)!=pid
+                or _image(pid)!=identity or _ACTIVE_POPUP(hwnd)!=hwnd
+                or _GUI.IsIconic(hwnd) or not _GUI.IsWindowEnabled(hwnd)):
+            return
+        # 只申请正常窗口前列，不移动其他程序、不设永久置顶、不模拟 Alt 或鼠标点击。
+        flags=desktop.wc.SWP_NOSIZE|desktop.wc.SWP_NOMOVE|desktop.wc.SWP_NOOWNERZORDER|desktop.wc.SWP_ASYNCWINDOWPOS
+        try:
+            _GUI.SetWindowPos(hwnd,desktop.wc.HWND_TOP,0,0,0,0,flags)
+        except desktop.pywintypes.error:
+            watch.check(passive=True)
+
+
 def _wait_game(binding, watch, log, history):
     """官方入口可自行开游戏。只在尚无游戏时识别按钮，启动一旦发生就永不返回点击路径。"""
+    front=_Front(watch,history,log)
     seen = None
     client_window = None
     clicked = False
     window = identity = None
     rendering = None
+    # 冷启动最初几秒可能先报窗口可见，随后才完成绘制和登录组件就绪。此时只查窗口，不设输入目标。
+    pending=None
+    ready_since=None
+    display_since=None
+    display_notice=False
+    # 本机新会话在启动器打开后第 3、6 秒仍有登录组件启动，前 7 秒观察焦点，不凭首帧开始操作。
+    settle_desktop=time.monotonic()+7
     quiet_notice=False
+    resizing=None
+    adapted=False
+    stable_since=None
+    previous=None
+    # 仅在未点过按钮、未见过游戏引导器或游戏时尝试恢复同一个已核实的启动器。
+    focus_since=None
+    focus_attempt=0
+    # 资源管理器在前、面板可见时，分别在官方快捷入口唤回前后各核对一次，不重复打开进程。
+    shell_attempt=0
+    # 观察到系统切换约需 62 秒。提交后单独等至多 72 秒，仍包含在原来的 120 秒总限内。
+    switch_tried=False
+    switch_target=switch_until=None
     # 复用托盘入口可能有很短的双进程交接。最多等八秒，两者并存期间无法取得点击许可。
     settle_until=time.monotonic()+8
     while time.monotonic() < watch.until:
         watch.stop.wait(.25)  # 两次独立读帧间隔至少四分之一秒。
         # 发出一次启动或观察到真实新进程后，等待期间不再向启动器发出任何操作。
-        watch.check(passive=clicked or seen is not None)
+        # 分身按钮的精确复查放在下方的可重读区，先查本体，防止玩家已启动时再按。
+        watch.check(passive=True)
         try:
-            games, panels = _running(watch.stop)
+            games, panels = _running(watch.stop,watch=watch)
         except _PanelTransition:
             if clicked or seen or window is not None or time.monotonic()>=settle_until:
                 raise
@@ -584,23 +1203,58 @@ def _wait_game(binding, watch, log, history):
             watch.target = None
             pid = next(iter(games))
             image = _image(pid)
-            if (image[0] != binding.client or image[1] <= binding.original[2]
+            if (image[0] != binding.client or image[1] <= binding.after
                     or seen is not None and seen != (pid, image)):
                 raise RuntimeError(_CHANGED)
             seen = pid, image
             try:
-                game = desktop.locate(expected_pid=pid, stop=watch.stop)
+                if watch.cold is not None:
+                    # 先读取原窗口真实客户区。不能把已经显示的 16:10 窗口当作主窗还没创建。
+                    from devtools import desk_game
+                    game=desk_game._visible_game(watch.stop,pid,console=watch.cold.console,
+                                                 allow_iconic=front.active)
+                else:
+                    game = desktop.locate(expected_pid=pid, stop=watch.stop)
             except desktop.Stopped:
                 raise
-            except RuntimeError:
-                continue  # 初始加载期间游戏主窗口可尚未创建，此后不再识别或触碰启动器。
+            except RuntimeError as exc:
+                # 分身明确区分尚未显示的窗口与多实例、权限或会话错误，后者不能拖到普通超时。
+                if watch.cold is not None and not isinstance(exc,desk_game.WindowPending):
+                    raise
+                continue
             # 首次见到有效的前台客户区后固定句柄。等桌面空闲时原窗口可移动，
             # 但即使同一个进程另开了窗口，也不能沿用旧窗口的交接许可。
             if client_window is not None and client_window!=game.hwnd:
                 raise RuntimeError("原游戏窗口已变化，未接管其他窗口")
-            if _GUI.GetForegroundWindow() != game.hwnd:
+            if (_GUI.GetForegroundWindow()!=game.hwnd or front.active and _GUI.IsIconic(game.hwnd)):
+                previous=stable_since=None
+                if front.active:
+                    front.recover(binding,game=game,identity=image)
                 continue
+            if front.active:
+                front.ready("launcher_client")
             client_window=game.hwnd
+            if watch.cold is not None and game!=previous:
+                previous=game
+                stable_since=time.monotonic()
+                log(f"游戏客户区 {game.size[0]}×{game.size[1]}，等待窗口稳定。")
+            if watch.cold is not None and game.size!=desktop.SIZE:
+                # 首次加载可短暂显示小窗。原窗口稳定 5 秒后只纠正实测回退尺寸；其他大小不强行适配。
+                if resizing is None:
+                    resizing=time.monotonic()
+                    log("游戏窗口正在调整，等待 1920×1080 客户区。")
+                if not adapted and game.size==(1600,1000) and time.monotonic()-stable_since>=5:
+                    # 窗口暂未就绪时仍可再核实。仅在真正提交过尺寸请求时禁止再次调整。
+                    adapted=desk_game.fit_opened(game,binding,image[1],watch)
+                    if adapted:
+                        resizing=time.monotonic()
+                        log("已请求适配新窗口，正在回读真实客户区。")
+                if time.monotonic()-resizing>=15:
+                    raise RuntimeError(f"游戏客户区仍为 {game.size[0]}×{game.size[1]}。请检查游戏窗口模式，再核实画面。")
+                continue
+            if watch.cold is not None and time.monotonic()-stable_since<4:
+                # 片头曾先出现临时 1080p 窗口，再切到实际客户区。短暂达标不交给后续控制器。
+                continue
             if not watch.ready_client(game):
                 if not quiet_notice:
                     history.stage("launcher_idle")
@@ -610,8 +1264,8 @@ def _wait_game(binding, watch, log, history):
             _permit(binding, watch.stop)
             client = safety.client(game)
             if (game.size != desktop.SIZE or desktop.input_mismatch(game) or client.digest != binding.approved
-                    or client.identity[2] != image[1] or client.identity[3:] != binding.original[3:]
-                    or _running(watch.stop)[0] != games):
+                    or client.identity[2] != image[1] or client.identity[3:] != binding.metadata
+                    or _running(watch.stop,watch=watch)[0] != games):
                 raise RuntimeError(_CHANGED)
             if not watch.ready_client(game):
                 continue
@@ -621,7 +1275,8 @@ def _wait_game(binding, watch, log, history):
             return game
         if seen is not None:
             raise RuntimeError("游戏启动后已退出，本轮不再启动")
-        if clicked:
+        if clicked or watch.bridge_seen:
+            watch.target=None
             continue
         if not panels:
             if window is not None:
@@ -631,50 +1286,208 @@ def _wait_game(binding, watch, log, history):
         if _image(pid)[0] != binding.panel:
             raise RuntimeError(_CHANGED)
         hwnd = _GUI.GetForegroundWindow()
-        if not hwnd or desktop.win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+        if _window_pid(hwnd)!=pid:
+            ready_since=None
+            if front.active:
+                # 切去其他程序后撤回旧按钮与采样。曾经看见过窗口也要重新申请原窗口前台。
+                if window is not None:
+                    pending=(window.hwnd,identity)
+                if pending is not None and (not _GUI.IsWindow(pending[0]) or _image(pid)!=pending[1]):
+                    raise RuntimeError("原启动器窗口变化，未点击开始游戏")
+                watch.target=None
+                window=identity=rendering=display_since=None
+                front.recover(binding,panels=panels,pinned=pending)
+                continue
             if window is not None:
+                if _GUI.IsWindow(window.hwnd) and _image(pid)==identity:
+                    # 保留原句柄，不在玩家切窗期间另开程序。回来时必须重新读取两帧。
+                    watch.target=None
+                    rendering=None
+                    continue
                 raise desktop.FocusLost(desktop.STOP_MESSAGES["focus_lost"])
+            if watch.cold is not None:
+                if focus_since is None:
+                    focus_since=time.monotonic()
+                    log("正在核实分身内的原启动器，"+_focus_state(hwnd)[1]+"。")
+                elapsed=time.monotonic()-focus_since
+                if switch_target is not None:
+                    # 可能已经执行的任务栏动作不能再发，甚至不能再唤起快捷入口。原窗口发生替换也不重新选取。
+                    panel,original=switch_target
+                    if panel.pid!=pid or _image(pid)!=original or not _GUI.IsWindow(panel.hwnd):
+                        raise RuntimeError("等待切回时原启动器已变化，未点击开始游戏")
+                    if time.monotonic()>=switch_until:
+                        raise RuntimeError("系统未切回原启动器，未重复切换或点击开始游戏")
+                    continue
+                # 首次展开后给系统两秒布置窗口。第 2、5 秒只唤回原面板，不点按钮或向别的窗口发键。
+                if focus_attempt<2 and elapsed>=(2,5)[focus_attempt]:
+                    focus_attempt+=1
+                    watch.check()
+                    _permit(binding,watch.stop)
+                    if _still_waiting(watch,panels):
+                        _reuse(binding,panels,watch)
+                elif shell_attempt<2 and elapsed>=(6.5,14)[shell_attempt] and _shell_front(hwnd):
+                    # 本机实见普通唤回后资源管理器仍居前。只在未点击阶段申请，禁止改系统前台策略或模拟按键。
+                    shell_attempt+=1
+                    _request_panel(binding,panels,watch,hwnd,log)
+                elif focus_attempt==2 and elapsed>=8:
+                    # 已有可见面板但正常激活仍未成功时，调用一次官方快捷入口，让官方启动器自行切回。
+                    # 进程或窗口发生变化时失效。任一游戏进程出现都会封住这条唤起路径。
+                    focus_attempt+=1
+                    watch.check()
+                    _permit(binding,watch.stop)
+                    if (_still_waiting(watch,panels) and _reuse(binding,panels,watch) and not watch.bridge_seen
+                            and _image(pid)[0]==binding.panel and _still_waiting(watch,panels)):
+                        watch.check()
+                        if _GUI.GetForegroundWindow()==hwnd:
+                            subprocess.Popen([str(binding.boot), "--from-shortcut"], cwd=str(binding.boot.parent), shell=False)
+                            settle_until=time.monotonic()+8
+                            log("已请官方入口唤回原面板，尚未点击开始游戏。")
+                elif not switch_tried and elapsed>=16 and _shell_front(hwnd):
+                    # 已先尝试原生显示和官方唤回。最后只用系统已运行列表中的确定项目，不搜索通用桌面。
+                    switch_tried=True
+                    switch_target=_running_button(binding,panels,watch,hwnd,log)
+                    if switch_target is not None:
+                        switch_until=min(watch.until,time.monotonic()+72)
+                elif elapsed>=22:
+                    raise RuntimeError("分身内"+_focus_state(hwnd)[1]+"，未点击开始游戏。请查看原启动器。")
             continue
         if window is None:
+            if watch.cold is not None:
+                # 实测首次启动两秒内曾有一帧被遮挡，登录浮窗也可能在四秒后才出现。先看原窗、再等稳定。
+                now=time.monotonic()
+                current=desktop.Game.inspect(hwnd)
+                original=_image(pid)
+                if original[0]!=binding.panel or current.pid!=pid:
+                    raise RuntimeError(_CHANGED)
+                main=_main_panel(pid)
+                if (front.active and main is None and pending is None and front.panel is None
+                        and now<settle_desktop):
+                    # 正在绘制主面板时只观察。没有识别到国服主窗前，不能把过渡窗当成可操作的目标。
+                    ready_since=None
+                    continue
+                if main!=hwnd or _ACTIVE_POPUP(hwnd)!=hwnd:
+                    raise RuntimeError("启动器有其他窗口等待处理，未点击开始游戏")
+                if pending is None:
+                    pending=(hwnd,original)
+                if (hwnd,original)!=pending or front.panel is not None and front.panel!=pending:
+                    raise RuntimeError("启动器主窗已更换，未点击开始游戏")
+                w,h=current.size
+                if front.active and (_GUI.IsIconic(hwnd) or w>=960 and h>0 and 1.70<=w/h<=1.82
+                                     and not _panel_clear(current)):
+                    ready_since=display_since=None
+                    front.recover(binding,panels=panels,pinned=pending)
+                    continue
+                if (not _GUI.IsWindowEnabled(hwnd) or _GUI.IsIconic(hwnd) or desktop.input_mismatch(current)):
+                    raise RuntimeError("启动器状态或权限待确认，未点击开始游戏")
+                if w<960 or h<=0 or not 1.70<=w/h<=1.82 or not _panel_clear(current):
+                    # 只在任何输入和按钮识别之前补读。沿用原来 20 秒绘制上限，不移动遮挡窗口。
+                    display_since=display_since or now
+                    ready_since=None
+                    if not display_notice:
+                        log("正在等官方启动器绘制完成和遮挡消失，尚未点击。")
+                        display_notice=True
+                    if now-display_since>=20:
+                        raise desktop.Obscured("启动器持续被遮挡或布局不稳定，未点击开始游戏")
+                    continue
+                display_since=None
+                front.ready("launcher_wait")
+                # 连续 1 秒至少四个识别间隔。位置或尺寸变动时舍弃旧快照，原总超时与 F9 始终生效。
+                if not ready_since or ready_since[0]!=current:
+                    ready_since=(current,now)
+                    continue
+                if now-ready_since[1]<1 or now<settle_desktop:
+                    continue
+                watch.check()
+                if _GUI.GetForegroundWindow()!=hwnd:
+                    ready_since=None
+                    continue
+            if switch_target is not None:
+                panel,original=switch_target
+                if hwnd!=panel.hwnd or pid!=panel.pid or _image(pid)!=original or _main_panel(pid)!=hwnd:
+                    raise RuntimeError("切回的不是原官方窗口，未点击开始游戏")
+                log("已核实分身原启动器取得焦点，开始重新识别按钮。")
             window, identity = desktop.Game.inspect(hwnd), _image(pid)
-            watch.target = hwnd
-        first = _button(_frame(watch, window, identity))
-        if not first:
-            # 只读等待同一官方窗口完成绘制。遇到登录、更新或验证由 _button 直接交还。
-            rendering=rendering or time.monotonic()
-            if time.monotonic()-rendering>=20:
-                raise RuntimeError("启动器未显示可核实的开始游戏按钮，请本人查看")
+        if watch.target is None:
+            watch.check()
+            watch.focus_changed.clear()
+            watch.target=window.hwnd
+        try:
+            first = _button(_frame(watch, window, identity))
+            if not first:
+                # 只读等待同一官方窗口完成绘制。遇到登录、更新或验证由 _button 直接交还。
+                rendering=rendering or time.monotonic()
+                if time.monotonic()-rendering>=20:
+                    raise RuntimeError("启动器未显示可核实的开始游戏按钮，请本人查看")
+                continue
+            watch.stop.wait(.25)
+            started, _ = _running(watch.stop,watch=watch)
+            if started:
+                # 两次识别间官方程序可能已自行拉起游戏。哪怕随后退出，也不得重新尝试点击。
+                new_pid = next(iter(started))
+                seen = new_pid, _image(new_pid)
+                watch.target = None
+                continue
+            if watch.bridge_seen:
+                watch.target=None
+                continue
+            second = _frame(watch, window, identity)
+            latest = _button(second)
+            if not latest or not first.near(latest):
+                # 未发出点击，短暂变形只使本对证据失效。下一轮仍核对相同进程和前台。
+                rendering=rendering or time.monotonic()
+                if time.monotonic()-rendering>=20:
+                    raise RuntimeError("启动器按钮位置始终不稳定，未点击")
+                continue
+            try:
+                _click(watch, window, identity, binding, latest, second)
+            except _ButtonChanged:
+                # 托管器在实际发送前撤掉许可。实际键鼠已发、释放失败和陌生窗口不会进入此分支。
+                watch.check(passive=True)
+                if not watch.bridge_seen:
+                    rendering=rendering or time.monotonic()
+                    if time.monotonic()-rendering>=20:
+                        raise RuntimeError("启动器悬停后按钮持续变化，未点击")
+                continue
+        except _DeskInput:
+            # 该异常只能发生在发出点击前。重新读同一 HWND 的新布局，不能沿用被拖动前的坐标。
+            watch.target=None
+            watch.check(passive=True)
+            if (not _GUI.IsWindow(window.hwnd) or _image(pid)!=identity or
+                    desktop.win32process.GetWindowThreadProcessId(window.hwnd)[1]!=pid):
+                raise RuntimeError(_CHANGED)
+            if watch.cold is not None:
+                pending=(window.hwnd,identity)
+                window=ready_since=None
+            else:
+                window=desktop.Game.inspect(window.hwnd)
+            rendering=None
             continue
-        watch.stop.wait(.25)
-        started, _ = _running(watch.stop)
-        if started:
-            # 两次识别间官方程序可能已自行拉起游戏。哪怕随后退出，也不得重新尝试点击。
-            new_pid = next(iter(started))
-            seen = new_pid, _image(new_pid)
-            watch.target = None
-            continue
-        second = _frame(watch, window, identity)
-        latest = _button(second)
-        if not latest or not first.near(latest):
-            # 未发出点击，短暂变形只使本对证据失效。下一轮仍核对相同进程和前台。
-            rendering=rendering or time.monotonic()
-            if time.monotonic()-rendering>=20:
-                raise RuntimeError("启动器按钮位置始终不稳定，未点击")
-            continue
-        _click(watch, window, identity, binding, latest, second)
         clicked = True
         history.stage("launcher_client")
         log("已点击一次开始游戏，等待新的前台游戏窗口")
     raise RuntimeError("启动游戏超时，请本人检查官方启动器")
 
 
-def launch(binding, stop, log, *, notify=None):
-    """新一轮前在外层交还互斥锁和 F9 后调用一次。仅返回已核实的新前台游戏，不进入游戏或核号。"""
+def launch(binding, stop, log, *, notify=None, pending=None):
+    """只返回已核实的新前台游戏。pending 表示原引导已有启动请求，始终禁止唤起面板或点击按钮。"""
     _check(stop)
+    if pending is not None:
+        if (not isinstance(binding,ColdBinding) or binding.console is None or pending.image[0]!=binding.bridge
+                or not _bridge_unchanged(binding.bridge,binding.bridge_meta)):
+            raise RuntimeError("正在运行的引导程序与原安装不符，未重复启动")
+        binding=replace(binding,after=pending.image[1])
     # 只保存启动阶段和耗时。启动器路径、窗口标题与账号信息不写入反馈。
     with desktop.exclusive(),run_history.managed("standby_open",True,False,notify,log,stop) as (_,history):
         history.stage("launcher_verify")
-        watch = _Watch(stop)
+        cold=binding if isinstance(binding,ColdBinding) else None
+        if cold is not None:
+            cold.check_desktop()
+            log("分身已接入，正在核实原启动器。分身内按 F9 可停。" if cold.console is None else
+                "前台任务正在核实官方启动器，按 F9 可停止。")
+        watch=_Watch(stop,cold)
+        if pending is not None:
+            watch.bridge_seen=True
+            watch.bridge_id=(pending.pid,pending.image[1])
         watch.thread.start()
         try:
             if not watch.ready.wait(2):  # 看护启动最多等两秒，未就绪绝不发起程序。
@@ -684,18 +1497,27 @@ def launch(binding, stop, log, *, notify=None):
                 raise RuntimeError("未核实系统缩放，停止启动")
             _permit(binding, stop)
             with _pair(binding.boot, binding.panel, stop) as files:
-                games, panels = _running(stop)
-                if (files != binding.files or games
+                games, panels = _running(stop,cold=cold is not None and pending is None,watch=watch)
+                if (files != binding.files or games and pending is None
                         or panels and _image(next(iter(panels)))[0] != binding.panel):
                     raise RuntimeError("游戏仍在运行或官方入口已变化，未重复启动")
                 watch.check()
                 # 正常退出游戏后官方主窗常会自行出现。复用时不重复启动根入口。
-                if _reuse(binding,panels,watch):
-                    log("已复用当前官方启动器，等待开始游戏按钮")
+                if watch.bridge_seen:
+                    log("官方引导程序已在启动，只等待核实游戏本体。")
+                elif _reuse(binding,panels,watch):
+                    log("已发现游戏启动，等待核实游戏本体。" if watch.bridge_seen else
+                        "已复用当前官方启动器，等待开始游戏按钮")
                 else:
                     watch.check()
-                    subprocess.Popen([str(binding.boot), "--from-shortcut"], cwd=str(binding.boot.parent), shell=False)
-                    log("已调用一次官方启动器，等待游戏或开始游戏按钮")
+                    # 复用检查期间可能已自动启动。最后一刻重查，已有游戏、引导或新面板时不再启动根入口。
+                    started,latest=_running(stop,watch=watch)
+                    if started or watch.bridge_seen or latest!=panels:
+                        watch.bridge_seen=bool(started or watch.bridge_seen)
+                        log("官方启动状态已变化，等待核实原程序。")
+                    else:
+                        subprocess.Popen([str(binding.boot), "--from-shortcut"], cwd=str(binding.boot.parent), shell=False)
+                        log("已调用一次官方启动器，等待游戏或开始游戏按钮")
                 history.stage("launcher_wait")
                 game = _wait_game(binding, watch, log, history)
         except (OSError, desktop.pywintypes.error) as exc:
@@ -705,8 +1527,12 @@ def launch(binding, stop, log, *, notify=None):
             watch.thread.join(2)  # 保证离开互斥区前释放本阶段热键，不与下一轮看护重叠。
             if watch.thread.is_alive():
                 stop.set()
+                if session_guard.desk is not None:
+                    session_guard.desk.unsafe=True
+                    session_guard.desk.cancel("分身启动看护退出未确认")
                 raise desktop.Stopped("启动看护未正常退出，已取消后续任务")
         _check(stop)
         # 客户端初现时可先画出厂商标志，再展示资源进度。只把本次核验的真实窗口交给首次启动检查。
         stop._maid49_opened=game
+        stop._maid49_boot=binding.boot
         return game

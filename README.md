@@ -4,30 +4,36 @@
 
 **《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
 
-[**下载 Windows 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/Maid49-v0.8.0-beta.6-Windows-x64.zip)　｜　[全部版本](https://github.com/HeyAndLu/Maid49/releases)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
+[**下载 Windows 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.7/Maid49-v0.8.0-beta.7-Windows-x64.zip)　｜　[全部版本](https://github.com/HeyAndLu/Maid49/releases)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
 
 </div>
 
 本来只想让阿芙帮我收个房租。后来她学会了排日程、算体力，甚至坐上了红藤秘弈的牌桌。
 
-**v0.8.0-beta.6 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
+**v0.8.0-beta.7 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
 
 > [!WARNING]
 > 本项目由玩家制作，与游戏官方无隶属关系。[游戏服务协议](https://silverpalace.leyuansu.com/zh-cn/terms-of-service)第 6.3 条第 7 款限制未经授权的第三方软件的使用、制作和传播。自动操作可能带来账号处罚风险。
 >
-> 操作游戏时会占用前台键鼠。需要接管时按 **F9**，当前任务和待机一起取消。看到「待核对」先检查游戏余额和奖励，避免重复领取。
+> 操作游戏时会用到游戏所在桌面的键鼠。前台运行时按 **F9** 停止。分身运行时先让分身窗口获得焦点再按 **F9**，也可以在任一端点停止。已发出的领取只查结果，余额以下次读取游戏为准。
 
-**Beta 6 更新**　剧情跳过和自动战斗可以单独开，也能一起用。收租时会移开挡字的鼠标，查完行程也能接着进本。[查看本次更新](notices/变更.md)
+## 先选运行方式
 
-## 第一次使用
+- **前台**　游戏在主桌面运行。适合第一次配置，或在电脑前接手一段战斗。
+- **后台（测试中）**　主桌面下发任务、查看画面和停止，分身里的阿芙操作游戏。先退出主桌面的游戏和托盘启动器，再以管理员身份打开助手，选「后台 → 启动游戏」。沿用原安装，无需复制游戏。显示「已接单」后可以关主页，请保留查看器，点「放到后台」即可。
+- **换电脑**　目标为 Windows 10 / 11 x64，依赖 .NET Framework 4.8、系统远程桌面控件、服务与本机子会话。首次开启需要本人确认，家庭版暂不推荐。当前邮箱修复在 Windows 10 专业版实测，Windows 11 和其他电脑仍需验证。[后台设置、手选目录与停止方法](使用说明.md#后台模式)
 
-1. 从[本版发布页](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.6)下载 `Maid49-v0.8.0-beta.6-Windows-x64.zip`，完整解压到新文件夹。普通玩家只需这一个包（约 90 MB），无需安装 Python。
+**Beta 7 更新**　收件箱会核实灰色「领取全部」再返回。侦探行令能跟随任务卡重新排序。进城、副本战后寻路、周本暂停和咖啡工坊换单都有调整。[完整更新记录](notices/变更.md)
+
+## 第一次使用前台
+
+1. 从[本版发布页](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.7)下载 `Maid49-v0.8.0-beta.7-Windows-x64.zip`，完整解压到新文件夹。普通玩家只需这一个包（约 91 MiB），无需安装 Python。
 2. 手动登录游戏，使用简体中文和默认键位，回到城市。把游戏客户区设为 **1920 × 1080**。
 3. 双击 `49号女仆.exe`，到「安全与隐私」核对客户端和资源保护。第一次建议留在电脑前，只尝试一项。
 4. 在「今日计划」核对账号及勾选。想先看副本怎么跑，打开「日常试跑」，取消免费领取、漫游和足迹，只选一个已开通快速移动的普通本。
 
 > [!IMPORTANT]
-> 日常试跑不会花体力、体力药或行程，也不领副本奖励。**勾选的免费奖励会实际领取。** 已生效月卡默认代领当日一份，需要关闭时，请在更新体力或执行任务前到「今日计划 → 免费领取」修改。
+> 日常试跑不会花体力、体力药或行程，也不领副本奖励。只选副本时不领月卡。**勾选的免费奖励会实际领取。** 正式任务和主动更新按「今日计划 → 免费领取」的设置处理当日月卡。
 
 ## 今天请阿芙帮什么忙？
 
@@ -41,7 +47,7 @@
 | 补一点活跃 | 今日计划 → 空闲行程 | 新计划默认在活跃不足 100 时尝试咖啡第 1、3 关，每天合计最多 10 点行程 |
 | 跳剧情、自动打怪 | 小工具与设置 | 可以同时开启。单人简化，操作当前角色 |
 | 做咖啡、打牌 | 咖啡工坊、红藤秘弈 | 两项可以单独运行。红藤胜局的行程奖励需要另选 |
-| 查上次卡在哪一步 | 安全与隐私 | 预览一轮记录，可选导出反馈包。故障局部图默认关闭 |
+| 查上次卡在哪一步 | 安全与隐私 | 「导出最近一次失败…」保存单轮 ZIP，也可预览其他记录。附图默认关闭 |
 
 **只想免费领取？** 在「安全与隐私」开启资源保护并保存。取消普通本、周本和两个行程选项，关闭用药。今日计划最后仍会处理城中漫游和可领足迹。
 
@@ -57,7 +63,7 @@
 | 小工具 | 试过剧情双箭头、梗概确认、无确认框的片段，以及没有倒计时的剧情战 |
 | 仍在验证 | 完整跨日待机、旧版升级继承、自动用药、清空行程、部分角色轮换和周本实战 |
 
-上表汇总了本系列在国服简中 1920 × 1080 下的实测。试跑到达奖励点不会领取副本奖励。每一版实际复测的范围见[发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.6)。
+上表汇总了本系列在国服简中 1920 × 1080 下的实测。试跑到达奖励点不会领取副本奖励。每一版实际复测的范围见[发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.7)。
 
 <details>
 <summary><strong>常见问题与更新</strong></summary>
@@ -66,7 +72,7 @@
 
 打开「小工具与设置」，想用哪项就勾哪项，不用启动日常。剧情里出现双箭头时会自动点，游戏锁住指针时轻动一下鼠标。对白分支由你选择。
 
-在游戏里使用简化模式，自己进战。看到首领血条或未完成的「击败所有敌人」后，阿芙会尝试出招。独立工具不寻路、不领奖、不用道具。切走游戏就松手，按 F9 同时关闭两个工具。
+在游戏里使用简化模式，自己进战。看到首领血条或未完成的「击败所有敌人」后，阿芙会尝试出招。独立工具不寻路、不领奖、不用道具。切走游戏就松手，在游戏所在桌面按 F9 同时关闭两个工具。
 
 ### 打开地图后没有快速移动怎么办？
 
@@ -78,7 +84,7 @@
 
 ### 换版本会丢计划吗？
 
-先退出旧助手，保留原有数据，新版解压到其他空目录。首次打开先核对账号、计划和待核对记录，不要同时运行两个版本。升级继承仍在验证，请保留旧版和数据备份。
+先正常退出旧助手，保留原有数据，把新版解压到其他空目录。若旧查看器还在，先等任务结束再断开，保留原分身。首次打开先核对账号和计划，不要同时运行两个版本。余额可主动刷新，无须逐笔确认历史记录。
 
 ### 助手会联网或上传截图吗？
 
@@ -95,18 +101,18 @@
 <details>
 <summary><strong>参与开发 · 源码运行与便携包构建</strong></summary>
 
-[下载对应源码](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/Maid49-v0.8.0-beta.6-Source.zip)　·　[浏览本版代码](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.6)　·　[校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.6/SHA256SUMS.txt)
+[下载对应源码](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.7/Maid49-v0.8.0-beta.7-Source.zip)　·　[浏览本版代码](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.7)　·　[校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.7/SHA256SUMS.txt)
 
 从 [main.py](main.py) 和 [app.py](app.py) 看入口，任务调度在 [tasks.py](tasks.py) 和 [任务目录](devtools/job_catalog.py)。输入保护、独立松键与账目核对分别见 [input_guard.py](devtools/input_guard.py)、[input_release.py](devtools/input_release.py) 和 [receipts.py](devtools/receipts.py)。红藤策略见 [engine](engine/)。
 
-在 Windows x64 使用含 Tk 的独立 CPython 3.14.7 安装，按 [requirements.txt](requirements.txt) 安装依赖。直接运行源码时没有桌面启动器的父进程保护。
+在 Windows x64 使用含 Tk 的独立 CPython 3.14.7 安装，按 [requirements.txt](requirements.txt) 安装依赖。直接运行源码时没有桌面启动器的父进程保护，桌面分身需要使用同一份已构建的便携包。
 
 ```powershell
 python -m pip install -r requirements.txt
 python -IB -X utf8 main.py
 ```
 
-制作便携包需要 .NET Framework 4.x 的 x64 C# 编译器。构建工具要求独立的基础解释器，不支持虚拟环境。请从全新的源码目录运行，产物和核查清单会写入 `dist`。
+制作便携包需要 .NET Framework 4.8 和系统自带的 x64 C# 编译器。分身控制器的源码在 [分身](分身/) 目录，构建时会根据本包入口和解释器生成校验信息。构建工具要求独立的基础解释器，不支持虚拟环境。请从全新的源码目录运行，产物和核查清单会写入 `dist`。
 
 ```powershell
 python -IB -X utf8 devtools/package_portable.py --assemble --live-build

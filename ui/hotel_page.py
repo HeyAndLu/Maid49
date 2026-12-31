@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from modules.hotel.hotel_book_index import FIRST, POOLS
+from modules.hotel.hotel_routes import KEEP_LEAD, LEADS, lead_notice
 from modules.management.daily_plan import daily_plan as dp
 from modules.management.orchestration import tasks
 from ui.desk_theme import DIM, GREEN, INK, ROSE
@@ -16,6 +17,15 @@ WEEKLY, FARM, PUSH = "每周报酬", "启示刷取", "自动推关"
 class HotelPage:
     """玩家只需选任务、启示和领取方式。分身与前台共用同一份任务。"""
 
+    def _hotel_lead_picker(self,parent,variable):
+        """两个入口共用选项和说明，各自的选择随本次任务提交。"""
+        row=self._row(parent)
+        label(row,"新局主控",10,INK,True).pack(side="left",padx=(0,7))
+        box=self._combo(row,variable,LEADS,10)
+        box.pack(side="left")
+        label(row,"续局保留原主控",9,DIM).pack(side="left",padx=(9,0))
+        return box
+
     def _hotel(self,page):
         self._hotel_request=None
         self._hotel_rendered=None
@@ -23,6 +33,7 @@ class HotelPage:
         self._hotel_pool=None
         self._hotel_running=""
         self.hotel_mode=tk.StringVar(self.root,WEEKLY)
+        self.hotel_lead=tk.StringVar(self.root,KEEP_LEAD)
         self.hotel_theme=tk.StringVar(self.root,next(iter(POOLS)))
         self.hotel_level=tk.StringVar(self.root,"")
         self.hotel_titles=tuple(tk.StringVar(self.root,"") for _ in range(2))
@@ -39,6 +50,7 @@ class HotelPage:
             tab.grid(row=0,column=index,sticky="ew",padx=(3 if index else 0,3 if index<2 else 0))
             self.hotel_tabs[mode]=tab
         self.hotel_text=self._note(card,"")
+        self.hotel_lead_box=self._hotel_lead_picker(card,self.hotel_lead)
         self.hotel_progress=self._note(card,"",ROSE)
         self.hotel_single=tk.Frame(card,bg=card["bg"])
         row=self._row(self.hotel_single)
@@ -77,7 +89,7 @@ class HotelPage:
         self.hotel_launch=self._btn(self.hotel_footer,"开始",self._begin_hotel,style="Primary",symbol="hotel")
         self.hotel_launch.pack(side="left",pady=(6,3))
         self.hotel_count.trace_add("write",lambda *_:self._hotel_change())
-        controls=(self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap)
+        controls=(self.hotel_lead_box,self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap)
         for box in controls[:-1]:
             box.bind("<<ComboboxSelected>>",self._hotel_change,add="+")
         self._hotel_managed=frozenset((*self.hotel_tabs.values(),*controls,self.hotel_reward,
@@ -158,7 +170,7 @@ class HotelPage:
             rec=None
         # 同一份分数从上次账号切换到本次核实后，来源标签也要更新。
         live=bool(rec and editor.live_key)
-        state=(mode,theme,tier,first,second,collect,spend,self.hotel_resume.get(),
+        state=(mode,theme,tier,first,second,collect,spend,self.hotel_resume.get(),self.hotel_lead.get(),
                self.hotel_count.get() if spend else None,occupied,self.offline,rec,live,self._hotel_running)
         if state==self._hotel_rendered:
             return
@@ -193,7 +205,7 @@ class HotelPage:
                               state="disabled" if occupied else "normal")
             for item in (self.hotel_continue,self.hotel_paid):
                 item.configure(state="disabled" if occupied else "normal")
-            for box in (self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap):
+            for box in (self.hotel_lead_box,self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap):
                 box.configure(state="disabled" if occupied else box.idle_state)
         self._hotel_controls=controls
         details={WEEKLY:"补足本周 3000 分，已满就不再挑战。",
@@ -263,7 +275,7 @@ class HotelPage:
         return tasks.Settings(profile=tasks.energy_clock.AUTO,focus_game=self.focus_game.get(),
                               auto_monthly=False,hotel_mode=PUSH if mode==PUSH else "单局",
                               hotel_theme=theme,hotel_level=level,hotel_books=books,
-                              hotel_continue=self.hotel_resume.get(),hotel_weekly=weekly,
+                              hotel_lead=self.hotel_lead.get(),hotel_continue=self.hotel_resume.get(),hotel_weekly=weekly,
                               hotel_weekly_claim=weekly and collect,
                               hotel_claim_energy=spend,hotel_budget=dp.energy.MAX_ENERGY if amount is None else amount)
 
@@ -279,7 +291,7 @@ class HotelPage:
             self.log(str(error),True)
             return
         mode=self.hotel_mode.get()
-        lines=[f"希尔伯特旅馆 · {mode}"]
+        lines=[f"希尔伯特旅馆 · {mode}",lead_notice(settings.hotel_lead)]
         if settings.hotel_weekly:
             lines.append("本周满 3000 分后不再开局。"+("领取免费周奖。" if settings.hotel_weekly_claim else "不代领免费周奖。"))
         target=f"{settings.hotel_theme} 第 {settings.hotel_level} 层" if mode==FARM or settings.hotel_books else ""
@@ -307,7 +319,7 @@ class HotelPage:
             self.log(str(error),True)
             return
         self._hotel_request=settings
-        self._hotel_running="本轮 · "+mode+(" · "+target if target else "")
+        self._hotel_running="本轮 · "+mode+(" · "+target if target else "")+" · 新局主控 "+settings.hotel_lead
         try:
             self.start("hotel",settings=settings,authorized_day=day)
         finally:

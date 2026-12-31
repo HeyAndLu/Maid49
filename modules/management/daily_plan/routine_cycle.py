@@ -92,7 +92,8 @@ def _remainder(plan,count,weekly_wait,*,skipped=(),held=0):
                    cap=fixed.cap if fixed else 0,
                    estate=False,mail=False,stages=False,passbook=False,stabilizers=0,travel="off",
                    cases=plan.cases if weekly_wait else (),
-                   hotel_continue=bool(fixed and fixed.hotel_continue))
+                   hotel_continue=bool(fixed and fixed.hotel_continue),
+                   hotel_lead=fixed.hotel_lead if fixed else dp.KEEP_LEAD)
 
 
 def _clear(account,kinds):
@@ -251,7 +252,8 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     active=replace(plan,cases=())
     if target:
         active=replace(active,rows=(),cap=0,stabilizers=0,hotel_energy=False,
-                       hotel_continue=active.hotel_continue and active.hotel_weekly)
+                       hotel_continue=active.hotel_continue and active.hotel_weekly,
+                       hotel_lead=active.hotel_lead if active.hotel_weekly else dp.KEEP_LEAD)
     elif active.rows or active.hotel_energy:
         # 周本的最后一条精力不能充当普通副本开局读数。
         reading=None

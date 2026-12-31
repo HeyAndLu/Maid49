@@ -4,23 +4,23 @@
 
 **《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
 
-[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/Maid49-v0.8.0-beta.10-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.10)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
+[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/Maid49-v0.8.0-beta.11-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.11)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
 
 </div>
 
 本来只想让阿芙帮我收个房租。后来她学会了排日程、算体力，甚至坐上了红藤秘弈的牌桌。
 
-**v0.8.0-beta.10 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
+**v0.8.0-beta.11 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
 
-**Beta 10** 普通历练领取后，看到成功页就能继续，不再等右上角体力刷新。首次报错默认在本机留图，已关闭的设置会保留，导出的反馈包默认不含图片。
+**Beta 11** 旅馆新局可以指定侦探主控，满弹短按 E，满能量优先长按 E。修复行装整顿走到沙漏旁却没有按 F 的问题，减少普通历练领奖时的重复读图。
 
 **今日计划可以直接输入挑战次数。** 普通副本每次 30 体力，旅馆启示每次 60 体力，双倍领取计 2 次。要连续刷多管体力，加入目标后勾选「自动使用体力药」，选择「按需」或填写最多用几瓶。默认不用药。
 
-第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/Maid49-v0.8.0-beta.10-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
+第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/Maid49-v0.8.0-beta.11-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
 
-[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/SHA256SUMS.txt)
+[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/SHA256SUMS.txt)
 
-**测试范围**　开发期间在 Windows 10 上分段实测过日常、咖啡工坊、红藤秘弈、旅馆和桌面分身。本版连续补药、此前的战斗恢复与旅馆连续选卡修复尚未完成整局回测。首次使用建议在场观察。
+**测试范围**　开发期间，海基主控已通关辉煌岁月 I 和 IV。窃语与秘辛 IV、摩登时代 IV 受游戏解锁条件限制，雾宁主控、从预览返回选人再换位、分身换位和连续补药仍待实测。四类普通历练均已分段实领，最新的入口和领奖修正已在狼王的狩猎三阶验证。首次使用建议在场观察。
 
 > [!WARNING]
 > 本项目由玩家制作，与游戏官方无隶属关系。[游戏服务协议](https://silverpalace.leyuansu.com/zh-cn/terms-of-service)对第三方工具的使用有限制，自动操作可能带来账号处罚风险。请自行阅读协议后决定是否使用。
@@ -48,7 +48,7 @@
 | 安排周本 | 重案回顾 | 先核对共享次数和领奖所需的体力 |
 | 调整队伍与打法 | 搭档与手法 | 先核实当前搭档和战斗模式 |
 | 做咖啡、打牌 | 咖啡工坊、红藤秘弈 | 核对空闲行程，红藤胜局是否领奖单独选择 |
-| 补旅馆周分、刷启示或推关 | 希尔伯特旅馆 | 免费周奖和花体力领启示分开设置。今日计划也能安排周报酬和指定启示 |
+| 补旅馆周分、刷启示或推关 | 希尔伯特旅馆 | 可指定侦探主控。免费周奖和花体力领启示分开设置，今日计划也能安排 |
 | 跳剧情、自动战斗 | 小工具与设置 | 先核对游戏所在桌面，再开启需要的工具 |
 
 想直达咖啡工坊，可以在助手未运行时用 `49号女仆.exe --module coffee` 打开。这个参数只选页面，不会替你开始任务。[查看 `--module` 用法](使用说明.md#从主桌面直达一个功能页)
@@ -81,7 +81,7 @@
 
 ## 源码与构建
 
-[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.10)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/Maid49-v0.8.0-beta.10-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/SHA256SUMS.txt)
+[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.11)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/Maid49-v0.8.0-beta.11-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/SHA256SUMS.txt)
 
 正式入口为 `main.py` 和 `app.py`，功能代码在 `modules/`，界面在 `ui/`，桌面分身控制器在 `modules/background/native/`。旅馆的事件、启示识别索引和选择策略随源码提供。[索引来源与范围](notices/来源.md#旅馆资料与源码范围)说明了游戏资料和项目代码的区别。
 
@@ -93,7 +93,7 @@
 
 后台功能需要完整便携包和同版[原生分身控制器](modules/background/native/)。构建需要 .NET Framework 4.8、系统 x64 C# 编译器及符合依赖清单的独立基础解释器。
 
-从本版发行页下载 [afu-1004.ico](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.10/afu-1004.ico)，放在源码根目录的 `assets/afu-1004.ico`。它与同版便携包 `程序/assets/afu-1004.ico` 完全一致。构建时会核对原件摘要。
+从本版发行页下载 [afu-1004.ico](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.11/afu-1004.ico)，放在源码根目录的 `assets/afu-1004.ico`。它与同版便携包 `程序/assets/afu-1004.ico` 完全一致。构建时会核对原件摘要。
 
 将 `$modelFile` 设为核实过的 PP-OCRv6 small 文件绝对路径。已安装 Pillow 12.3.0 时将 `$pillowBundle` 设为 `$null`。如使用其他版本，可将它设为原版 Beta 7 公开 Windows x64 便携 ZIP 的绝对路径。构建器核对整个 ZIP 后只读取其中的 Pillow 12.3.0 及附带许可。
 

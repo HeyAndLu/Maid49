@@ -159,6 +159,8 @@ def _enter(ctx,settings):
     if hasattr(ctx,'_daily_hotel_row'):
         ctx.hotel_plan_scope=(ctx.energy_session.plan,ctx._daily_hotel_row,ctx._menu_owner,
                               ctx.game.pid,ctx.game.hwnd,j.loaded)
+    # 只由新登记的选角步骤读取。已有战斗从本局预览读取固定主控。
+    ctx.hotel_lead=settings.hotel_lead
     ctx.hotel_weekly=settings.hotel_weekly
     ctx.hotel_weekly_claim=settings.hotel_weekly_claim
     ctx.hotel_weekly_result=ctx.hotel_week=None

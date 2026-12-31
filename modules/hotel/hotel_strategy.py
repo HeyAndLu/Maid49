@@ -131,7 +131,10 @@ def exact(ctx,p,kind,name,tags=()):
     choices=[]
     for row in ctx.catalog.lookup(kind,name):
         if kind=='催化剂':
-            if row['形态']!='基础' or row['附费列']!='0' or '/'.join(tags)!=row['标签']:
+            # 图鉴的共用条目标作雾宁，游戏可能随实际主控显示海基。只对明列两种形态的条目等价。
+            tag='/'.join(tags)
+            shared=(row['限制参数']=='1001/1002' and row['标签']=='雾宁' and p.actor=='海基' and tag=='海基')
+            if row['形态']!='基础' or row['附费列']!='0' or (tag!=row['标签'] and not shared):
                 continue
             if row['限制参数'] and p.number not in row['限制参数'].split('/'):
                 continue

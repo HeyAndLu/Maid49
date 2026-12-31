@@ -21,8 +21,9 @@ def matches_leftover(plan,saved):
     """核对本次计划 plan 和刚读出的同号余项 saved，返回是否允许按该余项继续。"""
     if type(plan) is not Plan or type(saved) is not Plan:
         return False
-    # 勾选不再随旧记录变化。只允许继续当前账号实际保存的原方案。
-    return plan==saved
+    # 主控只影响下一次新局。改它不重算余量，其他项（含领取、用药和续局）仍按保存方案比对。
+    return plan==saved or (plan.has_hotel and saved.has_hotel and plan.hotel_lead!=saved.hotel_lead
+                           and replace(plan,hotel_lead=saved.hotel_lead)==saved)
 
 
 class Book:

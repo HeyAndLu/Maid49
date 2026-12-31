@@ -55,7 +55,7 @@ def _hotel_visit(ctx,plan,row,limit,keep,*,resume):
     order=tasks.Settings(profile=energy_clock.AUTO,auto_monthly=False,focus_game=ctx.auto_focus,
                          hotel_mode="单局",hotel_weekly=weekly,hotel_weekly_claim=weekly,
                          hotel_theme=theme,hotel_level=level,hotel_books=books,
-                         hotel_continue=resume,hotel_claim_energy=bool(limit),
+                         hotel_continue=resume,hotel_lead=plan.hotel_lead,hotel_claim_energy=bool(limit),
                          hotel_budget=limit,hotel_reserve=keep if limit else 0)
     # 不复用任何上一局的局内判定。只在原单已回厅且无在途动作时释放变量。
     state=vars(ctx)

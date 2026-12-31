@@ -350,9 +350,13 @@ def wait_offer(ctx):
         return bool(frame is ctx._frame and ctx.last_frame and ctx.last_frame<appearing)
     def probe(frame):
         panel=offer.read(frame)
-        if (not panel.rows and not panel.conflict and opening(frame)
-                and not panel.page.blocking_notice() and not panel.page.has("补充","不足","购买","兑换","支付")):
-            return None
+        # 燃烧实验实机中先显示两行价格，后显示领取按钮和选中圆点。展开时不报缺项，也不提交。
+        if (panel.selected is None and not panel.conflict and opening(frame)
+                and not panel.page.has("行程","补充","不足","购买","兑换","道具","支付")):
+            tip=_instruction(panel.page)
+            visible=panel.page.without_controls(*tip) if tip else panel.page
+            if not visible.blocking_notice():
+                return None
         _check_quote(ctx,panel.page,frame)
         if not panel.selected or panel.balance is None:
             return None
@@ -556,7 +560,10 @@ def _submit(ctx,token,quota,amount,balance):
             ctx._reward_panel=(frame,panel.page)
             return proof[0]
         return None
-    click_result.issue(ctx,locate,ticket=token)
+    # 报价后未换帧时复用已读的同一行。换帧、平移或重试由 issue 重定位，按下前仍有独立新图。
+    panel=vars(ctx).get("_reward_panel")
+    initial=panel[0] if panel and panel[0] is ctx._frame and ctx.frame_epoch==ctx.focus_epoch else None
+    click_result.issue(ctx,locate,initial=initial,ticket=token)
 
 
 
@@ -941,14 +948,17 @@ def single(ctx, *, quota=None, receipt_budget=None):
                     and (not paid_repeat or vars(ctx).get("cost_token") is token))
 
         # 实机领后原场光圈会短暂重现，随后显示成功页。已发期间只读回执。
-        settling_until=(getattr(claim,"sent_at",None) or time.monotonic())+1.65
+        sent_at=getattr(claim,"sent_at",None) or time.monotonic()
+        settling_until=sent_at+1.65
+        # 实机前 3 关均先出成功标题，约 3 秒出现可按的退出按钮。只对同一笔已送达的成功页识别淡入。
+        reveal_until=sent_at+3.3
         seen_success=checked_missing=False
         fading=None
         def received(frame):
             nonlocal seen_success,checked_missing,fading
             fading=None
             # 过场按本帧进入识别的时间判断，避免识字耗时让原帧越过送达后的观察期限。
-            observed_at=time.monotonic()
+            observed_at=ctx.last_frame or time.monotonic()
             page=result_page(frame,expanded=True)
             ctx.check()
             if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
@@ -996,10 +1006,10 @@ def single(ctx, *, quota=None, receipt_budget=None):
                     checked_missing=True
                     overlay.diagnose(ctx,frame,"确认收据",page=page)
                 return None
-            first_title=not seen_success
             seen_success=True
             if not button:
-                if first_title and not retiring and not checked.has("退出历练","再来一次","重试","失败","购买","补充","支付"):
+                if (paid and not retiring and observed_at<reveal_until and delivered()
+                        and not checked.has("重试","失败","购买","补充","支付")):
                     fading=frame
                 return None
             if paid and not delivered():

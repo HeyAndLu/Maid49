@@ -1408,6 +1408,8 @@ def dispatch(ctx,page,frame,*,opening):
             if wait=='partners':
                 return previous_page(ctx,page,frame)
             return fill_or_preview(ctx,frame)
+        if wait=='join_lead_back':
+            return previous_page(ctx,page,frame)
         pos=pane(frame)
         if not pos:
             return wait_missing(ctx,frame,'预览页对应滚动条尚未读清')

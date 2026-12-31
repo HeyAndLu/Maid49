@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from dataclasses import dataclass
 
 from modules.control import desktop
+from modules.hotel.hotel_routes import KEEP_LEAD, LEADS
 from modules.coffee import barista as coffee
 from modules.vine import vine
 from modules.control.vision import vision
@@ -114,6 +115,7 @@ class Settings:
     hotel_budget:int=0
     hotel_reserve:int=0
     coffee_auto:bool=False
+    hotel_lead:str=KEEP_LEAD
 
     def __post_init__(self):
         """提前校验界面和命令行传来的档位与开关，不能借布尔值或空字符串绕过。"""
@@ -125,6 +127,9 @@ class Settings:
                 or type(self.hotel_theme) is not str or type(self.hotel_level) is not int
                 or type(self.hotel_continue) is not bool):
             raise ValueError("旅馆模式、主题或层级无效")
+        if (type(self.hotel_lead) is not str or self.hotel_lead not in LEADS
+                or not self.hotel_mode and self.hotel_lead!=KEEP_LEAD):
+            raise ValueError("请在旅馆任务中选择新局主控")
         if self.hotel_mode=="单局":
             if not 1<=self.hotel_level<=HOTEL_LEVELS.get(self.hotel_theme,0):
                 raise ValueError("请选择旅馆主题及该主题可选的层级")

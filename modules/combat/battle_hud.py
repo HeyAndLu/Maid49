@@ -382,10 +382,15 @@ def stagger(frame):
     return _progress(frame,94,98,681,1239,cutoff=135,margin=5,gap=7)
 
 
-def full(frame):
-    """判断血条上方的横向技能资源是否接近全亮。只作为长按候选条件，不虚构具体针剂数。"""
+def resource_full(frame):
+    """资源条可定位时返回满或未满。遮挡及位置不唯一都不表示资源已花掉。"""
     value=_progress(frame,980,986,799,1121,cutoff=128,margin=6,gap=7)
-    return value is not None and value>=.985
+    return None if value is None else value>=.985
+
+
+def full(frame):
+    """已有调用仍取布尔值，只有可见的满条能提供长按依据。"""
+    return bool(resource_full(frame))
 
 
 def _color_mask(pixels,kind):

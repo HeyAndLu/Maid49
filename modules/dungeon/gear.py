@@ -599,7 +599,7 @@ def walk_gate(ctx,name,page,frame):
                 or any(t.text in NAMES and t.text!=name for t in page.labels)):
             incidents.signal(ctx,"wrong_view")
             raise RuntimeError("行装沙漏旁出现其他交互或目标，已停步")
-        if prompt(page) and opening_text(frame):
+        if prompt(page):
             handoff(frame)
             return page,frame
         if step==3 or not materials._empty_interaction(page,frame):
@@ -639,7 +639,7 @@ def walk_gate(ctx,name,page,frame):
     incidents.signal(ctx,"read",frame=frame)
     def wait_prompt(image):
         current=gate_scene(image)
-        if prompt(current) and opening_text(image):
+        if prompt(current):
             handoff(image)
             return current,image
         return None
@@ -780,6 +780,9 @@ def _verified_opening(frame,action):
     from dataclasses import replace
     if not locating.measured(action) or action.text!="开启历练":
         return None
+    # 当前交互栏已确认唯一的完整原文。只在弱字框上补裁切，避免同一行反复跑七种取景。
+    if locating.ordinary(action):
+        return action
     l,t,r,b=action.bounds
     # 英雄沙漏与燃烧实验取景不同，左菱形可能紧贴文字框。保留原框和只加上下留白的取景，
     # 宽框保留作冲突核查。不得裁掉文字、删除识别字符，或拿相邻交互代替原按钮。
@@ -789,8 +792,6 @@ def _verified_opening(frame,action):
     if any(score>=.55 and word.startswith("开启") and len(word)>=4 and word!="开启历练"
            for word,score in rows):
         return None
-    if locating.ordinary(action):
-        return action
     scores=sorted((q for w,q in rows if w=="开启历练" and vision.PAGE_SCORE<q<=1),reverse=True)
     return replace(action,confidence=scores[1]) if len(scores)>=2 else None
 
@@ -823,29 +824,6 @@ def gate_page(page,frame):
     return vision.Page((*page.labels,proof))
 
 
-def _near_clock(frame,action):
-    """靠近后的同帧蓝白沙漏。实拍主体宽 348、高 698，顶部被裁，底座与交互提示同侧相邻。"""
-    if not locating.measured(action):
-        return False
-    l,t,r,b=position.expand((515,0,1130,733))
-    blue,green,red=cv2.split(frame[t:b,l:r].astype(np.int16))
-    light=np.uint8((blue>180)&(green>170)&(red>148)&(blue-red>6))
-    bodies=[]
-    for x,y,w,h,n in cv2.connectedComponentsWithStats(light)[2][1:].tolist():
-        cx=l+x+w//2
-        if (not 235<=w<=500 or not 1.3*w<=h<=3.1*w or not .18*w*h<n<.8*w*h
-                or not position.inside(cx,t+y,(639,0,900,54)) or x<=0 or x+w>=r-l
-                or not action.x>l+x+w or not t+y<action.y<t+y+h):
-            continue
-        # 沙漏双柱与宽底座，排除天空、地板光斑或单列光柱。
-        body=light[y:y+h,x:x+w]
-        left,right=np.array_split(body,2,axis=1)
-        if (all(np.count_nonzero(side.any(axis=1))>=.58*h for side in (left,right))
-                and body[:h//3].sum(1).max()>=.65*w and body[-h//3:].sum(1).max()>=.33*w):
-            bodies.append(cx)
-    return len(bodies)==1
-
-
 def opening_text(frame,*,name=None):
     """交互前重查原沙漏和完整实测提示，未知的开启类操作或相邻关卡均不可放行。"""
     if frame is None:
@@ -864,28 +842,28 @@ def opening_text(frame,*,name=None):
     # 原框内多种裁切再次读全后再核唯一性，不因图标边缘断开退回主菜单。
     page=_recover_opening(page,frame)
     action=hero.opening_prompt(page)
-    if not _opening_words(frame,action) and not _gate_icon(frame,page):
+    words=_opening_words(frame,action)
+    if not words and not _gate_icon(frame,page):
         return False
     if name is None:
         return True
     base=vision.exploration(frame)
     if not base:
         return False
+    # 同名落点经连续短步抵达。近景标题会越出上沿，钟面也可能被人物或画幅截断。
+    # 此处的 F 只打开选阶页，实际入场仍由该页的关名、阶数和进入按钮决定。
+    walk=_GATE_WALK.get() if name in NAMES else None
+    if words and walk and walk(name):
+        scene=locating.regions(frame,(54,213,403,307),base=base)
+        return bool(scene.world() and not scene.battle_objective() and not scene.blocking_notice())
     stage=locating.regions(frame,(314,12,1608,535),(54,213,403,307),base=base)
     names=(*material_cards.DESTINATIONS,*NAMES,hero.NAME)
     if (not stage.world() or stage.battle_objective() or stage.blocking_notice()
             or any(t.text in names and t.text!=name for t in stage.labels)):
         return False
     if name in NAMES:
-        if title_location(stage,name,at_gate=True) or locating.page_label(stage,(name,),(720,14,1020,396),frame=frame):
-            return True
-        # 已读全的关名在贴近沙漏后会越过上沿。此处只开选阶页，不授权选阶或进入。
-        walk=_GATE_WALK.get()
-        if not walk or not walk(name) or stage.has("手法积累","潜质探索","日常筹备"):
-            return False
-        if any((other:=closest(item.text)) and other!=name for item in stage.labels):
-            return False
-        return _opening_words(frame,action) and _near_clock(frame,action)
+        return bool(title_location(stage,name,at_gate=True)
+                    or locating.page_label(stage,(name,),(720,14,1020,396),frame=frame))
     return bool(name in names and materials._gate_name(frame,stage,name))
 
 
@@ -917,10 +895,14 @@ def _open_gate(ctx,name,page,frame):
         raise RuntimeError("没有看到唯一的开启历练，未交互")
     ctx.phase="gate_key"
     sent=ctx.delivered
-    # 靠近后可能滑出交互范围。只在没有发过 F 时尝试六帧，入场后仍由选阶页核对原副本名。
+    walk=_GATE_WALK.get()
+    if walk and walk(name):
+        ctx.log(f"{name} · 已从同名落点走近，按当前开启历练提示打开选阶页")
+    # 首帧已经在 walk_gate 认过唯一交互。实际按下仍由输入看护检查当前提示。
     for current in retrying.samples(ctx,initial=frame,observe_only=True):
+        arrived=current is frame and walk and walk(name)
         if (not vision.clear_frame(current) or current is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch
-                or not opening_text(current,name=name)):
+                or not arrived and not opening_text(current,name=name)):
             incidents.signal(ctx,"read",frame=current)
             continue
         if current is not frame:

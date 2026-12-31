@@ -20,6 +20,8 @@ from modules.hotel.hotel_actions import Action, confirm
 from modules.hotel.hotel_session import insist,report
 from modules.hotel.hotel_room import first_room, activate, conflicts
 from modules.hotel.hotel_support import Wheel,observed_hp,life_bar
+from modules.hotel.hotel_routes import DETECTIVES
+from modules.hotel.hotel_detective import DetectiveCombo
 
 # 主控出招及战斗红环专用 F。普通交互、沙漏和换人不借战斗字形发键。
 NAMES={'strike':'普攻','skill':'技能','ultimate':'绝技','parry':'化解','dodge':'闪避','interact':'红圈 F'}
@@ -85,8 +87,6 @@ def fire_skill(frame,skill):
 
 def prefer_skill(actor,owned):
     """实收专属卡改变两招同时亮起时的顺序，不额外开技能，也不猜测未装备的催化剂。"""
-    if actor in ('雾宁','海基'):
-        return bool(owned.intersection(('猎鹿时节','猎狼时节')))
     if actor=='雷可司':
         return '公正裁决' in owned and '雨夜追凶' not in owned
     if actor=='阿芙':
@@ -303,7 +303,10 @@ class Encounter:
         from modules.hotel.hotel_strategy import current,holdings
         self.main=current(ctx)
         ctx.hotel_life=None
-        self.e_first=prefer_skill(self.main.actor,holdings(ctx.journal)[0])
+        self.detective=DetectiveCombo() if self.main.actor in DETECTIVES else None
+        self.e_first=(self.main.actor in ('雷可司','阿芙') and prefer_skill(self.main.actor,holdings(ctx.journal)[0]))
+        if self.detective:
+            ctx.log(f'第{index}房 · 主控 {self.main.actor} · {self.detective.mode}')
         self.wheel=Wheel(ctx,self.main.actor)
         self.wheel.restore(index)
         self.q_block=0.
@@ -954,7 +957,18 @@ class Encounter:
         # 仍在战斗时，让一拍给普通攻击，保持攻势。只持续到下一次规划，不改变技能冷却。
         self.skill_at=time.monotonic()
         filler,self.strike_after_miss=self.strike_after_miss,False
-        if filler:
+        if self.detective:
+            # 本帧资源是侦探唯一的 E 依据，枪形图标可以一直亮，不表示已满弹。
+            self.detective.observe(ctx,self.index,frame)
+            skill=None
+            # E 由资源独立判定。仅等候绝技暗态时才需要配对，平时只寻找 Q 光环。
+            if filler:
+                ultimate=None
+            elif (1,'ultimate') in self.plan.used:
+                ultimate=readiness(frame,self.mode)[1]
+            else:
+                ultimate=duel.layout_skills(frame,only_q=True,observe_dark=True)[1]
+        elif filler:
             skill=ultimate=None
         else:
             skill,ultimate=readiness(frame,self.mode)
@@ -977,6 +991,8 @@ class Encounter:
             if self.main.actor=='厄什栗':
                 from modules.hotel.hotel_gauges import fire_gauge
                 extra=f' · 橙条 {fire_gauge(frame)} · E {skill} · Q {ultimate}'
+            elif self.detective:
+                extra=f' · {self.main.actor} · {self.detective.reading.summary()} · Q {ultimate}'
             from modules.recovery import run_trace
             run_trace.event(ctx,'流程',{'具体阶段':f'第{self.index}房 · 战况',
                 '检查结果':f'生命 {life} · 首领条 {ratio} · 蓝区 {self.wheel.blue} · 待回读 {pending} · 发出 {dict(self.sent)}{extra}'})
@@ -1024,7 +1040,7 @@ class Encounter:
         failures=last_aid[2] if last_aid and last_aid[:2]==(aid,urgent) else 0
         charge=self.main.actor=='厄什栗' and cue=='charge' and not self.charge_latched and not last_charge
         if (not finish and aid and (urgent or not filler) and cue not in ('parry','dodge') and failures<(2 if urgent else 1)
-                and (urgent or not charge)):
+                and (urgent or not charge and not (self.detective and self.detective.can_charge(time.monotonic())))):
             self.assist(aid,now)
             if not ctx.hotel_sent:
                 self.missed_inputs['协战 · 原帧或输入状态变化']+=1
@@ -1034,23 +1050,7 @@ class Encounter:
                     self.strike_after_miss=True
             return True
         if not finish and charge and not urgent and not filler:
-            guard=self.charge(now)
-            if not ctx.hotel_sent:
-                self.missed_inputs['蓄力']+=1
-                self.missed_charge=True
-            elif guard:
-                # 蓄力途中出现新提示或目标变动，不再等下一次完整轮盘决策。先松开重击，
-                # 再交给原防御器，当前帧或焦点已失效就作废，绝不同时按住左右键。
-                ctx.check()
-                if (self.epoch==ctx.focus_epoch and not ctx.focus_pending.is_set()
-                        and not ctx._watch.held.active and ctx.hotel_action is None):
-                    # 持键时只看双行图形，松手后从交给公共看护的业务帧重新确认是否为防御。
-                    fresh=ctx._fresh_frame()
-                    ctx.hotel_last_frame=fresh
-                    if self.allowed(fresh):
-                        defense=central_prompt(fresh)
-                        if defense in ('parry','dodge'):
-                            self.defend(defense,guard)
+            self.try_charge(now)
             return True
         # 只复制规划器会原地写入的两个小集合。未送出的意图不消耗技能冷却，避免每次普攻深拷贝。
         plan=replace(self.plan,last=self.plan.last.copy(),used=self.plan.used.copy())
@@ -1058,7 +1058,12 @@ class Encounter:
         # 防御和救急优先的帧没看过红圈，不能算一次消退；同一红圈持续时也不压住其他出招。
         ring_held=plan.held=='interact' and (not checked or showing)
         sight=duel.Sight('interact' if finish or ring_held else '',skill,ultimate,slot=1)
-        if self.e_first and skill and ultimate:
+        if self.detective:
+            move=self.detective.choose(plan,sight,time.monotonic(),filler=filler)
+            if move=='charge_skill':
+                self.try_charge(now,skill=True)
+                return True
+        elif self.e_first and skill and ultimate:
             # 复用公共规划器的冷却和去重，E 暂不可用时不压住已就绪的 Q。
             trial=replace(plan,last=plan.last.copy(),used=plan.used.copy())
             if trial.choose(replace(sight,ultimate=None),now)=='skill':
@@ -1099,6 +1104,8 @@ class Encounter:
                     # 计数与冷却始终按同一份按下凭据推进。画面变化发生在放行之后，也不能当作未发。
                     self.plan=plan
                     self.sent[move]+=1
+                    if self.detective:
+                        self.detective.delivered(ctx,self.index,move,plan.last[move])
                     if move=='interact':
                         from modules.recovery import run_trace
                         run_trace.event(ctx,'流程',{'具体阶段':f'第{self.index}房 · 战斗红环',
@@ -1148,16 +1155,39 @@ class Encounter:
                     self.defended_at=time.monotonic()
                     ctx.log(f'第{self.index}房 · {NAMES[cue]} {self.sent[cue]} · 提示到按键收尾 {self.defended_at-now:.2f}秒')
 
-    def charge(self,now):
-        """厄什栗重击只托管一次左键。返回需在松手后核查防御的时刻，其他情况返回空。"""
+    def try_charge(self,now,*,skill=False):
+        """同一套持键看护处理左键重击和侦探长 E，松开后优先看新出现的防御提示。"""
+        ctx=self.ctx
+        guard=self.charge(now,skill=skill)
+        if not ctx.hotel_sent:
+            self.missed_inputs['长按技能' if skill else '蓄力']+=1
+            if skill:
+                self.strike_after_miss=True
+            else:
+                self.missed_charge=True
+        elif guard:
+            ctx.check()
+            if (self.epoch==ctx.focus_epoch and not ctx.focus_pending.is_set()
+                    and not ctx._watch.held.active and ctx.hotel_action is None):
+                fresh=ctx._fresh_frame()
+                ctx.hotel_last_frame=fresh
+                if self.allowed(fresh):
+                    defense=central_prompt(fresh)
+                    if defense in ('parry','dodge'):
+                        self.defend(defense,guard)
+
+    def charge(self,now,*,skill=False):
+        """侦探托管 E，厄什栗托管左键。出现防御、失焦或急停先松手，不额外重复输入。"""
+        title='满势能长 E' if skill else '重击'
         ctx=self.ctx
         guard=None
         basis=cue_stamp=None
         ended='达到蓄力时间'
+        held_seconds=charge_view=None
         from modules.hotel.hotel_support import life_match
         # 保留开始蓄力时已有的任务和键帽笔画，只用于按住以后的提前松键。
         frame=ctx._frame
-        if boss_bar(frame) is None:
+        if not (self.source=='战斗倒计时' and self.timer_shape) and boss_bar(frame) is None:
             _,_,boxes,labels,_,_=goals(frame)
             ref=next((b for b,t in zip(boxes,labels) if COUNT.fullmatch(layout.word(t)) or dual_goal(t)),GOALS[-1])
             area=goal_box(frame,ref)
@@ -1166,7 +1196,7 @@ class Encounter:
         shift=duel._cue_position(frame)
         cap=layout.shifted(duel.CUE_BOXES[1],shift)
         cue_stamp=duel.detail(frame,cap) if cap else None
-        action=self.decision('battle_charge',combat_tool.BASE['strike'])
+        action=self.decision('battle_skill' if skill else 'battle_charge',combat_tool.BASE['skill' if skill else 'strike'])
         ctx.hotel_action=action
         ctx.phase=action.phase
         ctx.hotel_sent=False
@@ -1176,13 +1206,14 @@ class Encounter:
             if ctx._watch.busy(action.code):
                 ctx._watch.note_block('blocked',ctx._frame,sent_count=0)
                 return
-            # 沿用项目单人战蓄力按住时间 0.58 秒，不凭热能上限或累计攻击次数猜“已满”。
-            with ctx.hold_strike():
+            # 沿用常规副本对这两种蓄力的 0.58 秒窗口，识别到新提示立即松手。
+            with (ctx.hold('skill') if skill else ctx.hold_strike()):
                 start=time.monotonic()
                 end=start+.58
                 while time.monotonic()<end:
                     ctx.check()
                     if ctx.focus_epoch!=epoch or not ctx._watch.held.active:
+                        ended='控制状态变化'
                         break
                     f=ctx.diagnostic_frame()
                     if time.monotonic()>=end:
@@ -1219,23 +1250,38 @@ class Encounter:
                         ended='目标变化'
                         guard=time.monotonic()
                         break
+                    # 只借用已确认仍在战斗的画面。等松键后再看最后一张，不增加按住时长。
+                    if skill:
+                        charge_view=f
                     remaining=end-time.monotonic()
                     if remaining>0:
                         ctx.wait(min(.023,remaining))
-            ctx.note(f'第{self.index}房 · 重击按住 {time.monotonic()-start:.2f} 秒 · {ended}')
+            held_seconds=time.monotonic()-start
+            if not skill:
+                ctx.note(f'第{self.index}房 · {title}按住 {held_seconds:.2f} 秒 · {ended}')
         except (screen_guard.CombatChanged,retrying.FrameChanged) as error:
-            self.changed(error,before,'重击 · 原帧或输入状态变化')
+            self.changed(error,before,title+' · 原帧或输入状态变化')
             return
         except Exception as error:
             report(ctx,error)
             raise
         finally:
-            if ctx.hotel_sent and ctx.delivered==before+1:
-                self.sent['charge']+=1
-                self.plan.last['strike']=time.monotonic()
-                self.charge_latched=True
+            delivered=ctx.hotel_sent and ctx.delivered==before+1
             ctx.hotel_action=None
-            ctx._watch.discard()
+            try:
+                ctx._watch.discard()
+            finally:
+                if delivered and skill:
+                    complete=held_seconds is not None and held_seconds>=.58 and ended=='达到蓄力时间'
+                    self.sent['charge_skill' if complete else 'skill_released']+=1
+                    self.plan.last['skill']=time.monotonic()
+                    self.detective.held(ctx,self.index,self.plan.last['skill'],held_seconds,ended,complete)
+                elif delivered:
+                    self.sent['charge']+=1
+                    self.plan.last['strike']=time.monotonic()
+                    self.charge_latched=True
+        if skill and delivered and complete and charge_view is not None and epoch==ctx.focus_epoch:
+            self.detective.held_view(ctx,self.index,charge_view)
         return guard
 
     def assist(self,skill,now):
@@ -1310,6 +1356,14 @@ class Encounter:
         return None
 
     def run(self,seconds=125):
+        """正常交回、临时遮挡或异常均结束本段回读。内层已先松键并撤销动作，日志不再触发输入。"""
+        try:
+            return self._run_segment(seconds)
+        finally:
+            if self.detective:
+                self.detective.close_observation(self.ctx,self.index)
+
+    def _run_segment(self,seconds):
         """限时处理一房，战斗提示消失不推算已胜，不发送普通副本交互。"""
         ctx=self.ctx
         self.authorize()
@@ -1405,7 +1459,7 @@ class Encounter:
         else:
             j=ctx.journal
             self.resume_at=(j.prior or {}).get('n'),(j.pending_send or {}).get('n')
-        labels={**NAMES,'charge':'蓄力','assist2':'协战 2','assist3':'协战 3','assist4':'协战 4'}
+        labels={**NAMES,'charge':'蓄力','charge_skill':'技能蓄力','skill_released':'技能提前松开','assist2':'协战 2','assist3':'协战 3','assist4':'协战 4'}
         actions='、'.join(f'{labels.get(k,k)} {n} 次' for k,n in self.sent.items() if n)
         ctx.log(f'第{self.index}房 · 本房累计 {self.spent:.2f} 秒 · {actions or "尚未出招"} · {self.reason}')
         ctx.log(f'本房生命取证 · 字形复用 {self.life_hits} 次 · 实际读字 {self.life_reads} 次')

@@ -1,4 +1,4 @@
-"""旅馆专属阵容核验。新主题从金箭头所指空位建队，已有主控及队员均保留。"""
+"""旅馆专属阵容识别。默认保留原队，选择侦探时仅在新局协调主控换位。"""
 from modules.hotel import hotel_layout as layout
 import cv2
 import json
@@ -79,6 +79,20 @@ def team_slots(frame):
     return seating(frame)
 
 
+def minus_mark(frame,x,y):
+    """取本帧卡片右上角的圆形减号。满队预览和侦探换位共用，亮边不明时返回未知。"""
+    rect=layout.shifted((x-14,y-13,x+14,y+14),(0,0))
+    if rect is None:
+        return None
+    a=layout.crop(frame,rect).mean(axis=2)
+    strokes=cv2.connectedComponentsWithStats((a<120).astype('uint8'))[2][1:]
+    minus=any(0<u and 0<v and u+w<a.shape[1] and v+h<a.shape[0]
+              and w>=10 and w>=2*h and n>=35 for u,v,w,h,n in strokes)
+    light=np.count_nonzero(a>213)
+    selected=light>=540 and (minus or np.count_nonzero(a[12:16,5:23]<120)>=35)
+    return None if not selected and light>356 else bool(selected)
+
+
 @vision.frame_value
 def list_state(frame):
     """首排只服务实际补位和原列回读，已有成员不必全部显示在首排。"""
@@ -88,21 +102,11 @@ def list_state(frame):
     free,arrows,_=seats
     marks=[]
     levels=[]
-    if layout.offset(frame,'首行') is None:
+    offset=layout.offset(frame,'首行')
+    if offset is None:
         return (0,)*4,(None,)*4,free,arrows
     for x in COLUMNS:
-        # 越界的减号区不能用全黑占位冒充未上阵，其他可见的列仍可独立补位。
-        rect=layout.shifted((x-14,122,x+14,149),layout.offset(frame,'首行'))
-        if rect is None:
-            marks.append(None)
-            continue
-        a=layout.crop(frame,rect).mean(axis=2)
-        # 减号在亮色角标内部。按真实横笔寻找，不要求其恰在裁框的第 12 至 15 行。
-        strokes=cv2.connectedComponentsWithStats((a<120).astype('uint8'))[2][1:]
-        minus=any(0<u and 0<v and u+w<a.shape[1] and v+h<a.shape[0]
-                  and w>=10 and w>=2*h and n>=35 for u,v,w,h,n in strokes)
-        selected=np.count_nonzero(a>213)>=540 and (minus or np.count_nonzero(a[12:16,5:23]<120)>=35)
-        marks.append(None if not selected and np.count_nonzero(a>213)>356 else bool(selected))
+        marks.append(minus_mark(frame,x+offset[0],135+offset[1]))
     for text,score in vision.words_at(vision.panel(frame,'选角页'),*[(x,244,x+84,274) for x in (64,208,352,496)]):
         levels.append(int(text[3:]) if re.fullmatch(r'Lv\.[0-9]{1,3}',text,re.I) and score>=.60 else 0)
     if len(levels)!=4 or marks.count(True)>4-len(free):
@@ -197,7 +201,8 @@ def join_goal(j):
     saved=json.loads(row['result'])
     prev=[]
     for prior in reversed(j.history[:row['n']-1]):
-        if prior['state'] in ('观察','确认') and not prior['step'].startswith('join_'):
+        if (prior['state'] in ('观察','确认') and not prior['step'].startswith(('join_','view_'))
+                and prior['step']!='partners'):
             prev.append(prior)
             if len(prev)==2:
                 break
@@ -217,6 +222,9 @@ def previous_seats(marks,free,slots,current):
 
 def checked_join(frame,ctx,source):
     """除目标外原队不变，恰有目标卡出现减号、目标空位被填。只读，不重按。"""
+    if source['step'].startswith('join_lead_'):
+        from modules.hotel.hotel_leader import checked
+        return checked(frame,json.loads(source['result']))
     state=list_state(frame)
     if not state:
         return None
@@ -303,7 +311,8 @@ def onsite_join(ctx):
         insist(stable(ctx,verified,seconds=5,frames=1),'原成员或目标空位未核实，不重复补选')
         name=sent['step']
         ctx.hotel_delivery_scope=(name,sent['n'],ctx.game,ctx.focus_epoch,ctx._menu_owner)
-        confirm(ctx,name,'原选人页已核实第'+name.split('_')[1]+'位 · 已上阵，不重选')
+        confirm(ctx,name,'原选人页已核实换位' if name.startswith('join_lead_') else
+                '原选人页已核实第'+name.split('_')[1]+'位 · 已上阵，不重选')
     close_team(ctx,goal,verified)
 
 
@@ -338,7 +347,8 @@ def assist_column(ctx,goal,eligible,labels,levels,marks):
     lead=assigned.get(1,'')
     column={'厄什栗':0,'雾宁':1,'海基':1,'雷可司':2,'阿芙':3}.get(lead)
     teams=ctx.catalog.teams(goal.theme,goal.index)
-    preferred={t[key] for t in teams if lead and t['主控']==lead for key in ('协一','协二','协三')}
+    preferred={t[key] for t in teams if lead and (t['主控']==lead or
+               lead=='海基' and t['主控']=='雾宁') for key in ('协一','协二','协三')}
     def data(name):
         rows=ctx.catalog.lookup('角色协战',name) if name else ()
         if len(rows)==1:
@@ -362,10 +372,18 @@ def assist_column(ctx,goal,eligible,labels,levels,marks):
 
 
 def fill_or_preview(ctx,frame):
-    """按当前空位与箭头补员。已有主控和协战不替换，满员直达预览。"""
+    """默认保留全部成员。指定新局主控后先就地换位，其余空位沿用原补员流程。"""
     from modules.hotel.hotel_routes import requested_goal
     j=ctx.journal
     insist(not j.active and not j.deferred(),'原进度未核实，不能改队')
+    from modules.hotel import hotel_leader
+    if hotel_leader.requested(ctx):
+        handling=hotel_leader.arrange(ctx,frame)
+        if handling is None:
+            from modules.hotel.hotel_pages import wait_missing
+            return wait_missing(ctx,frame,'侦探换位 · 角色卡、已上阵标志或对应槽位待定位')
+        if handling:
+            return
     if (j.pending or '').startswith('join_'):
         source=j.origin(j.pending,current=False)
         insist(source and join_goal(j)==requested_goal(ctx),'补位缺少本次同档凭据')
@@ -513,6 +531,9 @@ def preview_roles(ctx,roster):
     from modules.hotel.hotel_support import resolve
     from modules.hotel.hotel_strategy import PROFILES
     leader=roster[0].split(' ',1)[0]
+    from modules.hotel.hotel_routes import DETECTIVE,DETECTIVES
+    if getattr(ctx,'hotel_lead',None)==DETECTIVE:
+        insist(leader in DETECTIVES,'新局主控尚未换成侦探，返回选人')
     insist(leader in LEAD_ORDER and leader in PROFILES,'主控不在本人指定的四类内')
     # 只有原主控独占非空槽且首排唯一在队时才会留下原姓名。它与新补入的主控同样需核对。
     trial=getattr(ctx,'hotel_trial_lead',None) or getattr(ctx,'hotel_assigned',{}).get(1)
@@ -790,10 +811,14 @@ def first_part(frame,catalog):
     if len(headings)!=1 or head.dialog() or head.blocking_notice():
         return None
     fields=[t for t in head.labels if headings[0].y<t.y<marks[0].y and t.confidence>.55]
-    people=[person for person in PROFILES.values()
-            if any(t.text==person.actor and position.inside(t.x,t.y,PARTNERS[2]) for t in fields)
-            and all(any(tag in t.text and position.inside(t.x,t.y,PARTNERS[3]) for t in fields)
-                    for tag in person.tags)]
+    from modules.recovery.ocr_review import closest_text
+    names={layout.word(t.text) for t in fields if position.inside(t.x,t.y,PARTNERS[2])}
+    actors=names.intersection(PROFILES)
+    if not actors:
+        actors={name for raw in names if len(raw)>=3 and (name:=closest_text(raw,tuple(PROFILES)))}
+    tags=[layout.word(t.text) for t in fields if position.inside(t.x,t.y,PARTNERS[3])]
+    people=[person for person in PROFILES.values() if person.actor in actors
+            and all(any(tag in text for text in tags) for tag in person.tags)]
     if len(people)!=1:
         return None
     pair=visible_skills(frame,catalog,(2,3))
@@ -950,12 +975,20 @@ def start(ctx,*,visible=None,proof=None):
     from modules.hotel.hotel_routes import requested_goal
     # 只倒查最近三条有效准备结果，忽略本次翻页和补位。旧局不能补齐本轮缺失的步骤。
     done=[]
+    replaced_preview=False
     for row in reversed(j.history):
-        if (row['state'] in ('确认','观察') and not row['step'].startswith(('view_','join_'))
-                and not (row['step']=='partners' and row['result']=='已见预览中段')):
-            done.append(row)
-            if len(done)==3:
-                break
+        if row['state'] not in ('确认','观察'):
+            continue
+        # 先从预览认出侦探，再回选人换位时，首次预览已经失效。选档和选人仍须来自本轮。
+        if row['step']=='join_lead_back' and done and done[0]['step']=='partners':
+            replaced_preview=True
+        if row['step'].startswith(('view_','join_')):
+            continue
+        if row['step']=='partners' and (replaced_preview or row['result']=='已见预览中段'):
+            continue
+        done.append(row)
+        if len(done)==3:
+            break
     done.reverse()
     insist(len(done)>=3 and done[0]['n']>j.loaded and [r['step'] for r in done[-3:]]==['tier','team','partners']
            and done[-3]['result']==requested_goal(ctx).label and not j.active and j.pending is None,
@@ -985,6 +1018,9 @@ def start(ctx,*,visible=None,proof=None):
     if top[-1]!=end[1]:
         # 滚动前后同一技能的完整读数冲突，只停用三号位，不能选其中一个价格当作实读结果。
         top[-1]=top[-1].partition(' ')[0]+' ?'
+    from modules.hotel import hotel_leader
+    if hotel_leader.redirect(ctx,visible if visible is not None else ctx.hotel_last_frame,(*top,end[2])):
+        return
     preview_roles(ctx,(*top,end[2]))
     roster=' · '.join((*top,end[2]))
     ctx.log('确认实读阵容 '+roster)

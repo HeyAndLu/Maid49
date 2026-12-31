@@ -8,6 +8,16 @@ RANKS=('I','II','III','IV','V','VI')
 LEVELS={FIRST:(20,30,40,50,60,80),'窃语与秘辛':(30,40,50,60,80),'摩登时代':(30,40,50,60,80)}
 THEMES=tuple(LEVELS)
 
+# 玩家只选职业。具体是哪一位侦探由游戏内阵容决定，不能跨形态套用专属卡。
+KEEP_LEAD,DETECTIVE='沿用阵容','侦探'
+LEADS=(KEEP_LEAD,DETECTIVE)
+DETECTIVES=('雾宁','海基')
+
+def lead_notice(lead):
+    """独立任务和今日计划使用同一段确认文案，续局从不改队。"""
+    return ('旅馆新局将侦探调到主控位，续局保留原主控。' if lead==DETECTIVE
+            else '旅馆沿用游戏阵容，空位自动补齐。')
+
 @dataclass(frozen=True)
 class Goal:
     """同一个主题名和从 1 开始的难度组成唯一目标，跨主题相同推荐等级不混用。"""

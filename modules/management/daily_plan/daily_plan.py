@@ -5,7 +5,7 @@ import json
 from modules.management.energy import energy
 from modules.dungeon import gear, material_cards, tiers
 from modules.hotel.hotel_book_index import FIRST, POOLS
-from modules.hotel.hotel_routes import LEVELS as HOTEL_LEVELS
+from modules.hotel.hotel_routes import LEVELS as HOTEL_LEVELS, KEEP_LEAD, LEADS
 
 
 # 实机费用页单份 30 点，精力自然上限 240 点。0 阶表示由选阶页解析最高已解锁。
@@ -161,6 +161,7 @@ class Plan:
     hotel_weekly:bool=False
     hotel_energy:bool=False
     hotel_continue:bool=False
+    hotel_lead:str=KEEP_LEAD
 
     def __post_init__(self):
         """配置保存、读取和提交走同一校验。配置允许试算，不能直接触发执行。"""
@@ -191,6 +192,9 @@ class Plan:
             raise ValueError("同一副本请合并次数，避免重复安排")
         if any(row.runs is None for row in self.rows[:-1]):
             raise ValueError("用剩余只能放在最后一行")
+        if (type(self.hotel_lead) is not str or self.hotel_lead not in LEADS
+                or not self.has_hotel and self.hotel_lead!=KEEP_LEAD):
+            raise ValueError("请为旅馆任务选择新局主控")
         if self.hotel_continue and not self.has_hotel:
             raise ValueError("只有旅馆任务可以接回同号残局")
         if not self.rows and not self.hotel_energy and self.cap:
@@ -350,9 +354,11 @@ class Plan:
         keep=self.reserve+held
         if keep+max(r.unit for r in missing)*COST>energy.MAX_ENERGY:
             keep=self.reserve
+        hotel=any(row.hotel for row in missing)
         return replace(self,rows=missing,reserve=keep,cap=sum(row.runs for row in missing)*COST,
                        stabilizers=0,travel="off",cases=(),hotel_weekly=False,hotel_energy=False,
-                       hotel_continue=self.hotel_continue and any(row.hotel for row in missing))
+                       hotel_continue=self.hotel_continue and hotel,
+                       hotel_lead=self.hotel_lead if hotel else KEEP_LEAD)
 
     def describe(self,balance):
         """离线展示假定余额下各本次数、合计和预计余额，实际运行必须重新读取。"""
@@ -372,6 +378,9 @@ class Plan:
                   hotel_weekly=self.hotel_weekly,hotel_energy=self.hotel_energy,hotel_continue=self.hotel_continue,
                   reserve=self.reserve,cap=self.cap,estate=self.estate,mail=self.mail,
                   stages=self.stages,passbook=self.passbook)
+        # 默认不改变既有 v3 存档。只有主动指定新局主控的计划带上选择。
+        if self.hotel_lead!=KEEP_LEAD:
+            data["hotel_lead"]=self.hotel_lead
         return json.dumps(data,ensure_ascii=False,separators=(",",":"))
 
     @classmethod
@@ -394,6 +403,7 @@ class Plan:
             flags={}
             if version==3:
                 flags={k:data.pop(k,None) for k in ("hotel_weekly","hotel_energy","hotel_continue")}
+                flags["hotel_lead"]=data.pop("hotel_lead",KEEP_LEAD)
             if version in (2,3):
                 if type(data.get("cases")) is not list or len(data["cases"])>len(material_cards.CASES):
                     raise ValueError

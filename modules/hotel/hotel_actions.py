@@ -1301,6 +1301,11 @@ def navigation_source(name,frame):
     """绑定可逆导航的原页身份，不保存原坐标或原图。具体目标另由本次的 check 独立判定。"""
     from modules.hotel import hotel_city as city,hotel_lobby as lobby,hotel_party as party
     from modules.hotel import hotel_vision as view
+    if name=='join_lead_back':
+        return '搭档预览' if party.pane(frame) else None
+    if name.startswith('join_lead_'):
+        seats=party.team_slots(frame)
+        return seats[:2] if seats else None
     if name.startswith('goods_'):
         # 只认实见的其它商品标题。查看后标题已经换成目标、没有读到或已离开柜台都不补点。
         from modules.hotel.hotel_counter import detail_labels

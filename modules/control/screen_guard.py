@@ -1318,6 +1318,8 @@ def _confirm_crowns(ctx,proof,point,moving,pixels):
 
 # 只读入口、切页或查看搭档可申请单次补点。入场、购买、确认及改变存档的动作始终独立核账。
 HOTEL_NAV_RETRY=True
+_HOTEL_LINEUP=frozenset({'join_lead_back'} | {f'join_lead_{kind}_{slot}'
+                         for kind in ('drop','add','focus') for slot in (1,2,3,4)})
 _HOTEL_REVERSIBLE=frozenset(("city_item","city_tab","city_card","browse_open","theme","tier","wish_open","partners"))
 
 def hotel_preview(name):
@@ -1328,6 +1330,9 @@ def hotel_preview(name):
 
 def hotel_reversible(name):
     """普通导航和仅查看商品详情可补点。购买、消费和登记绝不走这里。"""
+    if name in _HOTEL_LINEUP:
+        # 入住前的可逆换位仍由当次头像、槽位和实测加减号判原样，登记不属于此类。
+        return True
     if name in _HOTEL_REVERSIBLE:
         return True
     fields=name.split('_',3) if isinstance(name,str) else ()

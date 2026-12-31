@@ -9,6 +9,7 @@ from tkinter import messagebox,ttk
 
 from ui.widgets import label,fit_wrap,set_text,FONT,INK,TEAL,DIM,PAPER,RED,CASE_CREDIT
 from modules.management.daily_plan import daily_plan as dp
+from modules.hotel.hotel_routes import KEEP_LEAD, lead_notice
 from modules.management.resources import energy_clock as ec
 from modules.weekly import weekly_plan
 from modules.dungeon import gear, tiers
@@ -83,6 +84,7 @@ class Editor(EnergyEditorPage):
         self.hotel_weekly=tk.BooleanVar(root,False)
         self.hotel_energy=tk.BooleanVar(root,False)
         self.hotel_continue=tk.BooleanVar(root,False)
+        self.hotel_lead=tk.StringVar(root,KEEP_LEAD)
         self.hotel_record=None
         self.auto_refill=tk.BooleanVar(root,False)
         self.bottle_limit=tk.StringVar(root,"按需")
@@ -100,7 +102,7 @@ class Editor(EnergyEditorPage):
         self.loading=False
         # 试算读的是 display_amount，倒计时更新 example 时不再连带刷新所有页面。
         for var in (self.reserve,self.cap,self.stabilizers,self.boost,self.drain,self.hotel_weekly,
-                    self.hotel_energy,self.hotel_continue,*self.picks.values()):
+                    self.hotel_energy,self.hotel_continue,self.hotel_lead,*self.picks.values()):
             var.trace_add("write",self._queue_preview)
         self.stabilizers.trace_add("write",self._medicine_state)
         self.target.trace_add("write",self.target_hint)
@@ -276,6 +278,7 @@ class Editor(EnergyEditorPage):
         self.hotel_score=fit_wrap(label(line,"本周待核实",9,DIM,wraplength=175))
         self.hotel_score.pack(side="left",fill="x",expand=True,padx=(7,2))
         self.hotel_flags=tk.Frame(options,bg=PAPER)
+        self.hotel_lead_box=ui._hotel_lead_picker(self.hotel_flags,self.hotel_lead)
         self.weekly_spend=ui._toggle(self.hotel_flags,self.hotel_energy,"补周分时花体力领取启示")
         self.keep_hotel=ui._toggle(self.hotel_flags,self.hotel_continue,"优先继续本账号未结束的旅馆对局")
         self.hotel_tip=ui._note(self.hotel_flags,"")
@@ -736,6 +739,8 @@ class Editor(EnergyEditorPage):
             self.hotel_energy.set(False)
         if not active and self.hotel_continue.get():
             self.hotel_continue.set(False)
+        if not active and self.hotel_lead.get()!=KEEP_LEAD:
+            self.hotel_lead.set(KEEP_LEAD)
         if active and not self.hotel_flags.winfo_manager():
             self.hotel_flags.pack(fill="x",before=self.travel_line,padx=(17,0),pady=(0,3))
         elif not active and self.hotel_flags.winfo_manager():
@@ -866,9 +871,11 @@ class Editor(EnergyEditorPage):
             else:
                 raise ValueError("用药请选择按需或填写正整数瓶数")
         mode="drain" if self.drain.get() else "boost" if self.boost.get() else "off"
+        has_hotel=weekly or any(r.hotel for r in source)
         return dp.Plan(source,reserve,cap,stabilizers=bottles,travel=mode,cases=cases,
                        hotel_weekly=weekly,hotel_energy=spend,
-                       hotel_continue=self.hotel_continue.get() and (weekly or any(r.hotel for r in source)),
+                       hotel_continue=self.hotel_continue.get() and has_hotel,
+                       hotel_lead=self.hotel_lead.get() if has_hotel else KEEP_LEAD,
                        **{k:v.get() for k,v in self.picks.items()})
 
     def row(self):
@@ -1101,6 +1108,7 @@ class Editor(EnergyEditorPage):
             self.hotel_weekly.set(plan.hotel_weekly)
             self.hotel_energy.set(plan.hotel_energy)
             self.hotel_continue.set(plan.hotel_continue)
+            self.hotel_lead.set(plan.hotel_lead)
             self.boost.set(plan.travel=="boost")
             self.drain.set(plan.travel=="drain")
             for name,var in self.picks.items():
@@ -1427,6 +1435,7 @@ class Editor(EnergyEditorPage):
             lines.append(f"补分时可用剩余体力领启示，与表内分配合计最多 {plan.spend_limit} 点，不额外用药。" if plan.hotel_energy
                          else "补周分不花体力。")
         if plan.has_hotel:
+            lines.append(lead_notice(plan.hotel_lead))
             lines.append("优先继续本账号的旅馆对局，无法接手时结束旧局并重开。" if plan.hotel_continue else
                          "不接手原有旅馆对局。重开时会结束旧局。")
         if settings.battle.style=="配队" and plan.rows or plan.cases and self.owner.case_style.get()=="配队":

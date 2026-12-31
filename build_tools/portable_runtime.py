@@ -95,9 +95,7 @@ def keep(name,file):
 # 可选的离线材料。只接受已公开并固定摘要的旧发行包，不安装或导入其中的库。
 PUBLIC_ZIP_SHA = "e83eea912018746ae1a5e93a50425b4f30959d0488155fea46b53532467ad3cf"
 PUBLIC_PIL_SHA = "b278431cbaa3101b42ed0a5cfd251fd4d5ab42ceadb5a87757afb447b36796a2"
-PUBLIC_ICON_SHA = "e6aeb4a1511904f1c9ac62805398ecc0170154b468244d55e844f6e558926795"
 PRIOR_PIL = None
-PRIOR_ICON = None
 
 
 def local_material(path, size, expected):
@@ -127,12 +125,12 @@ def local_material(path, size, expected):
 
 
 def use_public_pillow(bundle):
-    """核验 Beta 7 公开 ZIP，仅读同版 Pillow、许可及公开几何图标，不解压执行。"""
+    """核验 Beta 7 公开 ZIP，仅读取同版 Pillow 和许可，不解压执行。"""
     import json
     import stat
     from io import BytesIO
     from zipfile import ZipFile
-    global PRIOR_PIL, PRIOR_ICON
+    global PRIOR_PIL
     if PIN["Pillow"]!="12.3.0" or PRIOR_PIL is not None:
         raise ValueError("Pillow 版本或材料选择有变化")
     raw=local_material(bundle,95_145_514,PUBLIC_ZIP_SHA)
@@ -140,7 +138,6 @@ def use_public_pillow(bundle):
     allowed=(prefix+"PIL/",prefix+"pillow-12.3.0.dist-info/")
     selected={}
     details={}
-    icon=None
     seen=set()
     with ZipFile(BytesIO(raw)) as z:
         for member in z.infolist():
@@ -152,29 +149,25 @@ def use_public_pillow(bundle):
                     member.external_attr & (stat.FILE_ATTRIBUTE_REPARSE_POINT|stat.FILE_ATTRIBUTE_DIRECTORY)):
                 raise ValueError("公开 ZIP 成员异常")
             seen.add(key.casefold())
-            if key=="程序/assets/maid49.ico":
-                icon=z.read(member)
-            elif key.startswith(allowed):
+            if key.startswith(allowed):
                 data=z.read(member)
                 selected[key]=data
                 details[key]=[len(data),hashlib.sha256(data).hexdigest()]
     signature=json.dumps(details,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
     if (len(seen)!=1344 or len(selected)!=108 or hashlib.sha256(signature).hexdigest()!=PUBLIC_PIL_SHA or
-            prefix+"pillow-12.3.0.dist-info/licenses/LICENSE" not in selected or
-            not icon or len(icon)!=406134 or hashlib.sha256(icon).hexdigest()!=PUBLIC_ICON_SHA):
-        raise ValueError("Pillow、许可或几何图标与公开发行件不一致")
-    PRIOR_PIL,PRIOR_ICON=selected,icon
+            prefix+"pillow-12.3.0.dist-info/licenses/LICENSE" not in selected):
+        raise ValueError("Pillow 或许可与公开发行件不一致")
+    PRIOR_PIL=selected
 
 
 def check_public_pillow(hashes):
-    """构建和成品复核均比对所有 Pillow 成员、许可与图标，不信任同包自报的摘要。"""
+    """核对所有 Pillow 成员与许可，头像由主构建器直接核对原件摘要。"""
     if PRIOR_PIL is None:
         return
     pre="运行环境/Lib/site-packages/"
     found={k:v for k,v in hashes.items() if k.startswith((pre+"PIL/",pre+"pillow-"))}
-    if (found!={k:hashlib.sha256(v).hexdigest() for k,v in PRIOR_PIL.items()} or
-            hashes.get("程序/assets/maid49.ico")!=PUBLIC_ICON_SHA):
-        raise ValueError("Pillow 成员、许可或图标与公开发行输入不符")
+    if found!={k:hashlib.sha256(v).hexdigest() for k,v in PRIOR_PIL.items()}:
+        raise ValueError("Pillow 成员或许可与公开发行输入不符")
 
 
 def wheel_files(name,version):

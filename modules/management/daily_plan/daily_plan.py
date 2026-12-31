@@ -22,6 +22,32 @@ HOTEL_TARGETS={f"{theme} - {title}":(theme,title) for theme,pool in POOLS.items(
 PLAN_STAGES=(*STAGES,*HOTEL_TARGETS)
 PLAN_OPTIONS=(*OPTIONS,*HOTEL_TARGETS)
 
+# 玩家按单倍挑战次数安排，执行器与旧计划仍按原体力点数交接。
+REMAINDER="用剩余"
+# 下拉列表是快捷值，输入框接受其他正整数。MAX_RUNS 只表示一管体力能支付的普通次数。
+CHALLENGE_CHOICES={cost:("1","2","3","4","5","6","7","8","10","12","20",REMAINDER)
+                   for cost in (COST,HOTEL_COST)}
+
+
+def challenge_energy(choice,cost):
+    """把一次选择折算为体力。动态用剩余只在执行时按当时的余额分配。"""
+    word=choice.strip() if isinstance(choice,str) else ""
+    if word==REMAINDER:
+        return None
+    if not word.isdecimal() or not int(word):
+        raise ValueError("请输入正整数挑战次数，或选择用剩余")
+    return int(word)*cost
+
+
+def challenge_estimate(choice,cost):
+    """下拉框旁只做本地乘法，不读游戏或重排已确认的队列。"""
+    try:
+        amount=challenge_energy(choice,cost)
+    except ValueError:
+        return "请输入正整数"
+    return "按剩余体力结算" if amount is None else f"预计消耗 {amount} 体力"
+
+
 
 def hotel_levels(theme):
     """仅展示游戏中能选择启示的层级，实际是否开放仍看当前账号。"""
@@ -57,10 +83,10 @@ class Row:
             tiers.validate(self.tier)
             if self.other_book:
                 raise ValueError("普通历练不需要选择启示")
-        if self.runs is not None and (type(self.runs) is not int or not 1<=self.runs<=MAX_RUNS):
-            raise ValueError("请按体力分配，末行也可选用剩余")
+        if self.runs is not None and (type(self.runs) is not int or self.runs<1):
+            raise ValueError("请选择挑战次数，末行也可选用剩余")
         if self.hotel and self.runs is not None and self.runs%self.unit:
-            raise ValueError("旅馆启示按 60 点体力分配")
+            raise ValueError("旅馆启示每次消耗 60 体力，请选择完整次数")
 
     @property
     def hotel(self):
@@ -75,9 +101,14 @@ class Row:
     def amount(self):
         return None if self.runs is None else self.runs*COST
 
+    @property
+    def challenges(self):
+        """旅馆一次占两个内部单位。与单倍费用换算互逆，双倍可在一局抵两次。"""
+        return None if self.runs is None else self.runs//self.unit
+
     @classmethod
     def from_energy(cls,stage,tier,amount,other_book=""):
-        if amount is not None and (type(amount) is not int or not 0<amount<=energy.MAX_ENERGY or amount%COST):
+        if amount is not None and (type(amount) is not int or amount<=0 or amount%COST):
             raise ValueError("体力须按实际可领取的档位分配")
         return cls(stage,tier,None if amount is None else amount//COST,other_book)
 
@@ -90,8 +121,8 @@ class Row:
         return f"第 {self.tier} 层" if self.hotel else tiers.title(self.tier)
 
     def describe(self):
-        """返回用户确认时可直接核对的三项内容，保留原始难度偏好。"""
-        count="用剩余" if self.amount is None else f"{self.amount} 体力"
+        """确认页显示实际选择的单倍次数和预计消耗。"""
+        count=REMAINDER if self.runs is None else f"{self.challenges} 次 · 预计消耗 {self.amount} 体力"
         return f"{self.display_name} · {self.difficulty} · {count}"
 
 
@@ -122,7 +153,7 @@ class Plan:
     mail:bool=True
     stages:bool=True
     passbook:bool=True
-    # 只在本轮确认中生效。每瓶恢复 60，240 点的最大计划最多需要四瓶。
+    # 只在本轮确认中生效。按需时根据玩家选择的挑战量换算瓶数，不从存档继承。
     stabilizers:int=0
     # 旧草稿和余项不自动增加消费。新建计划由玩家界面默认选中补活跃。
     travel:str="off"
@@ -143,14 +174,19 @@ class Plan:
                 or any(type(row) is not Case for row in self.cases)
                 or len({c.name for c in self.cases})!=len(self.cases) or sum(c.runs for c in self.cases)>3):
             raise ValueError("每个重案只能安排一行，两本合计每周最多 3 次")
-        if type(self.rows) is not tuple or len(self.rows)>MAX_RUNS or any(type(row) is not Row for row in self.rows):
-            raise ValueError("一次最多安排八行有效副本")
+        if type(self.rows) is not tuple or any(type(row) is not Row for row in self.rows):
+            raise ValueError("副本列表格式不正确")
         if any(type(v) is not bool for v in (self.estate,self.mail,self.stages,self.passbook)):
             raise ValueError("免费项目必须是开关")
-        if not all(type(v) is int and 0<=v<=energy.MAX_ENERGY for v in (self.reserve,self.cap)):
-            raise ValueError("保留精力和上限须为 0 至 240 的整数")
-        if self.cases and self.reserve>energy.MAX_ENERGY-60:
-            raise ValueError("周本每次用 60 点，保留精力请设为 180 或以下")
+        if type(self.reserve) is not int or not 0<=self.reserve<=energy.MAX_ENERGY:
+            raise ValueError("保留体力须为 0 至 240 的整数")
+        if type(self.cap) is not int or self.cap<0:
+            raise ValueError("本轮体力预算须为非负整数")
+        single=max((r.unit*COST for r in self.rows),default=0)
+        if self.cases:
+            single=max(single,60)
+        if self.reserve+single>energy.MAX_ENERGY:
+            raise ValueError(f"保留体力后至少要能挑战一次，请将保留值调到 {energy.MAX_ENERGY-single} 或以下")
         if len({row.stage for row in self.rows})!=len(self.rows):
             raise ValueError("同一副本请合并次数，避免重复安排")
         if any(row.runs is None for row in self.rows[:-1]):
@@ -159,14 +195,11 @@ class Plan:
             raise ValueError("只有旅馆任务可以接回同号残局")
         if not self.rows and not self.hotel_energy and self.cap:
             raise ValueError("未选副本时精力上限必须为零")
-        if type(self.stabilizers) is not int or not 0<=self.stabilizers<=4 or not self.rows and self.stabilizers:
-            raise ValueError("稳定剂限 0 至 4 瓶，必须先选副本")
-        # 每一行至少要有一次可执行机会。保留值过大时提示用户，不能悄悄减小保留量。
+        if type(self.stabilizers) is not int or self.stabilizers<0 or not self.rows and self.stabilizers:
+            raise ValueError("请先选副本，用药瓶数须为非负整数")
         required=sum(row.runs or row.unit for row in self.rows)*COST
         if required>self.cap:
-            raise ValueError(f"至少需要 {required} 点体力，请调整分配或本次上限")
-        if required+self.reserve>energy.MAX_ENERGY:
-            raise ValueError("已分配体力和保留体力合计超过 240 点，请调整")
+            raise ValueError(f"所选次数至少需要 {required} 体力，请将自定预算改为自动或提高预算")
 
     @property
     def has_hotel(self):
@@ -186,44 +219,96 @@ class Plan:
         return tuple(k for k in ("estate","mail","stages","passbook") if getattr(self,k))+("daily",)
 
     @property
-    def maximum(self):
-        """满精力时此配置最多可扣的整份金额，稳定剂只补余额，不增加这个上限。"""
-        return COST*sum(row.runs for row in self.allocate(energy.MAX_ENERGY))
+    def full_rows(self):
+        """固定次数完整保留。只有末行「用剩余」随额度取整，不凭空增加可领取次数。"""
+        if not self.rows or self.rows[-1].runs is not None:
+            return self.rows
+        fixed=self.rows[:-1]
+        spent=sum(row.amount for row in fixed)
+        room=min(self.cap-spent,energy.MAX_ENERGY-self.reserve)
+        if self.cap<=energy.MAX_ENERGY:
+            room=min(room,energy.MAX_ENERGY-self.reserve-spent)
+        room=max(0,room)
+        tail=self.rows[-1]
+        runs=room//COST//tail.unit*tail.unit
+        return (*fixed,replace(tail,runs=runs)) if runs else fixed
 
-    def refill_count(self,balance,*,used=0,stock=None):
-        """开面板前只估算缺口。用药前还须传入实际库存，逐瓶核对本轮剩余额度。"""
+    @property
+    def maximum(self):
+        """整轮体力只由已选次数决定，不按一管余额截断。"""
+        return sum(row.amount for row in self.full_rows)
+
+    @property
+    def next_target(self):
+        """长期等待、恢复时钟只等到游戏实际能恢复的余额。"""
+        return min(energy.MAX_ENERGY,self.maximum+self.reserve) if self.rows else 0
+
+    @staticmethod
+    def _prefix(rows,points):
+        """从可支配点数中顺序取完整单倍次数，保留旅馆每次两个记账单位。"""
+        left=max(0,points)//COST
+        result=[]
+        for row in rows:
+            count=min(row.runs,left)
+            count-=count%row.unit
+            if not count:
+                break
+            result.append(row if count==row.runs else replace(row,runs=count))
+            left-=count
+            if count<row.runs:
+                break
+        return tuple(result)
+
+    def allocate(self,balance):
+        """只用这一刻的真实体力，不借尚未服用的药。"""
+        if type(balance) is not int or not 0<=balance<=energy.MAX_ENERGY:
+            raise ValueError("当前体力超出实际范围")
+        return self._prefix(self.full_rows,balance-self.reserve)
+
+    def projection(self,balance,used=0):
+        """估算整轮的有序队列。库存和每次可支付金额在执行时另据实读，不写入余额。"""
+        from modules.dungeon.repeat.refill import GAIN
+        if (type(balance) is not int or not 0<=balance<=energy.MAX_ENERGY or
+                type(used) is not int or not 0<=used<=self.stabilizers):
+            raise ValueError("体力或已用瓶数不符")
+        # 每瓶正好覆盖两次普通或一次旅馆。先算本行现有体力能打的次数，再检查
+        # 下一整瓶能否放下。用完这一瓶会回到相同余数，长计划也只需按行计算。
+        available=self.stabilizers-used
+        rows=[]
+        for row in self.full_rows:
+            cost=row.unit*COST
+            now=max(0,balance-self.reserve)//cost
+            count=min(row.challenges,max(0,balance+available*GAIN-self.reserve)//cost)
+            if count>now:
+                rest=balance-now*cost
+                fill=(self.reserve+cost-rest+GAIN-1)//GAIN
+                if rest+fill*GAIN>energy.MAX_ENERGY:
+                    count=now
+            if not count:
+                break
+            needed=max(0,(count*cost+self.reserve-balance+GAIN-1)//GAIN)
+            available-=needed
+            balance+=needed*GAIN-count*cost
+            rows.append(row if count==row.challenges else replace(row,runs=count*row.unit))
+            if count<row.challenges:
+                break
+        return tuple(rows),self.stabilizers-used-available
+
+    def refill_count(self,balance,*,used=0,stock=None,completed=0,skipped=(),held=0):
+        """本段只补当前队列实际还缺的体力。已领与跳过的份额不再计算第二次。"""
         from modules.dungeon.repeat.refill import GAIN
         if (type(balance) is not int or not 0<=balance<=energy.MAX_ENERGY
                 or type(used) is not int or not 0<=used<=self.stabilizers
                 or stock is not None and (type(stock) is not int or stock<0)):
             raise ValueError("日常稳定剂的精力、库存或已用瓶数异常")
-        available=self.stabilizers-used
-        if stock is not None:
-            available=min(available,stock)
-        missing=max(0,self.maximum+self.reserve-balance)
-        count=min(available,(missing+GAIN-1)//GAIN,(energy.MAX_ENERGY-balance)//GAIN)
-        if not count:
+        room=(energy.MAX_ENERGY-balance)//GAIN
+        available=min(self.stabilizers-used,room,stock if stock is not None else room)
+        if not available:
             return 0
-        now=sum(r.runs for r in self.allocate(balance))
-        later=sum(r.runs for r in self.allocate(balance+count*GAIN))
-        return count if later>now else 0
-
-    def allocate(self,balance):
-        """按本次两帧余额和队列优先级截取可执行前缀。返回的每一行都具有固定次数。"""
-        left=energy.budget(balance,COST,self.reserve,self.cap//COST)
-        result=[]
-        for row in self.rows:
-            if not left:
-                break
-            count=left if row.runs is None else min(row.runs,left)
-            count-=count%row.unit
-            if not count:
-                break
-            result.append(replace(row,runs=count))
-            left-=count
-            if row.runs is not None and count<row.runs:
-                break
-        return tuple(result)
+        rows=self.remaining(completed,skipped=skipped)
+        points=balance-self.reserve-held
+        later=sum(r.amount for r in self._prefix(rows,points+available*GAIN))
+        return (later-points+GAIN-1)//GAIN if later and later>points else 0
 
     def remaining(self,completed,*,skipped=()):
         """按原顺序排除本轮不可直达的 skipped 关名，再扣除真实核账的 completed 份，返回余行。"""
@@ -233,7 +318,7 @@ class Plan:
         if type(skipped) is not tuple or skipped!=tuple(row.stage for row in self.rows if row.stage in skipped):
             raise ValueError("跳过的副本与本次计划不符")
         result=[]
-        for row in self.allocate(energy.MAX_ENERGY):
+        for row in self.full_rows:
             if row.stage in skipped:
                 if result:
                     raise ValueError("前一行尚未核账，不能跳过后面的副本")
@@ -249,18 +334,23 @@ class Plan:
     def required(self,completed):
         """计算剩余队列加保留线需要的总精力。无剩余时不产生等待任务。"""
         missing=sum(row.runs for row in self.remaining(completed))
-        return self.reserve+COST*missing if missing else 0
+        return min(energy.MAX_ENERGY,self.reserve+COST*missing) if missing else 0
 
     def unfinished(self,completed,*,skipped=(),held=0):
         """跳过只冻结本轮真正分配的份额，合入当日余项的保留线，加载余项时不重复叠加。"""
-        limit=sum(r.runs*COST for r in self.allocate(energy.MAX_ENERGY) if r.stage in skipped)
-        if type(held) is not int or held%COST or not len(skipped)*COST<=held<=limit:
+        limit=sum(r.amount for r in self.full_rows if r.stage in skipped)
+        if type(held) is not int or held%COST or not 0<=held<=limit:
             raise ValueError("不可直达关卡的实际保留份额不符")
         fixed={row.stage for row in self.rows if row.runs is not None}
         missing=tuple(row for row in self.remaining(completed,skipped=skipped) if row.stage in fixed)
         if not missing:
             return None
-        return replace(self,rows=missing,reserve=self.reserve+held,cap=sum(row.runs for row in missing)*COST,
+        # 已跳过的份额在本轮始终冻结。若保留后连一次都不能支付，余项沿用原保留线，
+        # 由用户重新确认，不把不可达的等待条件带到下一轮。
+        keep=self.reserve+held
+        if keep+max(r.unit for r in missing)*COST>energy.MAX_ENERGY:
+            keep=self.reserve
+        return replace(self,rows=missing,reserve=keep,cap=sum(row.runs for row in missing)*COST,
                        stabilizers=0,travel="off",cases=(),hotel_weekly=False,hotel_energy=False,
                        hotel_continue=self.hotel_continue and any(row.hotel for row in missing))
 
@@ -272,7 +362,7 @@ class Plan:
     def describe_rows(balance,rows):
         """执行时只展示由本次真实余额冻结的分配，不再按相同余额重算。"""
         cost=sum(row.runs for row in rows)*COST
-        targets=" → ".join(f"{row.stage} {row.amount} 点" for row in rows) or "本轮不进本"
+        targets=" → ".join(f"{row.stage} {row.challenges} 次（{row.amount} 点）" for row in rows) or "本轮不进本"
         return f"{targets}。用 {cost} 点，预计剩 {balance-cost} 点"
 
     def dumps(self):
@@ -293,8 +383,8 @@ class Plan:
                 raise ValueError
             return dict(items)
         try:
-            # 8 行与四个开关使用不到 1 KB，保留 4 KB 给中文字符与有限的格式空白。
-            if type(text) is not str or not 0<len(text)<=4096:
+            # 关卡名称各出现一次，长计划也要能原样读回。
+            if type(text) is not str or not text:
                 raise ValueError
             data=json.loads(text,object_pairs_hook=unique)
             # v1、v2 用内部份数，v3 用体力点。旧计划不增加旅馆或用药权限。
@@ -320,7 +410,7 @@ class Plan:
                 raise ValueError
             rows=data.pop("rows")
             width=4 if version==3 else 3
-            if type(rows) is not list or len(rows)>MAX_RUNS or any(type(r) is not list or len(r)!=width for r in rows):
+            if type(rows) is not list or len(rows)>len(PLAN_STAGES) or any(type(r) is not list or len(r)!=width for r in rows):
                 raise ValueError
             create=Row.from_energy if version==3 else Row
             return cls(tuple(create(*row) for row in rows),travel=travel,cases=cases,**flags,**data)

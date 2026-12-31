@@ -65,7 +65,7 @@ def _queued(binding,template,settings,style,outcome,*,after_manual=False,finish_
         r=outcome.reading
         if (not isinstance(r,ec.Reading) or r.pending or r.stamp>now or ec.day(r.stamp)!=outcome.day
                 or not 0<outcome.target<=ec.MAX_ENERGY
-                or not outcome.remaining_plan.cases and outcome.target!=outcome.remaining_plan.reserve+outcome.remaining_plan.cap
+                or not outcome.remaining_plan.cases and outcome.target!=outcome.remaining_plan.next_target
                 or outcome.remaining_plan.stabilizers or outcome.remaining_plan.travel!="off"):
             raise RuntimeError("缺少可靠的同号体力记录或续跑安排，未进入等待")
         # 本轮有余项且实读已经足够，通常是奖励失效或任务未进入。避免反复关启游戏。
@@ -465,7 +465,7 @@ def _after_case(outcome,entry):
         return replace(outcome,remaining_plan=None,target=0)
     # 周本优先时普通固定行尚未进过历练，没有单独落库。保留原每周目标供唤醒时复核、
     # 抵扣已领次数，只把等待体力改为普通固定份数与保留线的合计。
-    return replace(outcome,target=pending.reserve+pending.cap)
+    return replace(outcome,target=pending.next_target)
 
 
 def manual(waiting,key,settings,stop,log,notify,run,*,plan=None,authorized_day):

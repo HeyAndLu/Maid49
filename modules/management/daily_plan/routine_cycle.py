@@ -280,8 +280,8 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     if type(skipped) is not tuple or skipped and not active.rows:
         raise RuntimeError("本轮跳过的关卡与实际执行范围不符，未安排续跑")
     # 原入口与跳过额度都来自当轮的结构化回执，不能根据日志文字重排续跑或增加消费。
-    if (type(held) is not int or held%dp.COST or bool(skipped)!=bool(held)
-            or not 0<=held<=sum(row.runs*dp.COST for row in active.allocate(ec.MAX_ENERGY) if row.stage in skipped)
+    if (type(held) is not int or held%dp.COST or (held and not skipped)
+            or not 0<=held<=sum(row.amount for row in active.full_rows if row.stage in skipped)
             or type(missed_free) is not tuple or missed_free!=tuple(k for k in active.steps if k in missed_free)):
         raise RuntimeError("跳过项目与原计划不符，未继续安排")
     if (started!=today or achieved is not meter.complete or type(count) is not int
@@ -307,7 +307,11 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
             _verify_saved(remaining,account,continuing=True)
             # 若本轮只有 30 点且跳过已分配的第一份，等下一份也恢复才接续第二项。
             # 当天续跑与手动载入均保留这部分额度，唤醒线不重复计算。
-            target=remaining.reserve+remaining.cap
+            target=remaining.next_target
+    manual=bool(remaining and held and remaining.reserve<plan.reserve+held)
+    if manual:
+        # 整管都已为跳过项保留，余项仍可手动载入，不能自动挪用冻结的体力。
+        remaining,target=None,0
     _guard(stop,today)
     lines=[]
     if plan.cases:
@@ -324,7 +328,9 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
         missed_free=tuple(dict.fromkeys(prior.missed_free+missed_free))
         if coffee_unmet is None:
             coffee_unmet=prior.coffee_unmet
-    if remaining is not None:
+    if manual:
+        lines.append("本轮保留的体力不足以继续自动安排，其余固定次数已保存，可手动载入")
+    elif remaining is not None:
         lines.append(f"剩余安排需要体力达到 {target} 点，继续前须再次核实账号和余额")
     elif achieved:
         lines.append("其余安排已完成，漫游五档已核实" if skipped or missed_free or coffee_unmet else "今日安排已完成，漫游五档已核实")

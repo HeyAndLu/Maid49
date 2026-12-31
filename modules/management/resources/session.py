@@ -236,8 +236,8 @@ class Session:
         return None
 
     def freeze_daily_rows(self,ctx,plan,balance):
-        """在本轮补充结束后冻结实际分配，不为后来恢复的余额追加份数。"""
-        rows=plan.allocate(balance)
+        """一次冻结本轮可安排的队列。预估的药量只用于选行，每一段仍须读真实可用体力。"""
+        rows,_=plan.projection(balance,used=vars(ctx).get("stabilizers_used",0))
         if not rows and not self.allocated:
             return ()
         if (self.plan is not plan or ctx.energy_session is not self or ctx.task_id!="daily_plan"
@@ -354,7 +354,7 @@ class Session:
             todo=previous if row is None else plan.unfinished(completed,skipped=self.skipped,held=self.held)
             before,cost,_=claims[-1]
             # 取末笔真实领前值扣该笔，不能把整局费用从末笔余额再扣一次，也不伪称实读领后余额。
-            measured=Reading(stamp,before-cost,self.reserve,todo.maximum+todo.reserve if todo else 0,
+            measured=Reading(stamp,before-cost,self.reserve,todo.next_target if todo else 0,
                              by_receipt=True,anchor=self._anchor(key,stamp,before-cost,cost,None))
             game,epoch,delivered,seq=ctx.game,ctx.focus_epoch,ctx.delivered,j.seq
 
@@ -429,11 +429,14 @@ class Session:
             incidents.signal(ctx,"receipt")
             raise RuntimeError("游戏日或读数时间有变化，未更改余项")
         skipped=(*self.skipped,stage)
-        held=self.held+assigned.runs*COST
+        # 只保留当前已能支付的份额，未用药不能当作已有体力写入恢复时钟。
+        single=assigned.unit*COST
+        available=max(0,self.last.value-self.reserve)//single*single
+        held=self.held+min(available,assigned.amount)
         previous=self.plan.unfinished(self.completed,skipped=self.skipped,held=self.held)
         todo=self.plan.unfinished(self.completed,skipped=skipped,held=held)
         # 原读数、回执来源、时间和恢复零头均不变。跳过不记作消费，也不刷新实际读数时间。
-        measured=replace(self.last,reserve=self.plan.reserve+held,need=todo.maximum+todo.reserve if todo else 0)
+        measured=replace(self.last,reserve=self.plan.reserve+held,need=todo.next_target if todo else 0)
         ctx.check()
         game,epoch,sent,ledger=ctx.game,ctx.focus_epoch,ctx.delivered,ctx.ledger
         def check_plan():
@@ -654,7 +657,7 @@ class Session:
                 todo=None
                 if active and plan_day==day(stamp):
                     todo=self.plan.unfinished(completed,skipped=self.skipped,held=self.held)
-                required=todo.maximum+todo.reserve if todo else 0
+                required=todo.next_target if todo else 0
                 reserve=self.reserve
                 if received:
                     # 所有原票及回执核对完成后才生成展示值，核账过程始终保留 after=None。

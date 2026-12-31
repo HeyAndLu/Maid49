@@ -29,7 +29,7 @@ def remaining(ctx):
     budget=getattr(ctx,'hotel_budget',None)
     reserve=getattr(ctx,'hotel_reserve',None)
     claims=getattr(ctx,'hotel_claims',None)
-    insist(type(budget) is int and 0<=budget<=240 and type(reserve) is int and reserve>=0
+    insist(type(budget) is int and budget>=0 and budget%60==0 and type(reserve) is int and 0<=reserve<=240
            and isinstance(claims,list),'本次旅馆精力分配或保留值未绑定')
     return budget-sum(cost for _,cost,_ in claims)
 

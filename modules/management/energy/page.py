@@ -280,7 +280,7 @@ class EnergyEditorPage:
         def display(value):
             # 只在本机提示同日余项的预计恢复时间，不能把草稿带回执行器或修改本次实读。
             if value and plan and not value.pending and not value.need and ec.day(value.stamp)==self.local_day:
-                return replace(value,need=plan.maximum+plan.reserve,reserve=value.reserve or plan.reserve)
+                return replace(value,need=plan.next_target,reserve=value.reserve or plan.reserve)
             return value
         reading,original=display(reading),display(original)
         if original and (reading==replace(original,by_receipt=None)

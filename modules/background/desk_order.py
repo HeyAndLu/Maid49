@@ -63,7 +63,7 @@ def _battle(data):
 
 def _rows(data):
     """显式重建逐行的副本需求，保留零行试跑与未选择试跑的区别。"""
-    return tuple(dp.Row(**schema(row,dp.Row)) for row in seq(data,dp.MAX_RUNS))
+    return tuple(dp.Row(**schema(row,dp.Row)) for row in seq(data,len(dp.PLAN_STAGES)))
 
 
 def _plan(data):

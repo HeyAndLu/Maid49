@@ -1029,7 +1029,8 @@ class Assistant(
             # 两类专用按钮只由各自的绘制逻辑解锁，避免先通用解锁又按资源保护锁回。
             if not occupied and item in (self.editor.launch,self.case_preview_button,self.case_run_button):
                 continue
-            state="disabled" if occupied or item in disabled else "readonly" if isinstance(item,ttk.Combobox) else "normal"
+            state="disabled" if occupied or item in disabled else getattr(item,"idle_state",
+                  "readonly" if isinstance(item,ttk.Combobox) else "normal")
             if str(item.cget("state"))!=state:
                 item.configure(state=state)
         self._disabled_controls=disabled

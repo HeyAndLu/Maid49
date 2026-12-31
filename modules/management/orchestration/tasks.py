@@ -139,8 +139,8 @@ class Settings:
         if self.hotel_weekly and self.hotel_mode!="单局" or self.hotel_weekly_claim and not self.hotel_weekly:
             raise ValueError("每周报酬须在本次旅馆任务中选择")
         if (type(self.hotel_budget) is not int or type(self.hotel_reserve) is not int
-                or not 0<=self.hotel_budget<=240 or self.hotel_budget%60
-                or not 0<=self.hotel_reserve<=240 or self.hotel_budget+self.hotel_reserve>240
+                or self.hotel_budget<0 or self.hotel_budget%60
+                or not 0<=self.hotel_reserve<=240
                 or self.hotel_claim_energy!=(self.hotel_budget>0)
                 or not self.hotel_claim_energy and self.hotel_reserve
                 or self.hotel_claim_energy and not self.hotel_mode):
@@ -470,7 +470,7 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
             ctx=HotelController(game,stop,log,writable=True,timeout=timeout)
         elif task_id=="daily_plan" and plan.has_hotel:
             from modules.hotel.hotel_camera import HotelController
-            hotel_rounds=sum(r.runs//2 for r in plan.allocate(energy_clock.MAX_ENERGY) if r.hotel)
+            hotel_rounds=sum(r.challenges for r in plan.full_rows if r.hotel)
             limits["timeout"]+=3600*(hotel_rounds+(16 if plan.hotel_weekly else 0))
             ctx=HotelController(game,stop,log,writable=True,**limits)
         else:

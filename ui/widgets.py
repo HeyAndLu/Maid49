@@ -69,10 +69,12 @@ class PageWidgets:
         row.pack(fill="x", pady=3)
         return row
 
-    def _combo(self, parent, variable, choices, width=12):
-        """创建仅能从清单中选值的组合框，忙碌时统一锁定，禁止滚轮误改难度。"""
-        item = ttk.Combobox(parent, textvariable=variable, values=choices, width=width, state="readonly",
+    def _combo(self, parent, variable, choices, width=12, *, editable=False):
+        """普通选项仅能从列表选择。次数和瓶数可直接输入，任务结束后恢复各自的编辑状态。"""
+        state="normal" if editable else "readonly"
+        item = ttk.Combobox(parent, textvariable=variable, values=choices, width=width, state=state,
                             style="Panel.TCombobox", font=(FONT, -14))
+        item.idle_state=state
         item.bind("<MouseWheel>", lambda _: "break")
         self.controls.append(item)
         return item

@@ -630,10 +630,21 @@ def _row_marker(ctx):
     return (state.get("last_dungeon"),state.get("_sent"),ctx.claim_attempted,state.get("stabilizers_used",0))
 
 
+def _daily_supply(ctx,plan,current):
+    """已在历练页。仅按原行未完成的份额用药，结清后再把真实体力交给下一段。"""
+    from modules.dungeon.repeat import refill
+    used=vars(ctx).get("stabilizers_used",0)
+    if (plan.stabilizers>used and not vars(ctx).get("_daily_stock_closed") and
+            vars(ctx).get("_daily_initial_stock",used+1)>used):
+        current=refill.apply(ctx,plan,current)
+        receipts.require_settled(ctx)
+    return current
+
+
 def mixed(ctx,plan,observed):
-    """从历练页执行 plan，以 observed 冻结总额度，返回实领份数和实读余额，缺少领后读数时余额为 None。"""
+    """按本轮已确认的队列分段挑战。新段只续未完成次数，单段只用实际可支付的余额。"""
     from modules.management.daily_plan import daily_plan
-    from modules.session.navigation import panels
+    from modules.session.navigation import panels,menu_return
     if type(plan) is not daily_plan.Plan:
         raise ValueError("必须先确认本次日常计划")
     ctx.check()
@@ -643,27 +654,17 @@ def mixed(ctx,plan,observed):
         incidents.signal(ctx,"receipt",frame=ctx._frame)
         raise RuntimeError("本轮日常未冻结相同分配或已有实领份数，未重新分配")
     rows=session.allocated if session is not None else plan.allocate(observed)
-    ctx.log(f"本次体力 {observed}/240，保留 {plan.reserve} 点 · "+plan.describe_rows(observed,rows))
+    ctx.log(f"当前体力 {observed}/240，保留 {plan.reserve} 点 · 本轮计划 "+" → ".join(
+            f"{r.stage} {r.challenges} 次" for r in rows))
     if not rows:
         return 0,observed
     if not rows[0].hotel:
         prepare_team(ctx,rows[0].stage)
     current=observed if vars(ctx).get("paid") is True else balance(ctx)
     completed=0
-    # 固定初始余额能支付的次数。若准备期间余额下降，此处一次截短，不能等后续恢复再扩充。
-    left=energy.budget(current,daily_plan.COST,plan.reserve,sum(row.runs for row in rows))
-    # 只遍历首次实际分配的行。若准备期间余额下降，先按相同顺序缩减。
-    # 跳过行的体力留在账号内，不把它转到未获分配的关卡，也不增加后行份数。
     for position,row in enumerate(rows,1):
         ctx.check()
-        count=min(row.runs,left)
-        if not count:
-            break
-        # 首行旅馆可从本次余额所在的历练直接切栏。后续行仍从上一项的实际终点交接。
-        if position==1 and row.hotel:
-            ctx._daily_hotel_training=row
-        elif position>1:
-            from modules.session.navigation import menu_return
+        if position>1:
             if not vars(ctx).get("_daily_at_menu"):
                 menu_return.handoff(ctx)
             ctx._daily_at_menu=True
@@ -674,22 +675,19 @@ def mixed(ctx,plan,observed):
                 ctx._daily_at_menu=False
                 if rows[position-2].hotel:
                     prepare_team(ctx,row.stage)
-        # left 是尚未分配的份数，已发消费只由 quota、completed 和回执单独计算。
-        left-=count
         ctx.party_stage=row.stage
-        reserve=plan.reserve
-        if session is not None:
-            held=sum(item.runs*daily_plan.COST for item in rows if item.stage in session.skipped)
-            reserve+=held
-            if (session is not ctx.energy_session or session.key!=ctx.ledger.owner or session.plan is not plan
-                    or session.allocated!=rows or session.held!=held or session.reserve!=reserve
-                    or session.completed!=completed or row.stage in session.skipped):
-                incidents.signal(ctx,"receipt",frame=ctx._frame)
-                raise RuntimeError("原行、实领份数或跳过保留量不符，未继续挑战")
+        reserve=session.reserve if session else plan.reserve
+        if session is not None and (session is not ctx.energy_session or session.key!=ctx.ledger.owner
+                or session.plan is not plan or session.allocated!=rows or reserve!=plan.reserve+session.held
+                or session.completed!=completed or session._allocated_row()[0] is not row):
+            incidents.signal(ctx,"receipt",frame=ctx._frame)
+            raise RuntimeError("当前副本、账号或实领记录与本轮计划不符")
         if row.hotel:
             from modules.management.daily_plan.daily_runner import run_hotel_row
-            if session is None or count!=row.runs:
+            if session is None:
                 raise RuntimeError("启示行的本次体力安排尚未冻结")
+            if position==1:
+                ctx._daily_hotel_training=row
             ctx.log(f"副本安排 {position}/{len(plan.rows)} · {row.describe()}")
             run_hotel_row(ctx,plan,row)
             current=session.last.value
@@ -697,41 +695,59 @@ def mixed(ctx,plan,observed):
             if session._allocated_row()[0] is row:
                 break
             continue
-        quota=Quota(reserve,count,stage=row.stage)
-        if not quota.remaining(current):
-            break
-        ctx.log(f"副本安排 {position}/{len(plan.rows)} · {row.stage} · 分配 {count*daily_plan.COST} 点体力")
-        before=_row_marker(ctx)
-        try:
-            current=_play(ctx,quota,current,row.tier)
-        except panels.TravelUnavailable:
-            # 仅同名地图双帧确认、已经安全退出且本行未入场，才可排除这一行。临时识别失败原样上抛。
+        left=row.runs
+        tier=row.tier
+        while left:
             ctx.check()
-            if (ctx.task_id!="daily_plan" or not ctx.paid or session is None or session is not ctx.energy_session
-                    or session.plan is not plan
-                    or ctx.phase not in ("material_back","gear_back") or ctx.party_stage!=row.stage
-                    or quota.tier is not None or quota.pending or quota.completed or session.completed!=completed
-                    or vars(ctx).get("_reward_opened") or before!=_row_marker(ctx) or not _row_clear(ctx)):
-                raise
-            # 地图可能退到城市、主菜单或历练。统一回到可读号的历练页，末行也能沿原路径退出收免费项。
-            ctx.ledger.require_clear(tuple(receipts.CHARGES))
-            ctx.phase="training"
-            open_training(ctx)
-            ctx.check()
-            if before!=_row_marker(ctx) or not _row_clear(ctx):
-                raise
-            session.skip_unavailable(ctx,row.stage)
-            ctx.log(f"跳过{row.stage} · 地图未开通快速移动，本行未进本、未扣体力")
+            if session:
+                current=_daily_supply(ctx,plan,current)
+            count=energy.budget(current,daily_plan.COST,reserve,left)
+            if not count:
+                return completed,current
             ctx.phase="repeat"
-            continue
-        ctx.check()
-        if quota.pending or vars(ctx).get("cost_token") is not None:
-            incidents.signal(ctx,"wrong_view")
-            raise RuntimeError("上一笔精力尚未核对，不切换副本")
-        completed+=quota.completed
-        if quota.completed!=count:
-            # 当前行没有全部满足时立即结束，不能把它的额度转送到后面的其他关卡。
-            break
+            quota=Quota(reserve,count,stage=row.stage)
+            quota.remaining(current)
+            ctx.log(f"副本安排 {position}/{len(plan.rows)} · {row.stage} · 剩余 {left} 次，本段 {count} 次")
+            before=_row_marker(ctx)
+            try:
+                current=_play(ctx,quota,current,tier)
+            except panels.TravelUnavailable:
+                # 只允许跳过未开打的整行，已结清前段的原行不能再当作尚未到达。
+                ctx.check()
+                if (ctx.task_id!="daily_plan" or not ctx.paid or session is None or session is not ctx.energy_session
+                        or session.plan is not plan or left!=row.runs
+                        or ctx.phase not in ("material_back","gear_back") or ctx.party_stage!=row.stage
+                        or quota.tier is not None or quota.pending or quota.completed or session.completed!=completed
+                        or vars(ctx).get("_reward_opened") or before!=_row_marker(ctx) or not _row_clear(ctx)):
+                    raise
+                ctx.ledger.require_clear(tuple(receipts.CHARGES))
+                ctx.phase="training"
+                open_training(ctx)
+                ctx.check()
+                if before!=_row_marker(ctx) or not _row_clear(ctx):
+                    raise
+                session.skip_unavailable(ctx,row.stage)
+                ctx.log(f"跳过{row.stage} · 地图未开通快速移动，本行未进本、未扣体力")
+                ctx.phase="repeat"
+                break
+            ctx.check()
+            completed+=quota.completed
+            if (quota.pending or vars(ctx).get("cost_token") is not None
+                    or session and session.completed!=completed):
+                incidents.signal(ctx,"receipt")
+                raise RuntimeError("上一笔体力尚未核对，不切换副本")
+            if quota.completed!=count:
+                return completed,current
+            left-=count
+            if left:
+                # 只在本行还有未领次数时重新读历练。下一段沿用首局实选阶数。
+                if session is None or session._allocated_row()!=(row,left*daily_plan.COST):
+                    incidents.signal(ctx,"receipt")
+                    raise RuntimeError("当前行余量与原单不一致")
+                tier=quota.tier
+                current=_list_balance(ctx)
+                if current is None:
+                    return completed,None
     return completed,current
 
 

@@ -19,12 +19,6 @@ from modules.control import safety
 
 # 费用与免费项目分栏显示。首页从未授权任何资源的状态起步。
 FREE={"estate":"房产收益与协助","mail":"领取邮件","stages":"阶段计划","passbook":"侦探行令"}
-def allocations(step):
-    return tuple(map(str,range(step,dp.energy.MAX_ENERGY+1,step)))+("用剩余",)
-
-
-AMOUNTS=allocations(dp.COST)
-HOTEL_AMOUNTS=allocations(dp.HOTEL_COST)
 # 进度点只接受任务线程报告的四个实际阶段，未收到回执不会自行转为完成。
 PHASES=("核对计划和体力","执行挑战安排","领取免费项目","核实五档足迹")
 _SHORT_PHASES=("核对","挑战","领取","足迹")
@@ -33,7 +27,7 @@ _PAGE_NOTES={
     "background":("单独断开会保留游戏","主页 × 保留任务，分身内 F9 仅急停。退出查看器、明确退出助手或系统确认关机或重启时，会请求注销本次分身。"),
     "weekly":("本机记录","仅显示当前账号的进度。刷新记录不会读取游戏。"),
     "coffee":("营业方式","左侧关卡只用于日常营业。峰值营业和五杯速刷各自单独启动。"),
-    "hotel":("加入今日计划","在「体力分配」中选两本启示，或勾选「旅馆每周报酬」补周分。"),
+    "hotel":("加入今日计划","在「挑战安排」中选两本启示，或勾选「旅馆每周报酬」补周分。"),
     "games":("独立牌局","按选项决定胜局奖励。"),
     "safety":("本机设置","修改后请保存。问题反馈由你选择是否导出。"),
 }
@@ -82,9 +76,10 @@ class Editor(EnergyEditorPage):
         self.profile=tk.StringVar(root,ec.AUTO)
         self.target=tk.StringVar(root,dp.PLAN_OPTIONS[0])
         self.tier=tk.StringVar(root,tiers.title(0))
-        self.count=tk.StringVar(root,AMOUNTS[0])
+        self.count=tk.StringVar(root,dp.CHALLENGE_CHOICES[dp.COST][0])
         self.other_book=tk.StringVar(root,"")
         self._picker_target=None
+        self._challenge_cost=dp.COST
         self.hotel_weekly=tk.BooleanVar(root,False)
         self.hotel_energy=tk.BooleanVar(root,False)
         self.hotel_continue=tk.BooleanVar(root,False)
@@ -92,7 +87,7 @@ class Editor(EnergyEditorPage):
         self.auto_refill=tk.BooleanVar(root,False)
         self.bottle_limit=tk.StringVar(root,"按需")
         self.reserve=tk.StringVar(root,"30")
-        self.cap=tk.StringVar(root,"240")
+        self.cap=tk.StringVar(root,"自动")
         self.example=tk.StringVar(root,"180")
         # 道具预算只属于当前这次启动，切换账号、加载计划和执行后均恢复为零。
         self.stabilizers=tk.StringVar(root,"0")
@@ -109,7 +104,7 @@ class Editor(EnergyEditorPage):
             var.trace_add("write",self._queue_preview)
         self.stabilizers.trace_add("write",self._medicine_state)
         self.target.trace_add("write",self.target_hint)
-        self.count.trace_add("write",self.target_hint)
+        self.count.trace_add("write",self._show_challenge_cost)
         self.profile.trace_add("write",self.change_profile)
         # 两处周本开关共用一个变量，选中后即使没有普通本也要显示保留量及开战线。
         for var in (owner.prioritize,*owner.case_counts.values()):
@@ -179,17 +174,18 @@ class Editor(EnergyEditorPage):
         self.usage.pack(fill="x")
         self.eta=fit_wrap(label(self.overview,"",9,DIM,wraplength=365))
         self.eta.pack(fill="x")
-        card=ui._card(page,"体力分配 · 副本与旅馆启示")
+        card=ui._card(page,"挑战安排 · 副本与旅馆启示")
         self.card=card
-        # 窄窗把体力和加入按钮移到次行，为主题及书名留出空间。
+        # 后三项一起折行，缩小窗口时仍把消耗紧邻次数显示。
         picker=self.picker=ui._row(card)
         picker.columnconfigure(0,weight=1)
         self.target_control=ui._combo(picker,self.target,dp.PLAN_OPTIONS,18)
         self.target_control.configure(height=15)
         self.tier_control=ui._combo(picker,self.tier,tiers.CHOICES,10)
-        self.count_control=ui._combo(picker,self.count,AMOUNTS,7)
+        self.count_control=ui._combo(picker,self.count,dp.CHALLENGE_CHOICES[dp.COST],7,editable=True)
         self.add_button=ui._btn(picker," 加入计划",self.add,style="Soft",symbol="add")
-        self.count_label=label(picker,"分配体力",9,DIM,True)
+        self.count_label=label(picker,"挑战次数",9,DIM,True)
+        self.count_estimate=label(picker,"",9,TEAL,True,width=16)
         self.picker_narrow=None
         self._fit_picker()
         picker.bind("<Configure>",self._fit_picker)
@@ -206,12 +202,13 @@ class Editor(EnergyEditorPage):
         self.empty=empty=tk.Frame(box,bg=theme.QUIET,padx=12,pady=10)
         self.empty_title=label(empty," 尚未添加目标",10,INK,True,image=theme.icon(empty,"battle",theme.SLATE,18),compound="left")
         self.empty_title.pack(side="left")
-        self.empty_note=label(empty,"先选副本或启示，再分配体力",9,DIM)
+        self.empty_note=label(empty,"选择目标，输入次数后加入计划",9,DIM)
         self.empty_note.pack(side="right")
-        self.table=ttk.Treeview(box,columns=("order","name","tier","runs"),show="headings",
+        self.table=ttk.Treeview(box,columns=("order","name","tier","runs","energy"),show="headings",
                                 height=2,selectmode="browse",style="Daily.Treeview")
-        for key,name,width,flex in (("order","顺序",40,False),("name","副本或旅馆启示",120,True),
-                                    ("tier","难度 / 层级",86,False),("runs","体力",56,False)):
+        for key,name,width,flex in (("order","顺序",40,False),("name","副本或旅馆启示",108,True),
+                                    ("tier","难度 / 层级",84,False),("runs","挑战次数",72,False),
+                                    ("energy","预计体力",79,False)):
             self.table.heading(key,text=name,anchor="w" if flex else "center")
             self.table.column(key,anchor="w" if flex else "center",width=width,minwidth=width,stretch=flex)
         self.table.tag_configure("even",background=SOFT)
@@ -244,7 +241,7 @@ class Editor(EnergyEditorPage):
         reserved.grid(row=0,column=0,sticky="w")
         ordinary=self.ordinary_fields=tk.Frame(fields,bg=PAPER)
         self.adjusting_budget=False
-        for holder,title,var in ((reserved,"保留体力",self.reserve),(ordinary,"分配上限",self.cap)):
+        for holder,title,var in ((reserved,"保留体力",self.reserve),(ordinary,"本轮预算",self.cap)):
             label(holder,title,9,DIM,True).pack(side="left",padx=(0,4))
             editor=tk.Entry(holder,textvariable=var,width=5,justify="center",font=(FONT,-14),bg=SOFT,fg=INK,
                             relief="flat",highlightcolor=TEAL,highlightbackground="#cbd6e6",highlightthickness=1)
@@ -256,8 +253,8 @@ class Editor(EnergyEditorPage):
         self.use_refill.configure(command=self._change_medicine)
         self.use_refill.pack(side="left")
         self.refill_detail=tk.Frame(self.refill_line,bg=PAPER)
-        self.refill_box=ui._combo(self.refill_detail,self.bottle_limit,("按需","1","2","3","4"),6)
-        self.refill_box.bind("<<ComboboxSelected>>",self._change_medicine,add="+")
+        self.refill_box=ui._combo(self.refill_detail,self.bottle_limit,("按需","1","2","3","4","5","10"),6,editable=True)
+        self.bottle_limit.trace_add("write",self._change_medicine)
         self.refill_box.pack(side="left")
         self.refill_note=label(self.refill_detail,"",9,DIM)
         self.refill_note.pack(side="left",padx=(7,0))
@@ -421,20 +418,22 @@ class Editor(EnergyEditorPage):
 
     def _fit_picker(self,event=None):
         """依据实际宽度折行，控件只重新布局，不重建变量或触发任何收费选择。"""
-        # 右侧难度、体力和操作占约 380 像素，长书名及下拉箭头再预留 230 像素。
-        narrow=bool(event and event.width<610)
+        # 右侧为难度、次数、预计消耗和加入按钮，给副本及启示名称留出可读空间。
+        narrow=bool(event and event.width<675)
         if narrow==self.picker_narrow:
             return
         self.picker_narrow=narrow
         self.picker.columnconfigure(0,weight=0 if narrow else 1)
-        self.picker.columnconfigure(1,weight=1 if narrow else 0)
-        self.target_control.grid(row=0,column=0,columnspan=2 if narrow else 1,sticky="ew")
-        self.tier_control.grid(row=0,column=2 if narrow else 1,columnspan=2 if narrow else 1,sticky="e",padx=(7,0))
-        self.count_label.grid(row=1 if narrow else 0,column=0 if narrow else 2,
-                              sticky="w",padx=(0 if narrow else 10,5),pady=(6 if narrow else 0,0))
-        self.count_control.grid(row=1 if narrow else 0,column=1 if narrow else 3,sticky="w",pady=(6 if narrow else 0,0))
-        self.add_button.grid(row=1 if narrow else 0,column=2 if narrow else 4,
-                             columnspan=2 if narrow else 1,sticky="e",padx=(8,0),pady=(6 if narrow else 0,0))
+        self.picker.columnconfigure(2,weight=1 if narrow else 0)
+        self.target_control.grid(row=0,column=0,columnspan=3 if narrow else 1,sticky="ew")
+        self.tier_control.grid(row=0,column=3 if narrow else 1,columnspan=3 if narrow else 1,sticky="e",padx=(7,0))
+        row=1 if narrow else 0
+        pad=(6 if narrow else 0,0)
+        self.count_label.grid(row=row,column=0 if narrow else 2,sticky="w",padx=(0 if narrow else 9,4),pady=pad)
+        self.count_control.grid(row=row,column=1 if narrow else 3,sticky="w",pady=pad)
+        self.count_estimate.grid(row=row,column=2 if narrow else 4,sticky="w",padx=(7,0),pady=pad)
+        self.add_button.grid(row=row,column=3 if narrow else 5,columnspan=3 if narrow else 1,
+                             sticky="e",padx=(6,0),pady=pad)
 
 
     def _rail(self):
@@ -512,7 +511,7 @@ class Editor(EnergyEditorPage):
         live=ui.busy or ui.desk.executor is not None and ui.desk.worker is not None
         if ui.current_page=="today" and not self.rows:
             set_text(self.empty_title," 本页为下次计划" if live else " 尚未添加目标")
-            set_text(self.empty_note,"本轮进度见右侧" if live else "先选副本或启示，再分配体力")
+            set_text(self.empty_note,"本轮进度见右侧" if live else "先选副本或启示，再选挑战次数")
         if not live:
             return False
         # 只收起待发按钮与本地预计顺序。停止、查看分身、计时和运行记录保持在原来的位置。
@@ -710,22 +709,24 @@ class Editor(EnergyEditorPage):
         """只在没有运行、待处理任务或额外工具占用时允许编辑和发起计划。"""
         return not (self.owner.busy or self.owner.pending or self.owner.closing or self.owner.desk.occupied)
 
-    def _change_medicine(self,event=None):
-        """开关只对将要确认的一轮生效。按需也逐瓶核实，满体力以上不补。"""
-        limit=self.bottle_limit.get()
-        self.stabilizers.set(("4" if limit=="按需" else limit) if self.auto_refill.get() else "0")
+    def _change_medicine(self,*_):
+        """按需随本次挑战量计算。输入途中允许空值，确认时统一校验。"""
+        choice=self.bottle_limit.get().strip() if self.auto_refill.get() else "0"
+        if choice!=self.stabilizers.get():
+            self.stabilizers.set(choice)
 
     def _medicine_state(self,*_):
         enabled=self.stabilizers.get()!="0"
         if enabled!=self.auto_refill.get():
             self.auto_refill.set(enabled)
         if enabled:
-            set_text(self.refill_note,f"最多 {self.stabilizers.get()} 瓶，不购买" if self.bottle_limit.get()=="按需" else "瓶以内，不购买")
+            set_text(self.refill_note,"只用库存" if self.stabilizers.get()=="按需" else "瓶以内，不购买")
             if not self.refill_detail.winfo_manager():
                 self.refill_detail.pack(side="left",padx=(10,0))
         else:
             self.refill_detail.pack_forget()
-            self.bottle_limit.set("按需")
+            if self.bottle_limit.get()!="按需":
+                self.bottle_limit.set("按需")
 
     def _hotel_options(self):
         """周分和领取权限独立。没勾补分时隐藏这一项，单独安排启示仍在队列中运行。"""
@@ -779,7 +780,7 @@ class Editor(EnergyEditorPage):
         self._hotel_options()
 
     def target_hint(self,*_):
-        """只在项目改变时刷新同主题书目。切换体力值不重新排版。"""
+        """换项目才重排选项。次数改变只刷新本行的本地估算。"""
         target=self.target.get()
         if target not in dp.PLAN_OPTIONS:
             return
@@ -795,24 +796,25 @@ class Editor(EnergyEditorPage):
                 if not self.book_line.winfo_manager():
                     self.book_line.pack(fill="x",before=self.hint,pady=(4,1))
                 levels=tuple(f"第 {n} 层" for n in dp.hotel_levels(family))
-                amounts=HOTEL_AMOUNTS
             else:
                 self.book_line.pack_forget()
                 self.other_book.set("")
                 levels=tiers.CHOICES
-                amounts=AMOUNTS
             self.tier_control.configure(values=levels)
             if self.tier.get() not in levels:
                 self.tier.set(levels[0])
-            self.count_control.configure(values=amounts)
-            if self.count.get() not in amounts:
-                self.count.set(amounts[0])
-        text="  /  ".join(gear.DROPS.get(name,()))
-        step=dp.HOTEL_COST if pair else dp.COST
-        suffix=f"按 {step} 点分配体力"+("，两本启示须来自同一主题" if pair else "，优先领双倍。旅馆启示在列表下方")
-        if self.count.get()=="用剩余":
-            suffix+= "。「用剩余」放在最后一行"
-        set_text(self.hint,(text+"   ·   " if text else "")+suffix)
+            self._challenge_cost=dp.HOTEL_COST if pair else dp.COST
+            choices=dp.CHALLENGE_CHOICES[self._challenge_cost]
+            self.count_control.configure(values=choices)
+            text="  /  ".join(gear.DROPS.get(name,()))
+            note=f"次数可直接输入，单倍 {self._challenge_cost} 体力，双倍计 2 次。"
+            note+="再选一本同主题启示" if pair else "旅馆启示在列表下方"
+            set_text(self.hint,(text+"   ·   " if text else "")+note)
+        self._show_challenge_cost()
+
+    def _show_challenge_cost(self,*_):
+        """只刷新次数旁的文字，不重复查找副本和书目。"""
+        set_text(self.count_estimate,dp.challenge_estimate(self.count.get(),self._challenge_cost))
 
     @staticmethod
     def number(var,title):
@@ -835,8 +837,34 @@ class Editor(EnergyEditorPage):
             if source or cases or spend:
                 raise
             reserve=0
-        cap=self.number(self.cap,"本次上限") if source or spend else 0
-        bottles=self.number(self.stabilizers,"稳定剂") if source else 0
+        # 固定次数直接决定总额。「用剩余」或周分额外领取才需要另选总预算。
+        fixed=sum((r.runs or r.unit)*dp.COST for r in source)
+        dynamic=spend or bool(source and source[-1].runs is None)
+        cap=fixed
+        if dynamic:
+            word=self.cap.get().strip()
+            if word in ("","自动"):
+                cap=max(ec.MAX_ENERGY,fixed)
+                if source and source[-1].runs is None and fixed+reserve>ec.MAX_ENERGY:
+                    cap=fixed-source[-1].unit*dp.COST+ec.MAX_ENERGY-reserve
+            elif word.isdecimal():
+                cap=int(word)
+            else:
+                raise ValueError("本轮预算请填自动或非负整数")
+        bottles=0
+        if source and self.auto_refill.get():
+            limit=self.bottle_limit.get().strip()
+            if limit=="按需":
+                from modules.dungeon.repeat.refill import GAIN
+                target=fixed+reserve
+                if source[-1].runs is None:
+                    # 用剩余沿用原来的一管口径，不为了填满尾行额外用药。
+                    target=max(target-source[-1].unit*dp.COST,min(cap,ec.MAX_ENERGY))
+                bottles=(target+GAIN-1)//GAIN
+            elif limit.isdecimal() and int(limit)>0:
+                bottles=int(limit)
+            else:
+                raise ValueError("用药请选择按需或填写正整数瓶数")
         mode="drain" if self.drain.get() else "boost" if self.boost.get() else "off"
         return dp.Plan(source,reserve,cap,stabilizers=bottles,travel=mode,cases=cases,
                        hotel_weekly=weekly,hotel_energy=spend,
@@ -844,12 +872,12 @@ class Editor(EnergyEditorPage):
                        **{k:v.get() for k,v in self.picks.items()})
 
     def row(self):
-        """读取三个仅可从选项中选择的字段，精确映射游戏关卡和阶数。"""
+        """按选定的副本和阶数，将填写的单倍挑战次数折算成体力。"""
         target=dp.PLAN_STAGES[dp.PLAN_OPTIONS.index(self.target.get())]
         pair=dp.HOTEL_TARGETS.get(target)
         tier=(int(self.tier.get().split()[1]) if pair else tiers.CHOICES.index(self.tier.get()))
-        amount=self.count.get()
-        return dp.Row.from_energy(target,tier,None if amount=="用剩余" else int(amount),
+        cost=dp.HOTEL_COST if pair else dp.COST
+        return dp.Row.from_energy(target,tier,dp.challenge_energy(self.count.get(),cost),
                                   self.other_book.get() if pair else "")
 
     def alert(self,text=""):
@@ -894,7 +922,8 @@ class Editor(EnergyEditorPage):
         for i,row in enumerate(current):
             if i<len(before) and before[i]==row:
                 continue
-            values=(i+1,row.display_name,row.difficulty,row.amount or "用剩余")
+            values=(i+1,row.display_name,row.difficulty,row.challenges or dp.REMAINDER,
+                    f"{row.amount} 点" if row.amount is not None else "按余量")
             if i<len(before):
                 self.table.item(str(i),values=values)
             else:
@@ -937,7 +966,7 @@ class Editor(EnergyEditorPage):
         except ValueError:
             return
         for variable,value in ((self.target,dp.PLAN_OPTIONS[dp.PLAN_STAGES.index(row.stage)]),
-                               (self.tier,row.difficulty),(self.count,str(row.amount or "用剩余")),
+                               (self.tier,row.difficulty),(self.count,str(row.challenges or dp.REMAINDER)),
                                (self.other_book,row.other_book)):
             if variable.get()!=value:
                 variable.set(value)
@@ -969,7 +998,7 @@ class Editor(EnergyEditorPage):
             if action!="remove":
                 self.snapshot(rows)
         except ValueError as exc:
-            # 第一行就要用满 240 点时，直接露出额度栏，让用户自行调整默认保留值。
+            # 首行未加入时也显示相关设置，方便原位修改。
             if action=="add" and not self.rows:
                 self.adjusting_budget=True
                 self.update()
@@ -1011,7 +1040,7 @@ class Editor(EnergyEditorPage):
             ui.root.after_cancel(token)
         # 初始保留 30 点，旧空计划也可能保留 0 点。两种常用空态都不必露出普通本设置。
         weekly=self.owner.prioritize.get()
-        ordinary=bool(self.rows or self.adjusting_budget or self.cap.get()!="240" or self.hotel_energy.get())
+        ordinary=bool(self.rows or self.adjusting_budget or self.hotel_energy.get())
         if ordinary or weekly or self.reserve.get() not in ("0","30"):
             if not self.budget.winfo_manager():
                 self.budget.pack(fill="x")
@@ -1019,7 +1048,7 @@ class Editor(EnergyEditorPage):
             self.budget.pack_forget()
         if bool(self.rows)!=bool(self.refill_line.winfo_manager()):
             self._fit_budget()
-        if ordinary:
+        if self.hotel_energy.get() or self.rows and self.rows[-1].runs is None:
             if not self.ordinary_fields.winfo_manager():
                 self.ordinary_fields.grid(row=0,column=1,sticky="w")
         elif self.ordinary_fields.winfo_manager():
@@ -1040,10 +1069,10 @@ class Editor(EnergyEditorPage):
             elif value is None:
                 text=f"暂无可用的体力记录。运行时按游戏内实际体力分配，最多 {plan.spend_limit} 点。"
             else:
-                # 沿用 Plan.describe 的一次分配。预估不足只改提示，不把旧记录当作本轮执行结果。
-                count=plan.refill_count(value)
-                balance=value+60*count
-                rows=plan.allocate(balance)
+                # 只展示按现有记录和本轮授权估计的总量，不把药品折算写进真实余额。
+                from modules.dungeon.repeat.refill import GAIN
+                rows,count=plan.projection(value)
+                balance=value+GAIN*count
                 text=f"按记录预估 · 体力 {value} 点"
                 if count:
                     text+=f" · 预计用药 {count} 瓶"
@@ -1066,7 +1095,8 @@ class Editor(EnergyEditorPage):
         try:
             self.rows=list(plan.rows)
             self.reserve.set(str(plan.reserve))
-            self.cap.set(str(plan.cap if plan.rows or plan.hotel_energy else 240))
+            dynamic=plan.hotel_energy or bool(plan.rows and plan.rows[-1].runs is None)
+            self.cap.set(str(plan.cap) if dynamic and plan.cap!=ec.MAX_ENERGY else "自动")
             self.stabilizers.set("0")
             self.hotel_weekly.set(plan.hotel_weekly)
             self.hotel_energy.set(plan.hotel_energy)
@@ -1282,7 +1312,7 @@ class Editor(EnergyEditorPage):
         if plan and key==self.live_key:
             # 当日普通固定余项的自动续跑线与 routine_cycle.run 一致。保留体力不计入本次消耗。
             cost=plan.maximum
-            set_text(self.remaining_text,f"剩余分配 {cost} 点 · {cost+plan.reserve} 点续跑")
+            set_text(self.remaining_text,f"剩余分配 {cost} 点 · {plan.next_target} 点续跑")
             if not self.remaining_box.winfo_manager():
                 self.remaining_box.pack(fill="x",pady=3)
         elif self.remaining_box.winfo_manager():
@@ -1389,7 +1419,7 @@ class Editor(EnergyEditorPage):
             lines.append(f"保留 {plan.reserve} 点体力，周本每次至少要有 {plan.reserve+ec.CASE_COST} 点才开战。")
         if plan.rows:
             lines.extend(row.describe() for row in plan.rows)
-            lines.append(f"{self._row_group(plan.rows)}合计最多用 {plan.maximum} 点，保留 {plan.reserve} 点体力。")
+            lines.append(f"{self._row_group(plan.rows)}合计最多用 {plan.maximum} 点，保留 {plan.reserve} 点体力。双倍计 2 次。")
             if plan.stabilizers:
                 lines.append(f"仅本次最多用 {plan.stabilizers} 瓶体力药，不购买。")
         if plan.hotel_weekly:

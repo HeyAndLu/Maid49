@@ -33,9 +33,9 @@ SOURCES={path.relative_to(SRC).with_suffix("").as_posix().replace("/",".").remov
                                                 for p in (SRC/root).rglob("*.py")))}
 PACKAGES={m for m,p in SOURCES.items() if p.name=="__init__.py"}
 EXE=rt.DEST/"49号女仆.exe"
-# 构建时由固定画板生成，不读取角色美术。
-ICON="assets/maid49.ico"
-ICON_SHA="e6aeb4a1511904f1c9ac62805398ecc0170154b468244d55e844f6e558926795"
+# 主界面、启动器和分身共用同一份阿芙头像。独立构建从同版发行附件取得原件。
+ICON="assets/afu-1004.ico"
+ICON_SHA="e4e5f38138a5ddaba1e8054e6cf9abc516d81918b1485c7316c20a7e4f11232c"
 # 分身只引入以下固定源码，不能把本地核查、框架样例或额外命令行程序带入候选。
 DESK_SOURCE=("Afu.cs","Channel.cs","Login.cs","Program.cs","Surface.cs","Version.cs","Viewer.cs","Windows.cs","app.manifest")
 DESK_EXE="桌面分身.exe"
@@ -175,33 +175,6 @@ def model_bytes():
     return rt.local_material(V6_FILE,21_234_383,V6_SHA)
 
 
-def release_icon():
-    """按 256 单位画板生成各档 Windows 图标。字形由折线和圆弧组成，不依赖字体或外部素材。"""
-    if rt.PRIOR_ICON is not None:
-        return rt.PRIOR_ICON
-    from PIL import Image, ImageDraw
-    # 整数倍绘制，最后一次缩放完成抗锯齿。底色、蝴蝶结与界面配色一致。
-    art=Image.new("RGBA",(1024,1024))
-    pen=ImageDraw.Draw(art)
-    def points(*xy):
-        return tuple(4*v for v in xy)
-    pen.rounded_rectangle(points(4,4,251,251),radius=216,fill="#291C29")
-    pen.rounded_rectangle(points(13,13,242,242),radius=176,outline="#E5B982",width=14)
-    ivory="#FFF2D9"
-    pen.polygon(points(80,36,124,49,124,61,80,73),fill="#DF5268")
-    pen.polygon(points(176,36,132,49,132,61,176,73),fill="#DF5268")
-    pen.ellipse(points(116,43,140,67),fill="#FFD292")
-    pen.polygon(points(75,87,100,87,62,151,87,151,87,128,109,128,109,151,
-                       122,151,122,171,109,171,109,197,87,197,87,171,37,171,37,153),fill=ivory)
-    pen.rectangle(points(194,126,216,149),fill=ivory)
-    pen.arc(points(112,100,216,198),0,90,fill=ivory,width=88)
-    pen.ellipse(points(131,85,216,166),outline=ivory,width=86)
-    out=BytesIO()
-    art.save(out,format="ICO",bitmap_format="bmp",
-             sizes=[(side,side) for side in (16,20,24,32,40,48,64,96,128,256)])
-    return out.getvalue()
-
-
 def package_sources():
     """编译无源码模块，打包声明和使用说明，不封装程序源码。"""
     import importlib.util
@@ -212,9 +185,9 @@ def package_sources():
         yield "程序/"+name+"c",bytes(_code_to_hash_pyc(code,importlib.util.source_hash(data),checked=False))
     for paper in PAPERS:
         yield "程序/"+paper,rt.secure_bytes(SRC/paper,SRC)
-    raw=release_icon()
+    raw=rt.secure_bytes(SRC/ICON,SRC)
     if digest(raw)!=ICON_SHA:
-        raise ValueError("生成的 49 图标与公开摘要不符，请核对 Pillow 版本")
+        raise ValueError("阿芙图标与原件摘要不符，请核对同版发行附件")
     yield "程序/"+ICON,raw
     # v6 读字与核号共用这一份权重。试读目录里的其他检测器、模型、照片及结果都不进入交付。
     secondary=V6_NAME
@@ -249,11 +222,10 @@ def native_inputs():
     folder=SRC/"modules"/"background"/"native"
     if {p.name for p in folder.iterdir()}!=set(DESK_SOURCE):
         raise ValueError("原生源码清单有变化")
-    paths=("Launcher.cs","modules/management/orchestration/version_info.py",
+    paths=("Launcher.cs",ICON,"modules/management/orchestration/version_info.py",
            "build_tools/package_portable.py","build_tools/portable_runtime.py","build_tools/build_checks.py",
            *("modules/background/native/"+item for item in DESK_SOURCE))
     manifest={p:digest(rt.secure_bytes(SRC/p,SRC)) for p in paths}
-    manifest[ICON]=digest(release_icon())
     manifest[V6_NAME]=digest(model_bytes())
     if rt.PRIOR_PIL is not None:
         manifest["pillow_bundle_sha256"]=rt.PUBLIC_ZIP_SHA

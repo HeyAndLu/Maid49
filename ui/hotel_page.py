@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from modules.hotel.hotel_book_index import FIRST, POOLS
+from modules.management.daily_plan import daily_plan as dp
 from modules.management.orchestration import tasks
 from ui.desk_theme import DIM, GREEN, INK, ROSE
 from ui.widgets import label, set_text
@@ -28,7 +29,7 @@ class HotelPage:
         self.hotel_resume=tk.BooleanVar(self.root,False)
         self.hotel_collect=tk.BooleanVar(self.root,True)
         self.hotel_spend=tk.BooleanVar(self.root,False)
-        self.hotel_amount=tk.StringVar(self.root,"用剩余")
+        self.hotel_count=tk.StringVar(self.root,dp.REMAINDER)
         card=self._card(page,"旅馆任务")
         row=self._row(card)
         self.hotel_tabs={}
@@ -67,15 +68,17 @@ class HotelPage:
         for toggle in (self.hotel_reward,self.hotel_paid,self.hotel_continue):
             toggle.configure(command=self._hotel_change)
         self.hotel_limit=tk.Frame(card,bg=card["bg"])
-        label(self.hotel_limit,"分配体力",10,INK,True).pack(side="left",padx=(0,8))
-        self.hotel_cap=self._combo(self.hotel_limit,self.hotel_amount,("60","120","180","240","用剩余"),10)
+        label(self.hotel_limit,"挑战次数",10,INK,True).pack(side="left",padx=(0,8))
+        self.hotel_cap=self._combo(self.hotel_limit,self.hotel_count,dp.CHALLENGE_CHOICES[dp.HOTEL_COST],7,editable=True)
         self.hotel_cap.pack(side="left")
-        label(self.hotel_limit,"仅用现有体力",9,DIM).pack(side="left",padx=(9,0))
+        self.hotel_estimate=label(self.hotel_limit,"",9,GREEN,True)
+        self.hotel_estimate.pack(side="left",padx=(9,0))
         self.hotel_footer=self._row(card)
         self.hotel_launch=self._btn(self.hotel_footer,"开始",self._begin_hotel,style="Primary",symbol="hotel")
         self.hotel_launch.pack(side="left",pady=(6,3))
+        self.hotel_count.trace_add("write",lambda *_:self._hotel_change())
         controls=(self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap)
-        for box in controls:
+        for box in controls[:-1]:
             box.bind("<<ComboboxSelected>>",self._hotel_change,add="+")
         self._hotel_managed=frozenset((*self.hotel_tabs.values(),*controls,self.hotel_reward,
                                        self.hotel_paid,self.hotel_continue,self.hotel_launch))
@@ -103,7 +106,7 @@ class HotelPage:
         self.hotel_resume.set(False)
         self.hotel_collect.set(self.hotel_mode.get()==WEEKLY)
         self.hotel_spend.set(False)
-        self.hotel_amount.set("用剩余")
+        self.hotel_count.set(dp.REMAINDER)
 
     def _hotel_change(self,event=None):
         self._hotel_paint(self._hotel_busy())
@@ -156,7 +159,7 @@ class HotelPage:
         # 同一份分数从上次账号切换到本次核实后，来源标签也要更新。
         live=bool(rec and editor.live_key)
         state=(mode,theme,tier,first,second,collect,spend,self.hotel_resume.get(),
-               self.hotel_amount.get() if spend else None,occupied,self.offline,rec,live,self._hotel_running)
+               self.hotel_count.get() if spend else None,occupied,self.offline,rec,live,self._hotel_running)
         if state==self._hotel_rendered:
             return
         if not low:
@@ -191,12 +194,15 @@ class HotelPage:
             for item in (self.hotel_continue,self.hotel_paid):
                 item.configure(state="disabled" if occupied else "normal")
             for box in (self.hotel_choice,self.hotel_tier,*self.hotel_book_boxes,self.hotel_cap):
-                box.configure(state="disabled" if occupied else "readonly")
+                box.configure(state="disabled" if occupied else box.idle_state)
         self._hotel_controls=controls
         details={WEEKLY:"补足本周 3000 分，已满就不再挑战。",
-                 FARM:"自选主题和层级。开启自动领取后，按分配的体力连续刷取。",
+                 FARM:"次数可直接输入。双倍计 2 次，需用体力药时请在今日计划安排。",
                  PUSH:"从已开放的关卡开始，按游戏内的解锁进度逐层推进。"}
         set_text(self.hotel_text,details[mode])
+        if spend:
+            estimate=dp.challenge_estimate(self.hotel_count.get(),dp.HOTEL_COST)
+            set_text(self.hotel_estimate,estimate+" · 仅用现有体力")
         info=""
         color=ROSE
         if occupied:
@@ -253,13 +259,13 @@ class HotelPage:
             elif spend:
                 raise ValueError("请取消自动领取，或选择可自选启示的层级。")
         books="|".join(titles) if any(titles) else ""
-        cap=self.hotel_amount.get() if spend else "0"
+        amount=dp.challenge_energy(self.hotel_count.get(),dp.HOTEL_COST) if spend else 0
         return tasks.Settings(profile=tasks.energy_clock.AUTO,focus_game=self.focus_game.get(),
                               auto_monthly=False,hotel_mode=PUSH if mode==PUSH else "单局",
                               hotel_theme=theme,hotel_level=level,hotel_books=books,
                               hotel_continue=self.hotel_resume.get(),hotel_weekly=weekly,
                               hotel_weekly_claim=weekly and collect,
-                              hotel_claim_energy=spend,hotel_budget=240 if cap=="用剩余" else int(cap))
+                              hotel_claim_energy=spend,hotel_budget=dp.energy.MAX_ENERGY if amount is None else amount)
 
     def _begin_hotel(self):
         if self.current_page!="hotel" or self.offline or self._hotel_busy() or not self.input_ready():
@@ -280,7 +286,9 @@ class HotelPage:
         if target:
             lines.append(target+(" · "+settings.hotel_books.replace("|","、") if settings.hotel_books else ""))
         if settings.hotel_claim_energy:
-            lines.append(f"花现有体力领取启示，最多 {settings.hotel_budget} 点。不补充体力。")
+            count=self.hotel_count.get().strip()
+            shown=dp.REMAINDER if count==dp.REMAINDER else count+" 次"
+            lines.append(f"启示领取 · {shown}，最多消耗 {settings.hotel_budget} 体力。双倍计 2 次，不补充体力。")
         else:
             lines.append("不消耗体力。")
         lines.append("优先继续本账号的对局，无法接手时结束旧局并重开。" if settings.hotel_continue else

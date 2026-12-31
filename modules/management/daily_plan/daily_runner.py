@@ -108,9 +108,25 @@ def run_hotel_row(ctx,plan,row):
         current,left=session._allocated_row()
         if current is not row:
             return
-        budget=min(left,session.last.value-session.reserve)
-        budget=budget//60*60
+        # 首行已在历练页。之后只有体力不足且有本次用药许可才从菜单再进历练。
+        training=vars(ctx).get("_daily_hotel_training") is row
+        balance=session.last.value
+        if (not training and balance-session.reserve<60 and
+                plan.stabilizers>vars(ctx).get("stabilizers_used",0) and
+                not vars(ctx).get("_daily_stock_closed") and
+                vars(ctx).get("_daily_initial_stock",plan.stabilizers)>vars(ctx).get("stabilizers_used",0)):
+            balance=repeat._list_balance(ctx)
+            if balance is None:
+                return
+            ctx._daily_at_menu=False
+            ctx._daily_hotel_training=row
+            training=True
+        if training:
+            balance=repeat._daily_supply(ctx,plan,balance)
+            ctx.phase="hotel"
+        budget=min(left,balance-session.reserve)//60*60
         if budget<60:
+            vars(ctx).pop("_daily_hotel_training",None)
             return
         _,spent=_hotel_visit(ctx,plan,row,budget,session.reserve,
                              resume=plan.hotel_continue and session.completed==first)
@@ -118,7 +134,7 @@ def run_hotel_row(ctx,plan,row):
             if session.completed==first:
                 session.skip_unavailable(ctx,row.stage)
             return
-        if not spent or ctx.hotel_energy_short:
+        if not spent:
             return
 
 
@@ -211,14 +227,6 @@ def run(ctx,plan):
     count,after=0,before
     publish("phase",2)
     receipts.require_settled(ctx)
-    if plan.stabilizers and plan.refill_count(before,used=vars(ctx).get("stabilizers_used",0)):
-        # 旅馆按登记队伍和房间内的战斗提示处理，不为用药额外退出历练往返普通本设置。
-        from modules.dungeon.repeat import refill
-        if not plan.rows[0].hotel:
-            repeat.prepare_team(ctx,plan.rows[0].stage)
-        ctx.check()
-        before=after=refill.apply(ctx,plan,before)
-        receipts.require_settled(ctx)
     assigned=ctx.energy_session.freeze_daily_rows(ctx,plan,before)
     if assigned:
         ctx.phase="hotel" if assigned[0].hotel else "repeat"
@@ -251,14 +259,15 @@ def run(ctx,plan):
         # 仅账本已排除的原关算跳过，不借用已领取份数。
         run_history.mark_skipped(ctx)
         result.append("目标未开放或不可直达，本轮跳过"+"、".join(skipped)+"，未扣这些副本的体力")
-    held=sum(row.runs*COST for row in assigned if row.stage in skipped)
-    if session is None or session.held!=held or session.reserve!=plan.reserve+held or count!=session.completed:
+    held=session.held
+    if (held>sum(row.amount for row in assigned if row.stage in skipped)
+            or session.reserve!=plan.reserve+held or count!=session.completed):
         incidents.signal(ctx,"receipt",frame=ctx._frame)
         raise RuntimeError("实领份数或跳过保留量与本轮分配不符，未转入后续安排")
     missing=plan.unfinished(count,skipped=skipped,held=held)
     if missing and energy_clock.day(int(time.time()))==started:
         run_history.mark_remaining(ctx)
-        detail="、".join(f"{row.stage} {row.amount} 点" for row in missing.rows)
+        detail="、".join(f"{row.stage} {row.challenges} 次（{row.amount} 点）" for row in missing.rows)
         result.append(f"等待恢复 · 尚余 {detail}，续跑前请重新确认")
     return _free(ctx,plan,started,result,publish,held=held)
 

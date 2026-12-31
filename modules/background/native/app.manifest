@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.8.0.8" processorArchitecture="amd64" name="LocalDesk.Native" type="win32"/>
+  <assemblyIdentity version="0.8.0.9" processorArchitecture="amd64" name="LocalDesk.Native" type="win32"/>
   <!-- 只继承阿芙已经取得的权限，控制器不会再次自行提升。 -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>

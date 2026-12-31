@@ -496,12 +496,20 @@ def read_clock(ctx,value):
     return actual,None
 
 
-def _daily_allowed(plan,before,used,count):
+def _progress(session):
+    """同一份余额报价只能用于本行、本次已结数量与原保留量。"""
+    return session.completed,session.skipped,session.held,session._allocated_row()
+
+
+def _daily_allowed(plan,before,used,count,progress):
     """本次可用库存须足以多领至少一份，且不能动用保留量或让体力溢出。"""
     if (type(used) is not int or type(count) is not int or not 0<=used<plan.stabilizers
             or not 0<count<=MAX_KEEP or type(before) is not int or not 0<=before<=energy.MAX_ENERGY):
         return False
-    possible=plan.refill_count(before,used=used,stock=count)
+    completed,skipped,held,(row,left)=progress
+    if row is None or not left:
+        return False
+    possible=plan.refill_count(before,used=used,stock=count,completed=completed,skipped=skipped,held=held)
     # refill_count 已按本次实读与瓶数比较补充前后的可执行分配，不重复构造同一队列。
     return 0<possible<=min(count,plan.stabilizers-used,(energy.MAX_ENERGY-before)//GAIN)
 
@@ -539,11 +547,11 @@ def permitted(ctx,frame):
                 and row[3]==quote.count)
     # 日常沿用本次明确选择的瓶数，绝不从连刷的保留量推断手动授权。
     quote=vars(ctx).get("_daily_stock")
-    if ctx.task_id!="daily_plan" or session.plan is None or session.completed or not quote:
+    if ctx.task_id!="daily_plan" or session.plan is None or not quote:
         return False
-    plan,original,expected,count=quote
-    return (session.plan is plan and original is ticket and used==expected
-            and row[3]==count and _daily_allowed(plan,ticket.before,used,count))
+    plan,original,expected,count,progress=quote
+    return (session.plan is plan and original is ticket and used==expected and _progress(session)==progress
+            and row[3]==count and _daily_allowed(plan,ticket.before,used,count,progress))
 
 
 @dataclass
@@ -1022,31 +1030,38 @@ def apply_repeat(ctx,quota,stock_plan,balance,completed):
 
 
 def apply(ctx,plan,balance):
-    """根据日常计划缺口逐瓶补充，返回本次实读余额。没有库存或未选紫瓶时取消，按现有余额分配。"""
-    if (ctx.task_id!="daily_plan" or not ctx.paid or ctx.energy_session.plan is not plan
-            or not ctx.energy_session.key or ctx.energy_session.key!=ctx.ledger.owner):
+    """在历练页按剩余任务逐瓶补充。跨段继承实收瓶数和库存，不会为已完成的行继续用药。"""
+    from modules.management.resources import receipts
+    session=ctx.energy_session
+    if (ctx.task_id!="daily_plan" or not ctx.paid or session.plan is not plan
+            or not session.key or session.key!=ctx.ledger.owner or not session.allocated):
         incidents.signal(ctx,"wrong_view")
         raise RuntimeError("当前日常未授权补充精力")
-    # 记录在本次运行的控制器上，即使免费导航重入也不会重置已用瓶数。
+    receipts.require_settled(ctx)
     used=vars(ctx).get("stabilizers_used",0)
-    initial=None
-    while used<plan.stabilizers and plan.refill_count(balance,used=used):
+    progress=_progress(session)
+    initial=vars(ctx).get("_daily_initial_stock")
+    while not vars(ctx).get("_daily_stock_closed") and plan.refill_count(
+            balance,used=used,completed=session.completed,skipped=session.skipped,held=session.held,
+            stock=None if initial is None else initial-used):
         ctx.check()
         opening,current,budget=_preview(ctx,balance)
         if initial is None and current:
-            initial=current[1]+used
+            initial=ctx._daily_initial_stock=current[1]+used
         def eligible(value,available):
-            return (ctx.task_id=="daily_plan" and ctx.energy_session.plan is plan and not ctx.energy_session.completed
-                    and used==vars(ctx).get("stabilizers_used",0) and available==initial-used
-                    and _daily_allowed(plan,value,used,available))
+            return (ctx.task_id=="daily_plan" and ctx.energy_session is session and session.plan is plan
+                    and _progress(session)==progress and used==vars(ctx).get("stabilizers_used",0)
+                    and available==initial-used and _daily_allowed(plan,value,used,available,progress))
         def bind(ticket,available):
-            return plan,ticket,used,available
+            return plan,ticket,used,available,progress
         result=_use_one(ctx,opening,current,budget,eligible,bind) if current and eligible(*current) else None
         if result is None:
             balance=_cancel_preview(ctx,opening)
-            ctx.log("稳定剂库存或额度不足以安全增加可领份数，已取消，按现有精力分配")
+            if not current or current[1]!=initial-used or not current[1]:
+                ctx._daily_stock_closed=True
+            ctx.log("这次不需要或无法补充，按现有体力继续")
             break
         before,balance=result
         used=ctx.stabilizers_used
-        ctx.log(f"精力补充完成，已用 {used}/{plan.stabilizers} 瓶稳定剂，{before} → {balance}/240")
+        ctx.log(f"本次已用体力药 {used}/{plan.stabilizers} 瓶，{before} → {balance}/240")
     return balance

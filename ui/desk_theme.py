@@ -22,14 +22,14 @@ _SCALE = 4
 
 
 def original_avatar(root,*,on_error=None):
-    """仅用公开构建生成的 49 图标，直接运行源码时可只显示文字。"""
-    path=Path(__file__).resolve().parent.parent/"assets"/"maid49.ico"
+    """窗口图标和侧栏头像共用阿芙原件，源码未放入图标时保留文字。"""
+    path=Path(__file__).resolve().parent.parent/"assets"/"afu-1004.ico"
     try:
         if path.is_symlink() or not path.is_file():
             return None
         with path.open("rb") as stream:
-            raw=stream.read(406134+1)
-        if hashlib.sha256(raw).hexdigest()!="e6aeb4a1511904f1c9ac62805398ecc0170154b468244d55e844f6e558926795":
+            raw=stream.read(254045+1)
+        if hashlib.sha256(raw).hexdigest()!="e4e5f38138a5ddaba1e8054e6cf9abc516d81918b1485c7316c20a7e4f11232c":
             return None
         # 取原图标内嵌的 48×48 层，不裁切、重绘或缩放其余尺寸。
         with Image.open(BytesIO(raw)) as icon:

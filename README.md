@@ -4,21 +4,21 @@
 
 **《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
 
-[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.8/Maid49-v0.8.0-beta.8-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.8)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
+[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/Maid49-v0.8.0-beta.9-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.9)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
 
 </div>
 
 本来只想让阿芙帮我收个房租。后来她学会了排日程、算体力，甚至坐上了红藤秘弈的牌桌。
 
-**v0.8.0-beta.8 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
+**v0.8.0-beta.9 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
 
-**本版新增希尔伯特旅馆。** 可以在今日计划里勾选每周报酬，也可以指定主题、层级和两本启示。只想补到 3000 分时，请关闭「补周分时花体力领取启示」，并检查体力分配表。
+**今日计划可以直接输入挑战次数。** 普通副本每次 30 体力，旅馆启示每次 60 体力，双倍领取计 2 次。要连续刷多管体力，加入目标后勾选「自动使用体力药」，选择「按需」或填写最多用几瓶。默认不用药。
 
-第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.8/Maid49-v0.8.0-beta.8-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
+第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/Maid49-v0.8.0-beta.9-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
 
-[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.8/SHA256SUMS.txt)
+[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/SHA256SUMS.txt)
 
-**测试范围**　开发期间已在 Windows 10 上分段实测日常、咖啡工坊、红藤秘弈、旅馆和桌面分身。新加入的战斗恢复与旅馆连续选卡修复尚未完成整局回测。Windows 11、其他分辨率和各类队伍未全面验证。首次使用建议在场观察。
+**测试范围**　开发期间在 Windows 10 上分段实测过日常、咖啡工坊、红藤秘弈、旅馆和桌面分身。本版连续补药、此前的战斗恢复与旅馆连续选卡修复尚未完成整局回测。首次使用建议在场观察。
 
 > [!WARNING]
 > 本项目由玩家制作，与游戏官方无隶属关系。[游戏服务协议](https://silverpalace.leyuansu.com/zh-cn/terms-of-service)对第三方工具的使用有限制，自动操作可能带来账号处罚风险。请自行阅读协议后决定是否使用。
@@ -39,7 +39,7 @@
 
 | 想做的事 | 左侧入口 | 运行前先看 |
 | --- | --- | --- |
-| 收租、收邮件、安排副本 | 今日计划 | 核对免费领取、体力分配、用药上限和空闲行程 |
+| 收租、收邮件、安排副本 | 今日计划 | 核对免费领取、挑战次数、预计体力、用药选择和空闲行程 |
 | 看恢复时间及本周进度 | 体力与周常 | 空闲时依据已保存的读数计时 |
 | 刷材料、手法和行装 | 历练与战斗 | 先核对关卡、等阶和准备领取的份数 |
 | 重复刷一个副本 | 连续刷本 | 用药设置是至少留几瓶，填 0 可能用完库存。今日计划填的是本次最多用几瓶 |
@@ -79,7 +79,7 @@
 
 ## 源码与构建
 
-[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.8)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.8/Maid49-v0.8.0-beta.8-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.8/SHA256SUMS.txt)
+[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.9)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/Maid49-v0.8.0-beta.9-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/SHA256SUMS.txt)
 
 正式入口为 `main.py` 和 `app.py`，功能代码在 `modules/`，界面在 `ui/`，桌面分身控制器在 `modules/background/native/`。旅馆的事件、启示识别索引和选择策略随源码提供。[索引来源与范围](notices/来源.md#旅馆资料与源码范围)说明了游戏资料和项目代码的区别。
 
@@ -91,7 +91,9 @@
 
 后台功能需要完整便携包和同版[原生分身控制器](modules/background/native/)。构建需要 .NET Framework 4.8、系统 x64 C# 编译器及符合依赖清单的独立基础解释器。
 
-将 `$modelFile` 设为核实过的 PP-OCRv6 small 文件绝对路径。已安装 Pillow 12.3.0 时将 `$pillowBundle` 设为 `$null`。如使用其他版本，可将它设为原版 Beta 7 公开 Windows x64 便携 ZIP 的绝对路径。构建器核对整个 ZIP 后只读取其中的 Pillow 12.3.0、附带许可和几何图标。
+从本版发行页下载 [afu-1004.ico](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.9/afu-1004.ico)，放在源码根目录的 `assets/afu-1004.ico`。它与同版便携包 `程序/assets/afu-1004.ico` 完全一致。构建时会核对原件摘要。
+
+将 `$modelFile` 设为核实过的 PP-OCRv6 small 文件绝对路径。已安装 Pillow 12.3.0 时将 `$pillowBundle` 设为 `$null`。如使用其他版本，可将它设为原版 Beta 7 公开 Windows x64 便携 ZIP 的绝对路径。构建器核对整个 ZIP 后只读取其中的 Pillow 12.3.0 及附带许可。
 
 ```powershell
 $buildDir = (Get-Location).Path

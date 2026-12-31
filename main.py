@@ -1,6 +1,13 @@
 """49号女仆入口。命令行不开放精力领取，竞秘定额行程与免费日常须分别显式指定。"""
 import sys
+import os
 from pathlib import Path
+
+# 与 Launcher.cs 一致。手动失败已提示本人，投递失败交主端提示。两者都保留非零状态。
+EXIT_DESK_NOTICE=79
+# 只决定启动失败的提示去向。不能据此接单，后续必须经启动器、桌面与本次管道各自验证。
+_AUTOMATIC_DESK=bool(len(sys.argv)==1 and os.environ.get("MAID49_LAUNCHER_PID")
+                     and os.environ.get("MAID49_DESK_DELIVERY"))
 
 # 支持从快捷方式以隔离模式启动，只显式添加脚本自身目录。
 sys.dont_write_bytecode = True
@@ -14,16 +21,17 @@ def main():
     import argparse
     import threading
     # OpenCV 在导入桌面模块时就会载入。先说明系统组件缺项，避免玩家只看到通用退出码。
-    from devtools import runtime_check
-    if not runtime_check.ready():
-        return runtime_check.EXIT_MISSING
-    import desktop
-    import tasks
-    from engine import shop_budget
-    from devtools import safety
+    from modules.management.orchestration import runtime_check
+    if not runtime_check.ready(notify=not _AUTOMATIC_DESK):
+        return EXIT_DESK_NOTICE if _AUTOMATIC_DESK else runtime_check.EXIT_MISSING
+    from modules.control import desktop
+    from modules.management.orchestration import tasks
+    from modules.control import safety
 
     parser = argparse.ArgumentParser(description="49号女仆 · 白银之城",allow_abbrev=False)
+    from modules import registry
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--module", choices=tuple(registry.PAGES), help="只打开对应功能页，不启动任务")
     mode.add_argument("--list", action="store_true", help="显示任务名称与起始界面")
     mode.add_argument("--status", action="store_true", help="只读检查游戏窗口")
     mode.add_argument("--diagnostics",action="store_true",help="仅输出脱敏诊断统计，不连接游戏")
@@ -40,7 +48,7 @@ def main():
     parser.add_argument("--footprints",action="store_true",help="仅配合漫游和 --claim-free，追加领取左侧亮灯的免费足迹档位")
     activity=parser.add_mutually_exclusive_group()
     activity.add_argument("--resume",action="store_true",help="只接手局内进度，禁止发起新局")
-    activity.add_argument("--start-activity",action="store_true",help="导航并开始一局。咖啡可能涉及行程，助手不确认补充或领取")
+    activity.add_argument("--start-activity",action="store_true",help="导航并开局。咖啡按本次指定的单局价格或推关上限领取奖励，随后核对到账，行程不足不补充")
     # 单局明确标价，推关明确整趟上限。两者互斥且不允许混入免费任务或预览。
     coffee=parser.add_mutually_exclusive_group()
     coffee.add_argument("--coffee-cost",type=int,metavar="行程",help="单次开局，须与画面核实的报价相同")
@@ -49,7 +57,7 @@ def main():
     parser.add_argument("--chapter",type=int,choices=range(1,len(tasks.vine.vine_ui.CHAPTERS)),help="红藤大厅的角色编号，省略时沿用当前")
     parser.add_argument("--room",choices=tasks.vine.ROOM_CHOICES,help="当前角色的最高已解锁、自动推关或包厢 I 至 VIII")
     parser.add_argument("--tutorial-clues",action="store_true",help="仅红藤首局教学，允许使用最多 22 则当局临时线索")
-    parser.add_argument("--build",action="store_true",help=f"红藤普通局每屏最多两件，买入与自动换货合计最多 {shop_budget.CAP} 则本局临时线索")
+    parser.add_argument("--build",action="store_true",help="红藤普通局新开、续局和接手均可用本局线索选购、刷新货架，也可核价出售旧知情者再换入新卡")
     parser.add_argument("--build-for",choices=tasks.direction.OPTIONS,help="配合 --build 选构筑方向，默认自动择优")
     parser.add_argument("--itinerary",type=int,choices=tuple(tasks.receipts.VINE_TOPICS),
                         help="只限 vine 或 vine_reward。仅在胜局报价与所选空闲行程完全相同时领取一次")
@@ -71,10 +79,13 @@ def main():
     parser.add_argument("--recover",action="store_true",help="仅断线 80 尝试回城一次，核实同一自动账号才续跑免费日常。发起领取后禁用。闪退或更新请手动处理")
     parser.add_argument("--no-seek",action="store_true",help="单场结束不自动走向奖励点")
     flags = parser.parse_args()
-    options=execution_settings(flags,parser,tasks)
+    if flags.module is not None and sys.argv[1:] not in (
+            ["--module",flags.module], ["--module="+flags.module]):
+        parser.error("--module 只打开一个功能页，不能同时传入操作参数")
     try:
+        options=execution_settings(flags,parser,tasks)
         # 原生入口只会启动图形界面。先确认父进程，命令行直启没有此绑定标记。
-        from devtools import session_guard
+        from modules.control import session_guard
         session_guard.bind_launcher()
         if flags.list:
             for key, task in (tasks.AVAILABLE_TASKS|tasks.CHECKS).items():
@@ -87,11 +98,14 @@ def main():
                 print("本次按顺序执行  "+" → ".join(selected.get(k,tasks.task(k).name) for k in plan))
             if tasks.monthly.enabled(flags.run,options,plan):
                 print(tasks.monthly.NOTICE)
-            print(tasks.execute(flags.run,threading.Event(),print,settings=options,plan=plan,recover=flags.recover))
+            result=tasks.execute(flags.run,threading.Event(),print,settings=options,plan=plan,recover=flags.recover)
+            print(result)
+            if registry.coffee_unmet(flags.run,result) or registry.vine_lost(flags.run,result):
+                return tasks.EXIT_FAILED
         elif flags.diagnostics:
             print(safety.local_report(),end="")
         elif flags.history:
-            from devtools import run_history
+            from modules.management.orchestration import run_history
             for item in run_history.history():
                 print(item)
             for item in tasks.recovery.history():
@@ -103,17 +117,29 @@ def main():
                 print("权限不匹配或无法核实，仅可识别")
         else:
             from app import Assistant, tk
-            from devtools import desk_link
+            from modules.background import desk_link, desk_lease
+            # 交接前父进程可能已经结束。迟到投递仍须无界面退出，不转成手动打开。
+            delivery=_AUTOMATIC_DESK
             # 先核实真实桌面。外部会话若没有本包主端许可，不能回落到可输入的普通模式。
             try:
+                if flags.module:
+                    if not desk_lease.is_console():
+                        raise RuntimeError("请在主桌面打开功能页。分身内请使用原窗口。")
+                    if os.environ.get("MAID49_DESK_ACTION") or os.environ.get("MAID49_DESK_DELIVERY"):
+                        raise RuntimeError("功能入口不能带有桌面分身操作")
                 action=desk_link.activation()
                 if action is None:
                     return tasks.EXIT_OK
                 existing=desk_link.attach()
             except RuntimeError as exc:
+                if delivery:
+                    # 已撤销的迟到投递不能以隐藏弹窗占住子端互斥。主端已有握手回执，保留本机诊断。
+                    desk_lease.startup_error(exc)
+                    return EXIT_DESK_NOTICE
                 import ctypes
-                ctypes.windll.user32.MessageBoxW(None,str(exc),"49号女仆 · 桌面分身",48)
-                return tasks.EXIT_OK
+                already=isinstance(exc,desk_link.AlreadyRunning)
+                ctypes.windll.user32.MessageBoxW(None,str(exc),"49号女仆 · 桌面分身",64 if already else 48)
+                return tasks.EXIT_OK if already else EXIT_DESK_NOTICE
             try:
                 window = tk.Tk()
                 # 组装主题和导航后再显示窗口，避免启动时逐层展示未完成的控件。
@@ -123,6 +149,8 @@ def main():
                 if session_guard.desk is None:
                     # 主界面重开只接回已核对的查看器。子端保留原进程、原任务和本地看护。
                     assistant.desk.viewer=existing
+                    if flags.module:
+                        registry.open_page(assistant,flags.module)
                     window.deiconify()
                 assistant.desk.ready(action)
                 window.mainloop()
@@ -133,6 +161,12 @@ def main():
         # 看护或松键异常优先于 F9 和外层的普通停止。只显示白名单原因及固定警告。
         warning=desktop.release_warning(exc)
         if warning:
+            if not getattr(exc,"_maid_scene_token",None):
+                if not registry.report_error(exc,lambda _line:None):
+                    warning+="本机异常记录未能核实。"
+            if _AUTOMATIC_DESK:
+                # 自动投递没有可接手弹窗的本地用户。分身释放标记由底层保留，主端按非零状态处理。
+                return EXIT_DESK_NOTICE
             if sys.stderr is None:
                 import ctypes
                 ctypes.windll.user32.MessageBoxW(None,warning,"49号女仆 · 请检查键鼠",16)
@@ -142,16 +176,29 @@ def main():
         if isinstance(exc,desktop.Stopped):
             print(safety.error_text(exc))
             return tasks.EXIT_STOPPED
-        if sys.stderr is None or not isinstance(exc,(RuntimeError,OSError,ValueError)):
+        # 无控制台时也先交公共层。业务已有原图时不用另一个无图上下文替代。
+        if not getattr(exc,"_maid_scene_token",None):
+            notes=[]
+            if not registry.report_error(exc,notes.append):
+                notes.append("本机异常记录未能核实。")
+            if sys.stderr is not None:
+                for note in notes:
+                    print(note,file=sys.stderr)
+        if sys.stderr is None:
             raise
-        print(safety.error_text(exc),file=sys.stderr)
+        if not isinstance(exc,(RuntimeError,OSError,ValueError)):
+            # 未知故障同样给出运行失败。不得把已发任务说成启动失败或重复执行。
+            print("本次执行出现异常，请核对原任务记录，未自动重试。",file=sys.stderr)
+            return tasks.EXIT_FAILED
+        print(registry.task_error(exc),file=sys.stderr)
         return tasks.EXIT_FAILED
     return tasks.EXIT_OK
 
 
 def execution_settings(flags,parser,tasks):
     """根据选定的任务构造单次配置。与任务无关的选项直接报错，不允许静默丢弃用户设置。"""
-    from devtools import profiles
+    from modules.combat import profiles
+    from modules.control import safety
     if ((flags.run=="vine_reward" and flags.itinerary is None) or
             flags.itinerary is not None and (flags.run not in ("vine","vine_reward") or flags.recover or flags.tutorial_clues)):
         parser.error("只有普通竞秘或单独领奖可加 --itinerary，需关闭教学及自动恢复")
@@ -221,7 +268,10 @@ def execution_settings(flags,parser,tasks):
     if flags.run in tasks.monthly.STARTS and not flags.skip_monthly and not flags.resume and not flags.tutorial_clues:
         try:
             auto_monthly=tasks.monthly.preference()
-        except (OSError,ValueError):
+        except (OSError,ValueError) as error:
+            from modules import registry
+            if not registry.report_error(error,lambda line:print(line,file=sys.stderr)):
+                print("月卡偏好异常记录未能核实。",file=sys.stderr)
             print("月卡偏好无法核实，本次不代领。",file=sys.stderr)
     try:
         names,roles=(tuple("" if n=="-" else n for n in group) if group else profiles.BLANK
@@ -230,11 +280,12 @@ def execution_settings(flags,parser,tasks):
         team=flags.mode=="team" or flags.party or flags.roles or flags.threshold is not None
         battle=profiles.Battle(style=profiles.TEAM if fighting and team else profiles.FAST,
                                threshold=flags.threshold or 35,names=names,roles=roles)
-        # 与窗口入口相同，仅在实际任务里按自动账号同步。执行器按具体子任务过滤无相关读数的队列。
+        # 命令行沿用已保存的账号方式，不增加临时关闭 UID 的参数。
         records=tasks.needs_profile(flags.run,flags.recover)
-        return tasks.Settings(battle=battle,tier=0 if flags.tier is None else flags.tier,
+        profile=tasks.energy_clock.mode(safety.load())
+        settings=tasks.Settings(battle=battle,tier=0 if flags.tier is None else flags.tier,
                               auto_monthly=auto_monthly,
-                              profile=tasks.energy_clock.AUTO if records else "",
+                              profile=profile if records or profile==tasks.energy_clock.SINGLE else "",
                               case_stage=case or "",
                               gear_stage=tasks.gear.NAMES[0] if flags.gear is None else flags.gear,
                               material_stage=flags.material or tasks.panels.BOOK,
@@ -243,6 +294,11 @@ def execution_settings(flags,parser,tasks):
                               approach=not flags.no_seek,focus_game=flags.focus_game,footprints=flags.footprints,
                               build_deck=flags.build,build_direction=flags.build_for or tasks.direction.AUTO,
                               vine_focus=flags.vine_focus,coffee_cost=flags.coffee_cost,coffee_budget=flags.coffee_budget)
+        # 免费预览等入口同样先核原页左下角。原地接手不因核号新增回菜单步骤。
+        if not settings.profile and not tasks.catalog.needs_scene(flags.run,settings):
+            from dataclasses import replace
+            return replace(settings,profile=profile)
+        return settings
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -251,6 +307,16 @@ if __name__ == "__main__":
     try:
         code = main()
     except Exception as exc:
+        # 导入失败或界面创建失败也不能把被撤销的自动入口悬在子桌面。主端按握手失败处理。
+        if _AUTOMATIC_DESK:
+            # 身份握手前没有可用界面。先交本机公共诊断，缺依赖时仍保留原来的静默退出码。
+            if not getattr(exc,"_maid_scene_token",None):
+                try:
+                    from modules.background import desk_lease
+                    desk_lease.startup_error(exc)
+                except Exception:
+                    sys.exit(EXIT_DESK_NOTICE)
+            sys.exit(EXIT_DESK_NOTICE)
         # 无控制台入口也必须显示可操作的错误，避免双击后看似没有反应。
         # 控制台与无控制台都不泄漏启动异常中的用户名、目录或其他外部文本。
         message="启动失败，请核对使用说明和完整运行目录。"
@@ -259,5 +325,5 @@ if __name__ == "__main__":
         else:
             import ctypes
             ctypes.windll.user32.MessageBoxW(None,message,"49号女仆",16)
-        code = 1
+        code = EXIT_DESK_NOTICE if sys.stderr is None else 1
     sys.exit(code)

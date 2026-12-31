@@ -13,10 +13,13 @@ from modules.management.resources import receipts
 from modules.recovery import menu_recovery
 
 
-# 实机 1920×1080 左上角。只取“当前可领取”文字中心，不碰投资、指派或左侧的里程碑。
+# 实机 1920×1080 左上收益条。可领和满仓共用按钮，冷却说明更长，三者都以实测文字为准。
 TITLE=(90,28,243,102)
-CLAIM=vision.Label("当前可领取",367,114)
 INCOME_AREA=(315,95,431,133)
+AVAILABLE="当前可领取"
+FULL="已达上限"
+# 左边的楼形图标有时与文字合框。残缺的“上限”只在同条金底和右上红点都在时使用。
+INCOME_TEXT=re.compile(r"[Mm个↑]?(当前可领取|[已己巳]?达上限|上限)")
 # 右上圆钮和报告底部按钮的基准中心。实测蓝钮、红点或分别校准的文字与底色才决定落点。
 ASSIST=vision.Label("协助完成",1839,164)
 SLOT_AREA=(1817,194,1861,222)
@@ -47,7 +50,8 @@ class Income:
         label=" · 协助状态待补读" if self.assist is None else " · 协助可领取" if self.assist else ""
         if self.occupied:
             label+=" · "+slot_label(self.occupied)
-        return "地产普通收益 · "+("当前可领取" if self.ready else "冷却中")+label
+        state=self.claim_label.text if self.claim_label else "冷却中" if self.ready is False else "待补读"
+        return "地产普通收益 · "+state+label
 
 
 class EstateChoice(RuntimeError):
@@ -67,20 +71,24 @@ def _without_notes(page,frame=None):
     # 两处页眉和任务栏位置共同作证。里程碑仍须完整原文，不再按点击按钮的分数复筛。
     milestone=title and locate.one(page,frame,("里程碑",),(62,244,176,292))
     if title or page.exact(("里程碑",),(62,244,176,292)) or page.exact(("可获得奖励",),(69,420,194,469)):
-        # 交易字样在场景过渡时仍可见。过滤后 read 还会强制核对三个页眉，缺一项都不能进行操作。
+        # 转场中说明可能先出现。是否能操作仍由 returnable 根据双标题和遮挡判断。
         def static(t):
-            """仅接受已知地标全名，不能用地标前缀排除其他交易或购买确认。"""
-            # 左侧里程碑是任务描述，地点、人员和行序随解锁改变，不按具体名称写白名单。
-            return ((milestone and t.bounds and position.inside(t.x,t.y,(75,292,384,409))
-                     and 0<t.y-milestone.y<170 and re.fullmatch(r"[一-鿿]{2,8}区购买率达到(?:[0-9]{1,2}|100)%",t.text))
-                    or (milestone and t.bounds and len(t.text)>=5 and position.inside(t.x,t.y,(75,292,384,409))
-                     and t.text.startswith(("购买","指派")) and 0<t.y-milestone.y<170
-                     and re.fullmatch(r"(?:购买|指派)[一-鿿0-9]+",t.text)
-                     and not re.search(r"确认|是否|立即|价格|支付|花费|购买成功|消耗|扣除|充值|费用|付费|选择|取消|验证"
-                                       r"|售价|交易|使用|投资|加速|选人|确定|派遣|选取|重置|前往|删除|领取|放弃"
-                                       r"|兑换|补充|抽取|登录|提示|同意|异常|不足|重试|续费|点击|关闭|断开|错误",t.text))
-                    or (t.bounds and position.inside(t.x,t.y,(1590,965,1722,1014))
-                        and re.fullmatch(r"购买率[:：]([0-9]{1,2}|100)%",t.text)))
+            """只排除里程碑正文和右下购买率，不排除按钮、其他位置的同名文字或确认提示。"""
+            if not t.bounds:
+                return False
+            if position.inside(t.x,t.y,(1590,965,1722,1014)):
+                return bool(re.fullmatch(r"购买率[:：](?:[0-9]{1,2}|100)[%％]",t.text))
+            if not (milestone and position.inside(t.x,t.y,(75,292,384,409)) and 0<t.y-milestone.y<170):
+                return False
+            # 完成行实拍为“指派1名角色参与流动沙龙-古塔”。勾圈可与正文合框，地点间可有短横或间隔号。
+            task=t.text.lstrip("√✓✔☑○〇●")
+            if re.fullmatch(r"[一-鿿]{2,8}区购买率达到(?:[0-9]{1,2}|100)[%％]",task):
+                return True
+            if len(task)<5 or not re.fullmatch(r"购买[一-鿿0-9０-９]+|指派[一-鿿0-9０-９]+(?:[-‐‑–—－·・][一-鿿0-9０-９]+)*",task):
+                return False
+            return not re.search(r"确认|是否|立即|价格|支付|花费|购买成功|消耗|扣除|充值|费用|付费|选择|取消|验证"
+                                 r"|售价|交易|使用|投资|加速|选人|确定|派遣|选取|重置|前往|删除|领取|放弃"
+                                 r"|兑换|补充|抽取|登录|提示|同意|异常|不足|重试|续费|点击|关闭|断开|错误",task)
         notes=[t for t in page.labels if static(t)]
         if notes:
             return page.without_controls(*notes)
@@ -280,65 +288,67 @@ def _before_slots(page,frame,button):
     return slots(vision.Page(tuple(marks)),frame)
 
 
-def _gold(frame,point):
-    """只检查实测文字所在按钮的金底与暗字，不把定位范围当成整片金色区。"""
+def _gold(frame,point,*,full=False):
+    """实测字心周围的收益条。满仓为红字金底，不能再用普通按钮的深色字占比否决。"""
     tile=locate.around(frame,*point,(-90,-11,67,12))
     if tile is None:
         return False
     b,g,r=cv2.split(tile.astype(np.int16))
     coverage=((r>=175)&(g>=142)&(r-b>36)).mean()
-    return .49<coverage<.91 and (r<120).mean()>=.08
+    return coverage>.49 if full else .49<coverage<.91 and (r<120).mean()>=.08
+
+
+def _income_dot(frame,right,y):
+    """满仓字样被遮住时，找文字右上方的红点。实拍圆心距字框右沿约 26、向上约 11 像素。"""
+    tile=locate.around(frame,right,y,(-5,-32,55,12))
+    if tile is None:
+        return False
+    blue,g,red=cv2.split(tile.astype(np.int16))
+    dots=cv2.connectedComponentsWithStats(np.uint8((red>145)&(red-g>58)&(red-blue>64)))[2][1:]
+    return any(8<=w<=26 and 8<=h<=26 and 45<=n<=440 and abs(w-h)<=7 for _,_,w,h,n in dots)
 
 
 def income_label(page,frame):
-    """当前可领取与已达上限共用同一金底收益条。只接受完整原文，满仓须另有右上红点。"""
-    area=INCOME_AREA
-    target=locate.one(page,frame,("当前可领取",),area)
-    if target and _gold(frame,(target.x,target.y)):
-        return target
-    # 收益左侧建筑会被识别为 M 或箭头。只从真实金条字框右沿复读五个完整汉字，
-    # 原图位置相对楼图会抖动；同一行出现倒计时、其它状态或重复按钮时不允许换框猜测。
-    badges=[m for m in page.labels if m.bounds and position.inside(m.x,m.y,area)
-            and re.fullmatch(r"[Mm个↑]?当前可领取",m.text)]
-    if len(badges)==1:
-        badge=badges[0]
-        l,t,r,b=badge.bounds
-        if 0<l<r and t>=6 and b+6<1080 and r+3<1920:
-            left=max(l,r-116)
-            point=((left+r)//2,(t+b)//2)
-            if _gold(frame,point):
-                # 字号缩小时完整五字也可能不足 108 像素。保留原右沿取景，并按实测字框补留白。
-                samples=((108,0),(116,3),(120,0))
-                if r-l<108:
-                    samples+=((r-l,5),)
-                boxes=tuple(dict.fromkeys((max(l,r-w),t-v,r+2,b+v) for w,v in samples))
-                raw=vision.words_at(frame,*boxes)
-                scores=[q for word,q in raw if word=="当前可领取" and vision.PAGE_SCORE<q<=1]
-                if scores and not any(vision.PAGE_SCORE<q<=1 and not re.fullmatch("[Mm个↑]?当前可领取",word) for word,q in raw):
-                    return vision.Label("当前可领取",*point,min(scores),bounds=(left,t,r,b))
-    # 实机满仓时建筑小图被识别成 M 或“个”。只按实测行右缘重新取完整四字，不能据图标猜状态。
-    marks=[m for m in page.labels if m.bounds and re.fullmatch(r"[M个]?已达上限",m.text)
-           and position.inside(m.x,m.y,area) and vision.PAGE_SCORE<m.confidence<=1]
-    if len(marks)!=1:
+    """完整字样和金底即可定位。弱读只补当前收益条，不先找普通按钮再单独找满仓。"""
+    def marks(labels):
+        return [(item,hit[1]) for item in labels if item.bounds and position.inside(item.x,item.y,INCOME_AREA)
+                and (hit:=INCOME_TEXT.fullmatch(item.text))]
+
+    found=marks(page.labels)
+    if not found:
+        found=marks(vision.measured_labels(frame,INCOME_AREA))
+    if len(found)!=1:
         return None
-    label=marks[0]
-    l,t,r,b=label.bounds
-    if not (r>=102 and r+35<1920 and t>=16 and b+4<1080):
+    item,word=found[0]
+    name=AVAILABLE if word==AVAILABLE else FULL
+    l,t,r,b=item.bounds
+    if not (0<l<r<1920 and 0<t<b<1080):
         return None
-    left=max(l,r-91)
+    # 楼形图标合框时保留右边文字，实机五个字约 116 像素，四个字约 91 像素。
+    width=116 if name==AVAILABLE else 91
+    left=max(l,r-width)
     point=((left+r)//2,(t+b)//2)
-    if not _gold(frame,point):
+    if not _gold(frame,point,full=name==FULL):
         return None
-    raw=vision.words_at(frame,*[(left-d,t-2,r+3,b+2) for d in (0,3,6)])
-    if not any(w=="已达上限" and vision.PAGE_SCORE<q<=1 for w,q in raw) or any(
-            vision.PAGE_SCORE<q<=1 and not re.fullmatch("[M个]?已达上限",w) for w,q in raw):
-        return None
-    badge=frame[t-14:point[1]+5,r:r+35].astype(np.int16)
-    blue,g,red=cv2.split(badge)
-    dots=cv2.connectedComponentsWithStats(np.uint8((red>145)&(red-g>58)&(red-blue>64)))[2][1:]
-    if sum(8<=w<=26 and 8<=h<=26 and 45<=n<=440 and abs(w-h)<=7 for _,_,w,h,n in dots)!=1:
-        return None
-    return vision.Label("已达上限",*point,label.confidence,bounds=(left,t,r,b))
+    score=item.confidence
+    if not (vision.PAGE_SCORE<score<=1 and (word==name or _income_dot(frame,r,point[1]))):
+        # 只有缺字且没有红点佐证或读数偏弱才复读。实测落点始终留在原文字框内。
+        if t<3 or b+3>=1080 or r+3>=1920:
+            return None
+        boxes=((r-width,t-2,r+3,b+2),(max(l,r-width-4),t-3,r+2,b+3))
+        scores=[]
+        for text,q in vision.words_at(frame,*boxes):
+            if not vision.PAGE_SCORE<q<=1:
+                continue
+            hit=INCOME_TEXT.fullmatch(text)
+            if "后可领取" in text or hit and (hit[1]==AVAILABLE)!=(name==AVAILABLE):
+                return None
+            if hit and hit[1]==name:
+                scores.append(q)
+        if not scores:
+            return None
+        score=max(scores)
+    return vision.Label(name,*point,score,bounds=(left,t,r,b))
 
 
 def returnable(page,frame):
@@ -368,8 +378,9 @@ def read(page,frame,*,ctx=None,side=None):
         return None
     if side=="estate_assist":
         return _read_assist(page,frame,ctx)
-    # 排除位于右上协助栏的提示，不能只因为含有“领取”就把两个入口当成重复。
-    labels=[t for t in page.labels if "可领取" in t.text and not (
+    # 同一收益条只取一种状态。右上协助独立，左上出现倒计时和满仓的叠影则等待新帧。
+    labels=[t for t in page.labels if ("可领取" in t.text or
+            position.inside(t.x,t.y,INCOME_AREA) and INCOME_TEXT.fullmatch(t.text)) and not (
             position.inside(t.x,t.y,(1630,152,1720,188))
             and ("协助完成" in t.text or "可领取奖励" in t.text))]
     if len(labels)>1:
@@ -380,10 +391,10 @@ def read(page,frame,*,ctx=None,side=None):
         if not position.inside(badge.x,badge.y,(174,85,INCOME_AREA[2],137)):
             return None
         cooling="后可领取收益" in badge.text
-        if cooling:
-            if _gold(frame,(badge.x,badge.y)) or income_label(page,frame):
-                return None
-        elif not (badge.text in ("可领取","前可领取") or "当前可领取" in badge.text):
+        if cooling and _gold(frame,(badge.x,badge.y)):
+            return None
+        if not cooling and not (badge.text in ("可领取","前可领取") or "当前可领取" in badge.text
+                                or INCOME_TEXT.fullmatch(badge.text)):
             return None
     button=None if cooling else income_label(page,frame)
     if not cooling and not button:
@@ -1064,9 +1075,11 @@ def run(ctx,*,preview=False):
         else:
             result="本轮已处理普通收益，当前处于冷却"
     elif view.info.ready:
-        view=city.verify(ctx,view,CLAIM,lambda page,image:read(page,image,side="estate_claim"))
+        view=city.verify(ctx,view,view.info.claim_label,lambda page,image:read(page,image,side="estate_claim"))
         ctx.phase="estate_claim"
         ctx.check()
+        if view.info.claim_label.text==FULL:
+            ctx.log("城市地产 · 普通收益已达上限，准备领取左上收益")
         # 只有明确尚未发出时可以撤销首发意图。之后的纠错始终绑定同一领取，不再新建。
         from modules.control import desktop
         origin=ClaimScope(ctx,None)

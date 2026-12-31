@@ -103,17 +103,13 @@ def checked_entry(ctx,image,point):
 
 @contextmanager
 def repeat_button(button,review):
-    """再战补点仍须在看护重读结果页时核对原行余额和点位。"""
+    """再战补点仍须在看护确认结果页时核对原单和点位。"""
     point=button.x,button.y
     binding=_RESULT_POINT.set(("book_again",button.text,point,review))
     try:
         yield point
     finally:
         _RESULT_POINT.reset(binding)
-
-
-class BalanceGone(NavChanged):
-    """再战按下前完整余额已经退场。只有确定未发送，才允许交回原成功页另核退出。"""
 
 
 def verify_result_point(phase,button,frame):
@@ -294,7 +290,7 @@ class Requote(NavChanged):
 
 
 def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
-    """原页重定位，送达后返回 True。仅临按余额消失且明确未发的再战返回 False，不清票或代点。"""
+    """原页重定位，送达后返回 True。再战沿用已结清的原单，失败时交给公共纠错。"""
     from modules.control.evidence import FrameUnclear
     from modules.dungeon import locating, reading
     state=vars(ctx)
@@ -304,7 +300,7 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
     ledger_owner=getattr(ledger,"owner",None)
     charged=phase in ("refill_confirm","reward_claim")
     if phase=="book_again" and not callable(review_again):
-        raise ValueError("再战必须绑定本次结清后的余额复核")
+        raise ValueError("再战需要本场结清记录和剩余挑战次数")
     if phase not in ("refill_cancel","reward_select","book_exit","book_again") and not charged:
         raise ValueError("不是本模块可重定位的原操作")
     frame=ctx._frame
@@ -331,9 +327,6 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
                     and state.get("_sent") is False and state.get("_quote_epoch")==epoch
                     and state.get("_reward_delivery") is None and state.get("_reward_success") is None)
 
-    refused=None
-    original=state.get("_last_click")
-    submitted=False
     for attempt in range(retrying.MAX_RETRIES+1):
         ctx.check()
         if not unissued():
@@ -350,18 +343,6 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
         frame=initial if not attempt and initial is not None and initial is ctx._frame else retrying.observe(ctx)
         try:
             target=locate(frame) if frame is not None and frame is ctx._frame and ctx.frame_epoch==epoch else None
-        except BalanceGone as error:
-            # 第一次临按可能只看到移位或残字，下一张重定位图才证实余额整栏退场。
-            # 只退还本次明确未发的再战，退出必须由调用者另核，不复用原按钮或旧点击。
-            ctx.check()
-            # 第一次取点前也可能刚好平移，此时本步从未调用 click，不能借上一笔领取作未发证据。
-            planning=not submitted and state.get("_last_click") is original
-            if (phase!="book_again" or not (planning or refused is not None and clicks.unsent(ctx,refused))
-                    or not ctx.same_read_scope(game,epoch) or not unissued() or frame is not ctx._frame
-                    or ctx.frame_epoch!=epoch or ctx.focus_epoch!=epoch):
-                raise
-            clicks.failed(ctx,"motion",frame=frame,error=error)
-            return False
         except vision.TimedOverlay as error:
             incidents.signal(ctx,"read",frame=frame,error=error,attempt=attempt+1,limit=retrying.MAX_RETRIES)
             continue
@@ -384,7 +365,6 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
         if phase in ("book_exit","book_again"):
             binding=_RESULT_POINT.set((phase,target.text,(target.x,target.y),review_again))
         try:
-            submitted=True
             ctx.click(target.x,target.y)
             return True
         except Requote:
@@ -397,10 +377,6 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
                     or not unissued()):
                 raise
             clicks.failed(ctx,"motion",frame=getattr(error,"frame",None),error=error)
-            if phase=="book_again" and action is not prior:
-                refused=action
-                if isinstance(error,BalanceGone):
-                    return False
         finally:
             if binding is not None:
                 _RESULT_POINT.reset(binding)

@@ -201,43 +201,13 @@ def _balance(frame,page):
     return int(raw.split("/")[0]),False
 
 
-def result_balance(frame):
-    """返回右上角的实读值、冲突和数字是否出现。可见但不完整须重读，不能冒充无余额界面。"""
-    cached=getattr(LAST,"result",None)
-    if cached and cached[0]() is frame and not frame.flags.writeable:
-        return cached[1]
-    result=_result_balance(frame)
-    # 公共结账与后继按钮可能再次询问同一张成功页。只复用本图测量，不缓存票据或结论。
-    if not frame.flags.writeable:
-        LAST.result=(weakref.ref(frame),result)
-    return result
-
-
-def _result_balance(frame):
-    page=vision.Page(vision.measured_labels(frame,BALANCE_BOX)).safe()
-    # 斜杠或分母可能单独漏读。残缺数字只否决“此页不显示余额”，绝不提供核销值。
-    def fragment(text):
-        return bool(re.search(r"[0-9０-９/／]",text))
-    visible=[t for t in page.labels if position.inside(t.x,t.y,BALANCE_BOX) and fragment(t.text)]
-    if not visible:
-        # 检测漏掉一整行时，固定框只作为“仍有数字”的否决证据，不凭它核销精力。
-        hints=vision.words_at(frame,BALANCE_BOX,(1733,40,1846,83))
-        present=any(score>=.65 and fragment(word) for word,score in hints)
-        return None,False,present
-    values=[t for t in visible if re.fullmatch(AMOUNT,locating.meter_text(t.text))]
-    if len(visible)!=1 or len(values)!=1 or not locating.measured(values[0]):
-        return None,len(values)>1,True
-    # 弱读仅在原实测框补一次。不得用领前余额、费用或预期扣差选数。
-    item=values[0]
-    word=locating.meter_text(item.text)
-    checked,q=locating.review_field(frame,item.bounds,(word,item.confidence),AMOUNT,.65)
-    if checked!=word or not .65<=q<=1:
-        return None,False,True
-    value,conflict=_balance(frame,page)
-    if value is not None and word!=f"{value}/240":
-        return None,True,True
-    return value,conflict,True
-
+def fading_quote(frame,page,tail,cost):
+    """只等领前说明退场，不在成功页取右上角体力。"""
+    rows,conflict=_rows(page,frame)
+    if conflict or not rows or tail.bounds[3]>=rows[0].bounds[1]:
+        return False
+    button=locating.target(frame,page,("领取奖励",),CLAIM_BOX)
+    return bool(button and rows[-1].bounds[3]<button.bounds[1] and _selected(frame,rows)==cost)
 
 
 def panel_area(*boxes):

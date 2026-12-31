@@ -473,13 +473,7 @@ def _retiring_instruction(page,frame,token):
     tail=locating.unique(page,("请确认是否领取","，请确认是否领取",",请确认是否领取"),offer.INSTRUCTION_BOX)
     if not locating.measured(tail):
         return ()
-    panel=offer.read(frame)
-    if (panel.conflict or not panel.rows or not panel.claim or panel.selected!=token.cost
-            or tail.bounds[3]>=panel.rows[0].bounds[1]
-            or panel.balance is None or panel.balance!=token.before
-            and not energy.reconcile(token.before,panel.balance,token.cost)):
-        return ()
-    return (tail,)
+    return (tail,) if offer.fading_quote(frame,page,tail,token.cost) else ()
 
 
 def _quote_page(page,panel):
@@ -813,7 +807,6 @@ class _Settlement:
     """仅在原票的同步 finish 调用内有效。每次换代只能从上一次已核对的成功页继续。"""
     owner:object
     ticket:receipts.Ticket
-    after:int|None
     action:object
     delivery:tuple
     dungeon:object
@@ -832,7 +825,7 @@ def refresh_result(ctx,token,after,old):
     scope=_SETTLING.get()
 
     def bound():
-        return (scope is not None and scope.owner is ctx and scope.ticket is token and scope.after==after
+        return (scope is not None and scope.owner is ctx and scope.ticket is token and after is None
                 and scope.result is state.get("_reward_result") and scope.result[0] is source
                 and scope.action is action is state.get("_last_click") and action.finished
                 and scope.delivery is state.get("_reward_delivery") and scope.dungeon==state.get("last_dungeon")
@@ -846,10 +839,8 @@ def refresh_result(ctx,token,after,old):
         incidents.signal(ctx,"receipt",frame=source,pending=True)
         raise RuntimeError("未核实本次原票、成功页或同窗平移，保留待核")
     incidents.signal(ctx,"motion",frame=source,pending=True,sent_count=1,expected="结算")
-    seen_balance=False
 
     def probe(frame):
-        nonlocal seen_balance
         if not bound() or not receipts._payment_current(ctx,token,frame) or not receipts.same_delivery(ctx,token):
             if ctx.frame_epoch!=ctx.focus_epoch or ctx.focus_pending.is_set():
                 # confirmed 会核实换代原因，旧图不能提供本轮的任何余额证据。
@@ -869,24 +860,12 @@ def refresh_result(ctx,token,after,old):
         if not button:
             incidents.signal(ctx,"read",frame=frame,pending=True,expected="结算",target_valid=False)
             return None
-        value,conflict,present=offer.result_balance(frame)
-        if ctx.frame_epoch!=ctx.focus_epoch:
-            return None
-        # 旧值可能尚未更新。原本有实读（含零）绝不降成估算，原本无余额也不能改签实读。
-        if conflict or value is not None and value!=token.before and value!=after:
-            raise RuntimeError("平移后成功页实读与本笔回执矛盾，保留待核")
-        seen_balance=seen_balance or present
-        if value!=after or value is None and seen_balance:
-            reading.evidence(ctx,frame,"结算",BALANCE_BOX,pending=True,wallet_read=False,
-                             missing="成功页余额尚未更新、读数不全或与原回执类型不符")
-            return None
         if not page.has(button.text):
             page=vision.Page((*page.labels,button))
         return frame,page
 
     # failed 使本轮从第一次补读起计数。核号期间再次平移也沿用原时限和同一份剩余额度。
-    fresh=reading.confirmed(ctx,probe,code="receipt",failed=True,pause=.095,
-                            same=lambda a,b:a[0] is not b[0],deadline=min(scope.deadline,ctx.end))
+    fresh=reading.confirmed(ctx,probe,code="receipt",failed=True,deadline=min(scope.deadline,ctx.end))
     if (not fresh or fresh[0] is source or not bound() or not receipts._payment_current(ctx,token,fresh[0])
             or not receipts.same_delivery(ctx,token)):
         incidents.signal(ctx,"receipt",frame=ctx._frame,pending=True)
@@ -896,7 +875,7 @@ def refresh_result(ctx,token,after,old):
     return fresh[0]
 
 
-def finish_claim(ctx,token,after,*,settle_plan=False,receipt_budget=None):
+def finish_claim(ctx,token,*,settle_plan=False,receipt_budget=None):
     """只提交一次原票，只返回本次同步结账验过的成功页，不能取外部替换的缓存。"""
     state=vars(ctx)
     source=state.get("_reward_result")
@@ -907,27 +886,23 @@ def finish_claim(ctx,token,after,*,settle_plan=False,receipt_budget=None):
             or not source or source[0] is not ctx._frame or not action or not action.finished
             or not delivery or delivery[0] is not token or state.get("_reward_success") is not token
             or state.get("_payment") is not token
-            or after is not None and not energy.reconcile(token.before,after,token.cost)
             or receipt_budget is None and outer is None
             or receipt_budget is not None and outer is not None and receipt_budget is not outer):
         incidents.signal(ctx,"receipt",frame=source[0] if source else ctx._frame,pending=True)
         raise RuntimeError("原票、成功页、送达或补读额度未核实，保留待核")
     # 不先 check，避免清掉原帧。由 finish 在核窗前保存该帧代次，复读后再核号。
     with quote_budget(ctx,receipt_budget) as budget:
-        scope=_Settlement(ctx,token,after,action,delivery,state.get("last_dungeon"),budget,ctx.end,source)
+        scope=_Settlement(ctx,token,action,delivery,state.get("last_dungeon"),budget,ctx.end,source)
         binding=_SETTLING.set(scope)
         try:
-            if after is None:
-                receipts.finish(ctx,token,settle_plan=settle_plan)
-            else:
-                receipts.finish(ctx,token,after,settle_plan=settle_plan)
+            receipts.finish(ctx,token,settle_plan=settle_plan)
             return scope.result
         finally:
             _SETTLING.reset(binding)
 
 
 def single(ctx, *, quota=None, receipt_budget=None):
-    """只提交一次领取。正式连刷返回领后独立实读或 None，单份任务返回说明。"""
+    """只领取一次。送达即在本单预扣，成功页只认标题及出口，不再等体力刷新。"""
     minimum = 140 if quota is None else quota.reserve
     if quota is not None and vars(ctx).get("paid") is True and (
             not quota.tier or vars(ctx).get("last_dungeon")!=(quota.stage,quota.tier)
@@ -948,11 +923,9 @@ def single(ctx, *, quota=None, receipt_budget=None):
             raise RuntimeError("领奖已提交但本次凭据或账号不符，保留收据，不重发")
         record_reward(ctx,"rw_sent")
         from modules.management.resources import energy_clock
-        # Session.read 在写待核前核对实际送达。若期间发生纯平移，由其在原窗取新帧，不另开一轮。
-        # 本模块在成功页仍须再核同一票和连续的两帧回执。
+        # 原价窗的实读和单价只在领取送达后预扣。回执不明时保留待核，不重发。
         energy_clock.observe(ctx,result[1],pending=True)
-        ctx.log(f"已按下{'双份' if amount==60 else '单份'}领取，精力 {result[1]}/240，预计领取后 {result[1]-amount}/240")
-        # 只观察本次左键的结果，不再调用选行或报价。标题和退出按钮须在同一前台连续两帧都成立。
+        ctx.log(f"已送达{'双份' if amount==60 else '单份'}领取 · 预扣 {amount} 体力，预计剩余 {result[1]-amount}/240")
         ctx._reward_result=None
         paid=vars(ctx).get("paid") is True
         paid_repeat=paid and quota is not None
@@ -969,11 +942,10 @@ def single(ctx, *, quota=None, receipt_budget=None):
 
         # 实机领后原场光圈会短暂重现，随后显示成功页。已发期间只读回执。
         settling_until=(getattr(claim,"sent_at",None) or time.monotonic())+1.65
-        seen_success=seen_balance=checked_missing=False
-        deducted_epoch=None
+        seen_success=checked_missing=False
         fading=None
         def received(frame):
-            nonlocal seen_success,seen_balance,checked_missing,deducted_epoch,fading
+            nonlocal seen_success,checked_missing,fading
             fading=None
             # 过场按本帧进入识别的时间判断，避免识字耗时让原帧越过送达后的观察期限。
             observed_at=time.monotonic()
@@ -990,13 +962,8 @@ def single(ctx, *, quota=None, receipt_budget=None):
                 if paid and delivered():
                     checked=page.without_controls(*old)
                     fading=frame
-                elif not paid:
-                    panel=offer.read(frame)
-                    if panel.selected==amount and panel.balance==result[1]:
-                        checked=_quote_page(page,panel)
             ctx.check()
-            # 识字期间同窗平移会清空旧帧。交还 confirmed 核对原任务、同号及原票，
-            # 在本轮剩余额度内重取相邻两帧，不能先把缺少新帧误判成送达凭据丢失。
+            # 同窗平移会清空旧帧，沿本次送达重新取成功页。
             if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
                 return None
             if checked.blocking_notice():
@@ -1005,15 +972,12 @@ def single(ctx, *, quota=None, receipt_budget=None):
                 raise RuntimeError("历练结算出现其他提示，保留本次收据，不重发领取")
             if checked.has("确认","取消","点击空白区域关闭"):
                 return None
-            # 说明、领取键与成功标题可能分帧退场。只能观察已送达原票的扣差，
-            # 遗留控件本身永远不能签回执，也不能用它授权下一次输入。
+            # 消退中的原价窗不是回执，不重读它的金额。
             retiring=bool(old or _quote_visible(page) or checked.has("领取奖励","放弃奖励"))
             if (retiring and paid and delivered()
                     and locating.measured(locating.unique(checked,("领取奖励",),CLAIM_BOX))):
                 fading=frame
-            # 标题可能先于退出按钮出现。仅同票、同代、实测成功标题可保留扣差依据。
-            # 原说明未退或按钮未到时不能签发成功页，更不能把暂存金额带到下一帧。
-            # result_page 已排除安全提示，上面已检查本帧的退场和遮挡，不对同一页再查一遍。
+            # 成功标题可能早于出口淡入，只等操作区，不等角落体力刷新。
             title=locating.unique(checked,("历练成功",),(800,188,1120,270)) if paid else None
             button=None
             if not retiring:
@@ -1034,83 +998,31 @@ def single(ctx, *, quota=None, receipt_budget=None):
                 return None
             first_title=not seen_success
             seen_success=True
-            after=None
-            if paid:
-                if not delivered():
-                    ctx.check()
-                    if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
-                        return None
-                    outcome.fail(frame=frame)
-                    raise RuntimeError("成功页与本次领取窗口、代次或原票不符，保留待核记录")
-                observed_epoch=ctx.frame_epoch
-                after,conflict,present=offer.result_balance(frame)
-                if frame is not ctx._frame or observed_epoch!=ctx.focus_epoch:
+            if not button:
+                if first_title and not retiring and not checked.has("退出历练","再来一次","重试","失败","购买","补充","支付"):
+                    fading=frame
+                return None
+            if paid and not delivered():
+                ctx.check()
+                if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch:
                     return None
-                # 残字和仍未更新的旧值均不结算。只有原票在本代成功页实读过正确扣差，
-                # 才可在余额完全退场后重新收齐两张无余额成功页，仅记 received，不复用旧金额。
-                # 仍在淡出的原报价本就显示领前值，不把它误算作成功页曾经显示过余额。
-                # 退出已出现后的残字和领前值仍然否决，先出现的真实扣差始终绑定本代次。
-                if deducted_epoch is not None and deducted_epoch!=observed_epoch:
-                    # confirmed 已核实同号原票及纯平移。旧代已读清的扣差既不能给新代结账，
-                    # 也不该当成新代的残字。此前只有未读全的余额时仍保留待核约束。
-                    seen_balance=False
-                    deducted_epoch=None
-                seen_balance=seen_balance or bool(button and present)
-                if conflict or after is not None and after!=token.before and not energy.reconcile(token.before,after,token.cost):
-                    outcome.fail(frame=frame)
-                    raise RuntimeError("领后实读精力与本笔费用矛盾，保留待核记录")
-                if after is not None and after!=token.before:
-                    deducted_epoch=observed_epoch
-                    seen_balance=True
-                elif after==token.before and not retiring:
-                    deducted_epoch=None
-                if not button:
-                    # 先出现「历练成功」，随后奖励和出口才淡入。只把首次半页交给原过场观察，
-                    # 原票尚未核销，读到真实矛盾或下一帧仍缺按钮时继续用原纠错与收据流程。
-                    if (deducted_epoch==observed_epoch and after is not None
-                            or first_title and not retiring and not present and after is None
-                            and not checked.has("退出历练","再来一次","重试","失败","购买","补充","支付")):
-                        fading=frame
-                    return None
-                if after==token.before or (after is None and (present or seen_balance and deducted_epoch!=observed_epoch)):
-                    reading.evidence(ctx,frame,"结算",BALANCE_BOX,
-                                     missing="成功页精力仍是领前值或数字未读全",quote_read=False)
-                    return None
+                outcome.fail(frame=frame)
+                raise RuntimeError("成功页与本次领取窗口、代次或原票不符，保留待核记录")
             if not page.has(button.text):
                 page=vision.Page((*page.labels,button))
-            return frame,page,after
+            return frame,page
 
-        def same_success(first,last):
-            """只在相邻两帧同态时核销点击资格。看护在最后一刻撤销旧帧则回原预算复读。"""
-            if first[0] is last[0] or first[2]!=last[2]:
-                return False
-            if not paid:
-                return True
-            if delivered() and clicks.confirm(ctx,frame=last[0]):
-                return True
-            ctx._check_stop()
-            if ctx.focus_pending.is_set() or ctx.frame_epoch!=ctx.focus_epoch:
-                # 下一轮 confirmed 仍须核实同任务、同号、同窗纯平移与原票。仅续读，不再发领取。
-                incidents.signal(ctx,"motion",frame=last[0],pending=True,sent_count=1)
-                return False
-            outcome.fail(frame=last[0])
-            raise RuntimeError("成功页与本次领取送达不符，保留原票待核")
-
-        # 两帧都已核实原票、成功标题与退出按钮，余额恰好退场时从无余额的这帧起再核一次。
-        # 不拿先前读数补空，也不允许把两个不同金额归成过场。
+        # 同帧有成功标题和出口即可。缺项走公共补读，不再发领取。
         ctx.wait(.095)
-        # 原票签收和事务前平移复核共用同一组五轮。报价阶段的额度已经随送达结束。
         with quote_budget(ctx,receipt_budget) as used:
-            found=reading.confirmed(ctx,received,code="receipt",same=same_success,pause=.095,
-                                    deadline=ctx.end,waiting=lambda frame:frame is fading,
-                                    handoff=lambda a,b:paid and (a[2] is None)!=(b[2] is None))
+            found=reading.confirmed(ctx,received,code="receipt",deadline=ctx.end,waiting=lambda frame:frame is fading)
         if not found:
             outcome.fail(frame=ctx._frame)
             record_reward(ctx,"rw_unconfirmed")
-            detail="已见成功页，领后读数或退出控件尚未核清" if seen_success else "未核实历练成功页"
+            detail="已见成功标题，退出控件尚未出现" if seen_success else "未核实历练成功页"
             raise RuntimeError(detail+"，保留原票，不重发领取")
-        # 领取已在同态双帧中确认。此后再移窗由公共结账按原帧代次复核。
-        ctx._reward_result=found[:2]
+        # 同窗平移时仅重取成功页，保留本次送达与原票。
+        ctx._reward_result=found
         outcome.confirm(found[0])
         if paid and not getattr(vars(ctx).get("_last_click"),"finished",False):
             incidents.signal(ctx,"receipt",frame=found[0],pending=True)
@@ -1119,15 +1031,10 @@ def single(ctx, *, quota=None, receipt_budget=None):
     if paid:
         ctx._reward_success=token
     if paid_repeat:
-        return found[2]
+        return ctx.energy_session.last.value
     if quota is None:
-        # 单领停在成功页。没有余额时只报回执，不能用领前减费用冒充实读。
         if paid:
-            finish_claim(ctx,token,found[2],receipt_budget=used)
-        elif found[2] is None:
-            receipts.finish(ctx,token)
+            finish_claim(ctx,token,receipt_budget=used)
         else:
-            receipts.finish(ctx,token,found[2])
-        if found[2] is not None:
-            return "已核实单份领取成功页和实读精力扣差，未点击再来一次"
-    return "已核实历练成功回执，未复读精力差值，未点击再来一次"
+            receipts.finish(ctx,token)
+    return "已核实历练领取成功，未点击再来一次"

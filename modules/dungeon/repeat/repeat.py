@@ -9,7 +9,7 @@ from modules.control.vision import vision
 from modules.combat import combat
 from modules.management.energy import energy
 from modules.session.navigation import field
-from modules.dungeon.repeat import offer, supplies
+from modules.dungeon.repeat import supplies
 from modules.recovery import frame_wait
 from modules.management.resources import receipts
 from modules.dungeon.repeat.quota import Quota
@@ -501,8 +501,8 @@ def run(ctx, quota, *, tier=None, refill_keep=None, threshold_mode=False):
 
 
 def _balance_text(current):
-    """没有领后实读就只说明回执，不能显示预计数或伪造零余额。"""
-    return "领后余额未实读" if current is None else f"实读精力 {current}/240"
+    """连刷领后值按本次消费计算，不能写作新实读。"""
+    return "体力待刷新" if current is None else f"预计体力 {current}/240"
 
 
 
@@ -760,34 +760,25 @@ def _row_clear_after_again(ctx,quota):
 
 
 def _watch_again(ctx,quota,current):
-    """只在上一笔已实收、原成功页余额仍相同且本行有余量时补点再战，绝不回到领奖。"""
+    """同一成功页仍有再战按钮、上笔已结清且本行有余量时，允许普通再战补点。"""
     from modules.session.navigation import panels
     budget=panels._book_budget(quota)
     session=ctx.energy_session
     closed=ctx.ledger._closed_charge
     def valid():
         return (ctx.paid and ctx.energy_session is session and ctx.ledger._closed_charge is closed
-                and closed and closed[1]=="settled" and not session._pending_ticket
+                and closed and closed[0].name=="repeat" and closed[1]=="received" and not session._pending_ticket
                 and panels._book_budget(quota)==budget and not quota.pending and quota.preview(current)>0
                 and vars(ctx).get("last_dungeon")==(quota.stage,quota.tier)
                 and not vars(ctx).get("_payment") and not vars(ctx).get("cost_token")
                 and not vars(ctx).get("_reward_quote") and not ctx.run_record.pending and not ctx.ledger.pending())
-
-    def balance_same(image):
-        value,conflict,present=offer.result_balance(image)
-        return bool(not conflict and present and value==current)
 
     def locate(image):
         if not valid():
             return False
         page=supplies.result_page(image,expanded=True)
         button=supplies.result_button(image,page,"book_again")
-        if not button:
-            return None
-        value,conflict,present=offer.result_balance(image)
-        if conflict or (present and value is not None and value!=current):
-            return False
-        return (button,page) if present and value==current else None
+        return (button,page) if button else None
 
     @contextmanager
     def bind(controller,frame,target,deadline):
@@ -801,14 +792,11 @@ def _watch_again(ctx,quota,current):
             nonlocal verified
             if not valid() or not _row_clear_after_again(controller,quota):
                 raise retrying.FrameChanged("再战临按原行或账目变化，未补点")
-            if image is not verified:
-                if not balance_same(image):
-                    raise retrying.FrameChanged("再战临按未核实原实收余额，未补点")
-                verified=image
+            verified=image
         try:
             with click_result.repeat_button(button,review) as point:
                 def verify(image):
-                    # result_button 同步调用 review，余额和原落点只认同一张临按图。
+                    # result_button 同步核对本单和实测按钮，不再索取角落体力。
                     return bool(verified is image and image is ctx._watch.review_frame
                                 and _row_clear_after_again(controller,quota))
                 yield point,verify
@@ -819,26 +807,9 @@ def _watch_again(ctx,quota,current):
 
 
 def _result_action(ctx,quota,current):
-    """余额在临按时退场且再战确未发送，才可用剩余重读额度从新图另核纯退出。"""
-    game,epoch,task,sent=ctx.game,ctx.focus_epoch,ctx.task_id,ctx.delivered
-    session,ledger=ctx.energy_session,ctx.ledger
-    owner=session.key
-    original=vars(ctx).get("_last_click")
+    """同一份量和本场已结清回执决定再战或退出，不再读取右上角体力。"""
     with supplies.quote_budget(ctx):
-        result=_press_result(ctx,quota,current)
-        if result is not None:
-            return result
-        ctx.check()
-        action=vars(ctx).get("_last_click")
-        planning=action is original and action and action.phase=="reward_claim" and action.finished
-        if (ctx.phase!="book_again" or ctx.task_id!=task or ctx.delivered!=sent
-                or not ctx.same_read_scope(game,epoch) or ctx.energy_session is not session or ctx.ledger is not ledger
-                or not owner or owner!=session.key or ledger.owner!=owner or not _row_clear(ctx) or ledger.pending()
-                or not (planning or clicks.unsent(ctx,action))):
-            incidents.signal(ctx,"blocked")
-            raise RuntimeError("再战撤销后未核实原任务及送达状态，未退出")
-        ctx.log("临按时余额已退场，再战未发送，重新核实退出按钮")
-        return _press_result(ctx,quota,None)
+        return _press_result(ctx,quota,current)
 
 
 def _press_result(ctx,quota,current):
@@ -863,22 +834,9 @@ def _press_result(ctx,quota,current):
             raise RuntimeError("结算页出现其他操作提示，已保留成功记录")
         button=supplies.result_button(frame,page,phase)
         success=page.has("历练成功")
-        if again and (button or planning or success):
-            value,conflict,present=offer.result_balance(frame)
-            if conflict or value is not None and value!=current:
-                incidents.signal(ctx,"unstable",frame=frame)
-                raise RuntimeError("领后实读余额发生变化，保留成功记录，未发再战")
-            if value is None:
-                # 定位期间也可能先丢失再战按钮、再退场余额。残字不能作为退场证据。
-                exit_button=supplies.result_button(frame,page,"book_exit") if not present else None
-                if exit_button and not planning:
-                    error=click_result.BalanceGone("重定位时再战余额已退场，撤销未发请求")
-                    error.frame=frame
-                    raise error
-                return (exit_button,page,frame) if exit_button else None
-            if planning and not button:
-                # 按钮可能稍后出现。先用完本次只读额度，最后只可采信仍在当前帧的同场出口。
-                last_exit=(page,frame)
+        if again and planning and success and not button:
+            # 再战按钮可能稍后出现。公共补读仍缺时仅用本帧已确认的出口。
+            last_exit=(page,frame)
         reading.evidence(ctx,frame,"结算",field.RESULT_BOXES[1 if phase=="book_exit" else 2],
                          target=button,title_found=success,target_valid=bool(button),
                          missing=None if button else "结算页缺少对应的退出或再战控件")
@@ -917,16 +875,7 @@ def _press_result(ctx,quota,current):
             return
         if image is None or not _row_clear_after_again(ctx,quota) or quota.pending:
             raise RuntimeError("再战临按前原行或核销状态已变，未继续")
-        value,conflict,present=offer.result_balance(image)
-        if conflict or value is not None and value!=current:
-            incidents.signal(ctx,"unstable",frame=image)
-            raise RuntimeError("再战临按余额与本次结清值不一致，未按下")
-        if value is None:
-            from modules.control.evidence import NavChanged
-            error=(NavChanged if present else click_result.BalanceGone)("再战临按余额不完整，撤销本次未发请求")
-            error.frame=image
-            raise error
-        if quota.preview(value)<=0:
+        if quota.preview(current)<=0:
             raise RuntimeError("再战临按已无可用份数，未按下")
         verified=image
 
@@ -945,8 +894,7 @@ def _press_result(ctx,quota,current):
         return None
     try:
         with click_result.sending(ctx,"wrong_view"):
-            if not click_result.issue(ctx,locate,initial=frame,review_again=review_again):
-                return None
+            click_result.issue(ctx,locate,initial=frame,review_again=review_again)
         if ctx.delivered!=delivered+1:
             clicks.failed(ctx,"receipt",pending=True)
             raise RuntimeError("结算按钮的投递次数不明，未继续再战或退出")
@@ -994,7 +942,7 @@ def _returned_city(page):
 
 
 def _receive(ctx,quota):
-    """只结算当前原票。实读核差和成功回执分开处理，缺余额只退出，不发再战。"""
+    """本场成功页只结清同一笔预扣，份数和体力均不重复扣减。"""
     from modules.management.orchestration import task_timing
     session=vars(ctx).get("energy_session")
     completed=getattr(session,"completed",None)
@@ -1014,23 +962,17 @@ def _receive(ctx,quota):
             incidents.signal(ctx,"receipt",pending=True)
             raise RuntimeError("本次领取凭据不符，不重发")
         task_timing.mark("settle_balance")
-        if current is not None and not energy.reconcile(token.before,current,token.cost):
-            incidents.signal(ctx,"receipt",frame=cached[0],pending=True)
-            raise RuntimeError("领后实读扣差不符，保留本次收据")
         try:
             # 窗口平移后仅沿用这一次结账实际核验的成功页，不能拿旧帧或任意新缓存交给退出。
-            cached=supplies.finish_claim(ctx,token,current,settle_plan=True,receipt_budget=receipt_budget)
+            cached=supplies.finish_claim(ctx,token,settle_plan=True,receipt_budget=receipt_budget)
         finally:
             # 事务提交后通知界面或检查急停也可能抛出。只同步公共层已结清的同一笔，不在这里撤票或输入。
             closed=ctx.ledger._closed_charge
-            if (closed and closed[0] is token and closed[1]==("received" if current is None else "settled")
+            if (closed and closed[0] is token and closed[1]=="received"
                     and session.completed==completed+token.cost//30 and session._pending_ticket is None
                     and vars(ctx).get("_payment") is None and vars(ctx).get("cost_token") is None
                     and quota.matches(token.before,token.cost)):
-                if current is None:
-                    quota.received(token.before,token.cost)
-                else:
-                    quota.settle(current)
+                quota.received(token.before,token.cost)
         if (quota.pending or session.completed!=completed+token.cost//30
                 or not _row_clear(ctx,settled=cached) or ctx.ledger.pending()):
             incidents.signal(ctx,"receipt",frame=cached[0])
@@ -1113,7 +1055,7 @@ def _list_balance(ctx):
 
 
 def _play(ctx,quota,current,tier):
-    """单行只扣实领份数，继续前必须有实读精力，返回最后实读或 None。"""
+    """首次按开局体力分配，同关再战沿用本单扣减值。下一次报价仍看游戏实价。"""
     from modules.management.orchestration import task_timing
     try:
         for index in range(quota.planned):

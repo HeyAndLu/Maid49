@@ -78,6 +78,8 @@ class Reading:
     @property
     def origin(self):
         """返回可见的读数来源，避免把按回执扣减的余额当成新读到的游戏值。"""
+        if self.pending and self.by_receipt:
+            return "领取已发，体力预扣"
         return "按回执扣减" if self.by_receipt is True else "实读" if self.by_receipt is False else "记录"
 
     def __post_init__(self):
@@ -148,7 +150,7 @@ class Reading:
         # 原数据库不含读数来源，记录可能来自界面或成功回执。不能一律写成领后实测。
         prefix=f"{_date(self.stamp)} {self.origin} {self.value}/{MAX_ENERGY}"
         if self.pending:
-            return "等待游戏当前精力读数"
+            return prefix+" · 等待领取结果" if self.by_receipt else "等待游戏当前精力读数"
         if now<self.stamp:
             return prefix+" · 本机时钟异常，请重读精力"
         value,left=self.projection(now)

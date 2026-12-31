@@ -40,7 +40,7 @@ class Preferences:
     # 只有本人明确关闭才启用独立的单号资料。旧设置及首次启动仍按 UID 区分账号。
     recognize_uid:bool=True
     # 本机故障现场另有独立开关，不能沿用旧版仅保存小块控件的授权。
-    save_failure_scene:bool=False
+    save_failure_scene:bool=True
 
     def __post_init__(self):
         """拒绝把字符串、数字和空摘要当作开关或许可，避免错误配置静默放宽权限。"""
@@ -116,7 +116,7 @@ def load():
     state_paths.prepare(FILE,write=False)
     # 先尊重已明确保存的开关；关闭基础日志后不会单独保留游戏画面。
     extra=dict(save_feedback_image=_switch(IMAGE_FILE,False),recognize_uid=_switch(UID_FILE,True),
-               save_failure_scene=_switch(SCENE_FILE,False))
+               save_failure_scene=_switch(SCENE_FILE,Preferences.save_failure_scene))
     try:
         info=FILE.stat()
     except FileNotFoundError:
@@ -144,7 +144,7 @@ def save(prefs,previous):
             raise ValueError("报错留图需要启用运行日志和异常摘要")
         # 日志关闭时 previous 是有效值，并不代表独立开关也已关闭。先写撤销，才能安全地重开日志。
         # 若旧记录此前被隐藏，开启时也先撤销隐藏的许可，防止基础设置写好、独立开关写失败时提前生效。
-        if (not previous.save_failure_scene or not prefs.save_failure_scene) and _switch(SCENE_FILE,False):
+        if (not previous.save_failure_scene or not prefs.save_failure_scene) and _switch(SCENE_FILE,Preferences.save_failure_scene):
             state_paths.append(SCENE_FILE,b"false\n",LIMIT)
         if (not previous.save_feedback_image or not prefs.save_feedback_image) and _switch(IMAGE_FILE,False):
             state_paths.append(IMAGE_FILE,b"false\n",LIMIT)

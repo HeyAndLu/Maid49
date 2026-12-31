@@ -225,10 +225,11 @@ class Session:
 
     def _anchor(self,key,stamp,value,spent,ticket):
         """显示时钟只沿用本轮同号的实读起点，不从本机历史反推当前精力。"""
-        # 待核账页已记录按下时的余额。成功回执出现前的时间也算恢复，满额扣费从按下时重新计时。
+        # 普通历练按下时已预扣，周本仍记领前值。两种路径都从原按下时刻延续恢复计时。
         before=value+spent
         if (spent and ticket is not None and self._pending_ticket is ticket and self._last_key==key
-                and self.last and self.last.pending and self.last.value==before and self.last.stamp<=stamp):
+                and self.last and self.last.pending and self.last.stamp<=stamp
+                and self.last.value==(value if self.last.by_receipt else before)):
             return self.last.anchor or self.last.stamp
         # 本轮同号实读可延续显示零头。按回执扣减的展示值不作为下一次实读依据。
         if self._last_key==key and self.last and self.last.by_receipt is False and not self.last.pending:
@@ -550,17 +551,17 @@ class Session:
         if credited and not protected:
             incidents.signal(ctx,"receipt",frame=frame,pending=ticket is not None)
             raise RuntimeError("缺少本次原票对应的待核行，未重复登记份数或消耗")
+        reward=self.payment and getattr(ticket,"name",None) in receipts.PAID
         if protected and (not credited or self._pending_ticket is not ticket or not self.last
-                          or not self.last.pending or self.last.value!=ticket.before
-                          or self._last_key!=ticket.owner or self._first_key!=ticket.owner):
+                          or not self.last.pending or self._last_key!=ticket.owner or self._first_key!=ticket.owner
+                          or self.last.value!=(ticket.before-ticket.cost if reward else ticket.before)):
             incidents.signal(ctx,"receipt",frame=ctx._frame,pending=True)
             raise RuntimeError("待核精力与本次原票不符，未改动记录")
-        reward=self.payment and getattr(ticket,"name",None) in receipts.PAID
         if received or reward and credited:
             matched=(reward and protected and self is ctx.energy_session and ticket.cost==units*COST
                      and (recheck is None or recheck is vars(ctx).get("_reward_result")))
             if matched and origin[1]!=ctx.focus_epoch:
-                # 单领末次读余额时看护可能先撤销旧帧。先让控制器核准平移，不能用旧图提前判死。
+                # 成功页被同窗平移打断时，只重取该页的标题和操作区，不再取领后余额。
                 ctx.check()
                 frame=receipts._reread_shifted_result(ctx,ticket,after,origin)
                 recheck=ctx._reward_result
@@ -660,8 +661,8 @@ class Session:
                 required=todo.next_target if todo else 0
                 reserve=self.reserve
                 if received:
-                    # 所有原票及回执核对完成后才生成展示值，核账过程始终保留 after=None。
-                    value=ticket.before-ticket.cost
+                    # 送达时已按原票预扣。现在只结清这一笔并计入实领次数，不再扣一次。
+                    value=self.last.value
                 # 周本自然恢复一点时，实读余额与消费前后的恢复起点已不对应，按本次实读重新起算。
                 recovered=weekly and settled and value==ticket.before-CASE_COST+1
                 anchor=None if recovered else self._anchor(key,stamp,_amount(value),spent,ticket)
@@ -675,8 +676,10 @@ class Session:
                     if (epoch==ctx.focus_epoch and not ctx.focus_pending.is_set() and type(next_at) is int
                             and value<MAX_ENERGY and 0<next_at-stamp<=TICK):
                         anchor=next_at-TICK
-                # 本轮实读覆盖缓存值。新读数只更新余额，不给其他任务补记收益或执行次数。
-                measured=Reading(stamp,value,reserve,required,pending,by_receipt=received,anchor=anchor)
+                # 原价窗读数只在这次领取送达后扣一次。待核行不计已完成次数，不能凭它补领。
+                debit=pending and reward
+                measured=Reading(stamp,value-ticket.cost if debit else value,reserve,required,pending,
+                                 by_receipt=bool(debit or received),anchor=anchor)
                 if active and plan_day==day(stamp):
                     self.book.remember(key,stamp,todo)
                 try:

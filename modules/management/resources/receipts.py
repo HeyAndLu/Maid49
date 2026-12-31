@@ -803,14 +803,15 @@ def _success_proof(ctx,token,after,*,recheck=None):
             return False
     elif token.name!="single" or ctx.task_id!="single" or state.get("cost_token") is not None:
         return False
-    if after is not None and (type(after) is not int or token.before-after!=token.cost):
+    # 普通历练凭送达和游戏成功页收单，计算余额不作为新实读值传回。
+    if after is not None:
         return False
     act=state.get("_last_click")
     if (not act or act.phase!="reward_claim" or act.task!=ctx.task_id or not act.sent_at
             or not act.attempted or not act.finished or act.uncertain or act.requested or act.retries
             or act.before+1!=ctx.delivered or not ctx.same_window_after_shift(act.game,act.epoch)):
         return False
-    # _reward_success 由副本双帧确认标题及退出按钮后签发，不在数据库事务内调用文字模型。
+    # _reward_success 由副本在同一帧确认标题及退出按钮后签发，不在数据库事务内调用文字模型。
     page=result[1]
     return bool(page and page.has("历练成功") and page.has("退出历练")
                 and not page.blocking_notice() and not page.has("领取奖励","放弃奖励"))
@@ -1087,12 +1088,6 @@ def finish(ctx,token,after=None,*,settle_plan=False):
             if ((token.name=="repeat")!=settle_plan or session._pending_ticket is not token
                     or not _success_proof(ctx,token,after,recheck=recheck)):
                 raise RuntimeError("本次原票、送达或成功页未核实，保留待核")
-            if token.name=="single":
-                from modules.dungeon.repeat import offer
-                # 单领同样拒绝残缺和明确冲突。不可把领前值减单价伪作领后实读。
-                value,conflict,present=offer.result_balance(frame)
-                if conflict or present and value is None or value!=after:
-                    raise RuntimeError("单领成功页实读精力与回执不一致，保留待核")
             token.validate(action,after)
             # Session 在同一笔事务内复核原待核行、单价、份数和回执，提交后立即结清内存。
             return session.read(ctx,after,received=after is None,settled=after is not None,

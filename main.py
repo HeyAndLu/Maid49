@@ -98,7 +98,22 @@ def main():
                 print("本次按顺序执行  "+" → ".join(selected.get(k,tasks.task(k).name) for k in plan))
             if tasks.monthly.enabled(flags.run,options,plan):
                 print(tasks.monthly.NOTICE)
-            result=tasks.execute(flags.run,threading.Event(),print,settings=options,plan=plan,recover=flags.recover)
+            # --run 与主页共用贯穿预检、战斗、回程的急停。只读查询和主页不经此分支。
+            stop=threading.Event()
+            watch=session_guard.Emergency(stop)
+            try:
+                try:
+                    watch.start()
+                except RuntimeError as error:
+                    if watch.pressed:
+                        raise desktop.Stopped(desktop.STOP_MESSAGES["f9"]) from error
+                    raise
+                result=tasks.execute(flags.run,stop,print,settings=options,plan=plan,recover=flags.recover)
+            finally:
+                # 注销时还会排空最后的按键。看护或松键告警须优先于普通的主动停止。
+                watch.close()
+            if watch.pressed:
+                raise desktop.Stopped(desktop.STOP_MESSAGES["f9"])
             print(result)
             if registry.coffee_unmet(flags.run,result) or registry.vine_lost(flags.run,result):
                 return tasks.EXIT_FAILED

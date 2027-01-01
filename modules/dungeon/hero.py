@@ -71,7 +71,7 @@ def opening_prompt(page):
 
 def gate(page,name,category,center):
     """沙漏附近只允许与唯一的开启提示交互。偏离中央时必须另有正下方的副本分类。"""
-    if not page.safe().world() or page.has("取消","确认","领取奖励","对话","挑战中","击败所有敌人"):
+    if not page.safe().world() or page.conversation_prompt() or page.has("取消","确认","领取奖励","挑战中","击败所有敌人"):
         return None
     # 近距离测试站在右边时标题中心为 (414,85)，分类中心为 (415,137)，没有方向键纠正需求。
     title=locating.page_label(page,(name,),(314,36,1608,535))
@@ -85,10 +85,10 @@ def gate(page,name,category,center):
 
 def hourglass(page, action):
     """传送后同步核对标题、副本类型、当前交互。未看见唯一开启提示时绝不按 F。"""
-    if not page.safe().world() or page.has("取消","确认","领取奖励","对话","挑战中","击败所有敌人"):
-        return None
     if action=="hero_open":
         return gate(page,NAME,"手法积累",(490,90,1330,535))
+    if not page.safe().world() or page.conversation_prompt() or page.has("取消","确认","领取奖励","挑战中","击败所有敌人"):
+        return None
     title=locating.page_label(page,(NAME,),(490,90,1330,535))
     if not title:
         return None
@@ -120,11 +120,7 @@ def run(ctx, *, from_city=False,tier=None,seek_reward=False,quota=None):
     else:
         tier=panels.navigate(ctx,NAME,from_city=from_city,tier=tier)
     from modules.dungeon.repeat import dungeon_recovery
-    done,result=dungeon_recovery.fight(ctx,boss=True)
-    if quota is not None:
-        # 连刷在公共寻奖入口独立核实本局奖励，不能把回到探索画面当成胜利。
-        return result+"。等待核实本场奖励"
-    if seek_reward:
-        # 单场也先核实白标或领取交互，只接近，不打开费用窗口。
-        return dungeon_recovery.after_win(ctx,NAME,tier)
-    return result+"。没有领取或再战"
+    done,result=dungeon_recovery.fight(ctx,boss=True,quota=quota)
+    from modules.dungeon import materials
+    return materials.finish_battle(ctx,NAME,quota.tier if quota is not None else tier,
+                                   quota=quota,seek_reward=seek_reward)

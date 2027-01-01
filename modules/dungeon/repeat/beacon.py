@@ -1,4 +1,4 @@
-"""实战锻炼结束后的短程寻路。移动到白色奖励点并只打开选项，不确认任何费用。"""
+"""普通副本战后共用的短程寻路。移动到白色奖励点并只打开选项，不确认任何费用。"""
 from modules.dungeon import click_result, reading
 from modules.recovery import incidents, retrying
 from dataclasses import dataclass, field
@@ -333,7 +333,7 @@ def _locate(frame):
 _SEEK_REGIONS=tuple(position.expand(box) for box in (
     (47,40,337,135),(30,216,430,311),(708,177,1197,307),
     (619,352,1540,705),(619,705,1380,858),(719,897,1240,1027)))
-_CONFLICTS=("取消","确认","暂停","开启历练","进入历练","对话","交谈","击败所有敌人","挑战失败",
+_CONFLICTS=("取消","确认","暂停","开启历练","进入历练","击败所有敌人","挑战失败",
             "放弃奖励","历练成功","消耗","花费","重新挑战","点击空白区域关闭")
 
 @_same_frame
@@ -343,33 +343,81 @@ def seek_page(frame):
 
 
 
+# 只用于战后探索场景的 F 行。周本的价签、真正提交领取的按钮不经这里放宽。
+_REWARD_BOX=(1051,540,1153,590)
+_REWARD_WORD="领取奖励"
+
+
+def _caption(word):
+    """命中完整提示或只漏、错、多一个字。F 键和图标有时被识字器并入行首。"""
+    word=word.lstrip("FfＦｆ")
+    if word.startswith(("不","未","已","去","无","否","放弃")) or word.endswith(("吗","否")):
+        return False
+    if word==_REWARD_WORD:
+        return True
+    if not re.fullmatch(r"[一-鿿]{3,5}",word):
+        return False
+    if len(word)==4:
+        return sum(a==b for a,b in zip(word,_REWARD_WORD))>=3
+    long,short=(word,_REWARD_WORD) if len(word)>4 else (_REWARD_WORD,word)
+    return any(long[:i]+long[i+1:]==short for i in range(len(long)))
+
+
 def _reward_row(label):
-    """F 右侧第一行的可读区域，由原 1051 至 1153 字框和相邻行边界限定。"""
-    return bool(label and label.text=="领取奖励" and position.inside(label.x,label.y,(1051,540,1153,590)))
+    """供原有周本精读使用。按 F 的普通交互与确认领取不共享判据。"""
+    return bool(label and label.text==_REWARD_WORD and position.inside(label.x,label.y,_REWARD_BOX))
+
+
+def _prompt_row(label):
+    return bool(label and position.inside(label.x,label.y,_REWARD_BOX) and _caption(label.text))
 
 
 def same_prompt(first,second):
-    """两帧均经整列排他和双框核实，比较同一交互行，框心不代表文字的实测中心。"""
-    return _reward_row(first) and _reward_row(second)
+    """对照同一行的语义。扩区或局部补读引起的字框平移不否决已定位的 F。"""
+    return _prompt_row(first) and _prompt_row(second)
 
 
-def _unique_reward(page,*,corroborated=False):
-    """只接受探索栏旁的单行领取提示，排除相邻操作、同名按钮和已打开的弹窗。"""
-    if not page.safe().world() or page.blocking_notice() or page.has(*_CONFLICTS):
-        return None
-    target=locating.unique(page,("领取奖励",),(1051,540,1153,590),minimum=.55 if corroborated else .65)
-    if not target or sum("领取奖励" in t.text for t in page.labels)!=1:
-        return None
-    if any(t is not target and target.x-107<t.x<target.x+438 and target.y-90<=t.y<target.y+141
-           and not position.interaction_icon(t,target) for t in page.labels):
-        return None
-    return target
+def _conflict(page):
+    """只排除确有另一项动作的页面，说明文字和键帽不算第二个目标。"""
+    return (page.blocking_notice() or page.conversation_prompt()
+            or page.has(*_CONFLICTS,"开启对话","是否领取","获取2倍奖励"))
+
+
+_ACTION=re.compile(r"^(?:[FfＦｆ])?(?:领取|放弃|进入|打开|交互|调查|对话|交谈|拾取|退出|挑战|前往|开启|离开|提交|查看|购买)")
+
+
+def _other_action(page,target):
+    support=target.bounds or target.sample
+    for item in page.labels:
+        if item is target or not position.inside(item.x,item.y,(1035,470,1330,690)):
+            continue
+        if (position.interaction_icon(item,target) or item.text in ("F","f")
+                or not re.search(r"[一-鿿]{2}",item.text)):
+            continue
+        # 不同区域的 OCR 可能把同一行读成两个略有区别的字符串。
+        area=item.bounds or item.sample
+        if support and area:
+            l,t,r,b=support
+            x,y,u,v=area
+            if (min(r,u)>max(l,x) and 2*(min(v,b)-max(t,y))>=min(v-y,b-t)
+                    and (_caption(item.text) or item.text in _REWARD_WORD)):
+                continue
+        # 距离、回血横幅和场景说明不属于交互。只拦另一行奖励或可执行选项。
+        if _caption(item.text) or (vision.PAGE_SCORE<item.confidence<=1 and
+                _ACTION.match(item.text)):
+            return True
+    return False
 
 
 def prompt(frame,page):
-    """只以原页唯一实读行与同帧完整交互互证，不要求两个检测框的中心点一致。"""
-    target=_unique_reward(page,corroborated=True)
-    return target if target and same_prompt(target,interaction(frame)) else None
+    """战后交接和返回菜单都以本帧实际 F 行为准，不再先要求大框逐字命中。"""
+    if _conflict(page.safe()) or not page.world():
+        return None
+    if not (any(_prompt_row(t) for t in page.labels) or _key_visible(frame) or page.has("领取","奖励")):
+        return None
+    # 同框确认过的提示复用到导航；不把任意探索页上的「奖励」当成目标。
+    label=interaction(frame)
+    return label if label and not _other_action(page,label) else None
 
 
 @_same_frame
@@ -381,7 +429,7 @@ def _key_visible(frame):
 
 @_same_frame
 def interaction(frame):
-    """只返回双框、整列及探索状态一致的领取提示。移动时的疑似提示不能借此授权按 F。"""
+    """只返回本帧探索场景的实读交互。移动时的刹车信号本身不提供按 F 依据。"""
     return _read_interaction(frame)
 
 
@@ -401,36 +449,58 @@ def reward_text(frame,minimum=.65,*,target=None):
     return min(matches) if len(matches)>=2 else 0.
 
 
-def _read_interaction(frame):
-    """双框文字与同一交互行互证，返回实读坐标。裁切偏移不产生第二个操作目标。"""
-    key_visible=_key_visible(frame)
-    l,t,r,b=position.expand((1046,535,1159,596))
-    if not key_visible and cv2.countNonZero(cv2.inRange(frame[t:b,l:r],(161,161,161),(255,255,255)))<42:
+@_same_frame
+def _interaction_band(frame):
+    # 以游戏客户区的 F 栏为基准，同时包含相邻交互行。缺项才在原帧补读。
+    return vision.sections(frame,(position.expand((905,455,1370,705)),)).safe()
+
+
+def _from_key(frame):
+    """以实测 F 键为锚读取右侧一行。文字框只供按键判断，绝不当作点击坐标。"""
+    caps=position.f_glyphs(frame) or position.interaction_caps(frame)
+    if len(caps)!=1:
         return None
-    world=vision.exploration(frame)
-    if not world:
+    x,y=caps[0]
+    box=(x+99,y-21,x+219,y+21)
+    word,score=vision.words_at(frame,box)[0]
+    if not (vision.PAGE_SCORE<score<=1 and _caption(word)):
+        return None
+    row=vision.Label(word,x+159,y,score,sample=box)
+    return row if _prompt_row(row) else None
+
+
+def _read_interaction(frame):
+    """先读探索页当前行。完整文字一次通过，错一字借同排 F 键确认。"""
+    key=_key_visible(frame)
+    l,t,r,b=position.expand((1046,535,1159,596))
+    if not key and cv2.countNonZero(cv2.inRange(frame[t:b,l:r],(161,161,161),(255,255,255)))<42:
+        return None
+    if not vision.exploration(frame):
         return None
     vision.require_frame(frame)
-    if not key_visible:
-        # 远处的白色光圈常让整块亮度达标。先查可能出现交互的整行，缺键帽又无文字时
-        # 不必在每次迈步前反复查六个页面分区。只要有候选、冲突或残字仍走原完整复核。
-        local=vision.sections(frame,(position.expand((909,523,1326,608)),)).safe()
-        if (not local.blocking_notice() and not local.has(*_CONFLICTS)
-                and not any(re.search(r"[一-鿿]|^[Ff]$",i.text) for i in local.labels)
-                and not reward_text(frame)):
-            return None
-    page=seek_page(frame)
-    target=_unique_reward(page,corroborated=True)
-    strength=reward_text(frame,target=target)
-    if not target:
-        if not strength and not page.has("领取奖励"):
-            return None
-        if page.blocking_notice() or page.has(*_CONFLICTS):
-            raise RuntimeError("领取处出现其它提示，已停止寻路，未按 F")
-        raise PromptDrift("奖励交互仍在显现，停在原地核对")
-    if not strength:
-        raise PromptDrift("领取提示未通过行内双框核实，未按 F")
-    return vision.Label(target.text,target.x,target.y,min(target.confidence,strength),bounds=target.bounds)
+    page=_interaction_band(frame)
+    if _conflict(page):
+        return None
+    rows=[item for item in page.labels if _prompt_row(item)]
+    target=max(rows,key=lambda item:item.confidence,default=None)
+    if target and _other_action(page,target):
+        raise PromptDrift("奖励行旁还有其他交互，停步重新定位",reason="rw_choices")
+    if target and vision.PAGE_SCORE<target.confidence<=1:
+        if (target.text.lstrip("FfＦｆ")==_REWARD_WORD
+                or any(position.linked_key(k,target.bounds) for k in position.interaction_caps(frame))):
+            return target
+    # 第一轮只有残字或行框没切出来时，才按真实键帽取小框。大框和小框择一成功即可。
+    if target or key or page.has("领取","奖励"):
+        extra=_from_key(frame)
+        if extra:
+            if _other_action(page,target or extra):
+                raise PromptDrift("相邻交互仍未区分",reason="rw_choices")
+            return extra
+        # 场景说明有时也含“奖励”两个字。只为本行的残片停步，不挡住仍能定位的白标。
+        if target or any(position.inside(t.x,t.y,_REWARD_BOX) and (
+                t.text.lstrip("FfＦｆ") in ("领取","取奖","奖励","领奖","领取奖","取奖励")) for t in page.labels):
+            raise PromptDrift("奖励行缺字或置信度不足，原地补读",reason="rw_text")
+    return None
 
 
 def rim_arrow(frame,aim):
@@ -679,7 +749,10 @@ def advance(ctx,key,duration):
 
 
 class PromptDrift(SeekChanged):
-    """交互文字或位置已失效。停步上报，绝不重按交互。"""
+    """交互暂未成行，记录能让下一步区分问题的固定原因。"""
+    def __init__(self,message,*,reason="rw_cover"):
+        super().__init__(message)
+        self.reason=reason
 
 
 class _Reposition(RuntimeError):
@@ -699,69 +772,81 @@ def _motion(ctx,error,*,sent_count,interaction=False):
 
 
 
-def _finish(ctx,frame,label,steps,open_options,*,budget=None):
-    """按当前交互帧、总步数和打开选项的授权返回结果。寻路传入共享预算，原地接回仍复查文字。"""
-    if budget is not None:
-        budget.check(ctx)
-    # 包括原地接回和只接近模式，都不能用一张未经同帧双框及整列核对的页面宣告到达。
-    if not label or vars(ctx).get("_reward_opened"):
-        incidents.signal(ctx,"dungeon_return",frame=frame)
-        raise PromptDrift("奖励已打开或原提示失效，未按 F")
-    record_reward(ctx,"rw_prompt")
-    record_reward(ctx,"rw_prompt_wait")
-
-    def prompt_frame(image):
-        if budget is not None:
-            budget.check(ctx)
-        try:
-            current=interaction(image)
-        except PromptDrift:
-            return None
-        return image if same_prompt(label,current) else None
-
-    deadline=budget.deadline(ctx) if budget is not None else None
-    # 站稳后实际 F 行已读清，直接交给临按复核；旧帧或交互不清时仍只在原位置复读。
-    stable=reading.confirmed(ctx,prompt_frame,initial=frame,deadline=deadline,code="dungeon_return")
-    if stable is None:
-        record_reward(ctx,"rw_shift")
-        incidents.signal(ctx,"dungeon_return")
-        raise PromptDrift("停步后未核实同一领取提示，未按 F")
-    if not open_options:
-        record_reward(ctx,"rw_arrived")
-        return f"已走 {steps} 步，已到奖励点，未打开选项、未领取"
-    if budget is not None:
-        budget.check(ctx)
-    if stable is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch or ctx._watch.held.active:
-        incidents.signal(ctx,"motion",frame=stable,sent_count=0)
+def _press_open(ctx,frame,repeated):
+    """按 F 只打开选择页。临按撤销未送达可重新定位，已送达必须先读后继。"""
+    if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch or ctx._watch.held.active:
         raise _Reposition("领取提示在交互前已失效，未按 F")
     ctx._seek_marker=None
-    ctx._seek_prompt=stable
+    ctx._seek_prompt=frame
     sent=ctx.delivered
     try:
-        record_reward(ctx,"rw_open")
+        record_reward(ctx,"rw_repress" if repeated else "rw_open")
         ctx.key("interact",.065)
     except SeekChanged as error:
         _motion(ctx,error,sent_count=ctx.delivered-sent,interaction=True)
         if ctx.delivered==sent and not vars(ctx).get("_reward_opened"):
             raise _Reposition("交互尚未送达，撤销旧提示") from error
-        ctx._reward_opened=True
         if ctx.delivered!=sent+1:
-            raise RuntimeError("交互发送状态不清，只保留当前现场，不重复按 F") from error
+            raise RuntimeError("交互发送状态不清，未重复按 F") from error
     finally:
         ctx._seek_prompt=None
         if ctx.delivered!=sent:
-            ctx._reward_opened=True  # 包括送达后的松键异常，不得回到寻奖入口
-    # 领取和寻路共用同一次价签识别，避免按 F 后连续读两遍。
+            ctx._reward_opened=True
     if ctx.delivered!=sent+1:
         incidents.signal(ctx,"dungeon_return",pending=True)
         raise RuntimeError("未核实打开选项的投递次数，未再按 F")
     record_reward(ctx,"rw_opened")
+
+
+def _finish(ctx,frame,label,steps,open_options,*,budget=None):
+    """复用本场 F 行，实际按键仍由输入层检查新图。检查未打开才允许补按一次。"""
     from modules.dungeon.repeat import supplies
-    with click_result.outcome(ctx) as outcome:
-        supplies.wait_offer(ctx)
-        outcome.confirm(ctx._frame)
-    record_reward(ctx,"rw_offer")
-    return f"已走 {steps} 步，打开了奖励选择页，未领取"
+    # 已经走到交互点，移动时限不再阻挡按键和回读。仍响应任务时限、F9 和窗口变更。
+    ctx.check()
+    if not label or vars(ctx).get("_reward_opened"):
+        incidents.signal(ctx,"dungeon_return",frame=frame)
+        raise PromptDrift("奖励已打开或原提示失效，未按 F")
+    record_reward(ctx,"rw_prompt" if label.text==_REWARD_WORD else "rw_similar")
+    reading.evidence(ctx,frame,"领取",_REWARD_BOX,target=label if label.bounds else None,checked=True,target_valid=True)
+    if not open_options:
+        record_reward(ctx,"rw_arrived")
+        return f"已走 {steps} 步，已到奖励点，未打开选项、未领取"
+
+    if budget is None:
+        budget=SeekBudget.begin(ctx)
+    while budget.presses<2:
+        # 未送达才重定位。两次实际送达共用本场计数，原关传送找回同一奖励也不会重置。
+        try:
+            _press_open(ctx,frame,bool(budget.presses))
+        except _Reposition:
+            def locate_original(image):
+                try:
+                    current=interaction(image)
+                except PromptDrift:
+                    return None
+                return current if same_prompt(label,current) else None
+            fresh=reading.confirmed(ctx,locate_original,deadline=min(ctx.end,time.monotonic()+3))
+            if not fresh:
+                raise Unreachable("原交互已移动且暂未找回，转交原场恢复")
+            frame,label=ctx._frame,fresh
+            _press_open(ctx,frame,bool(budget.presses))
+        budget.presses+=1
+        with click_result.outcome(ctx) as outcome:
+            if supplies.wait_offer(ctx,original=label):
+                outcome.confirm(ctx._frame)
+                record_reward(ctx,"rw_offer")
+                return f"已走 {steps} 步，打开了奖励选择页，未领取"
+            # wait_offer 已排除报价及展开动画，并在本次输入后的新帧认回同一行。
+            frame=ctx._frame
+            ctx._reward_opened=False
+            ctx._reward_panel=None
+            outcome.code="same_page"
+            outcome.fail(frame)
+        if budget.presses<2:
+            ctx.log("奖励选项未打开，原场领取提示仍在，补按一次 F")
+            ctx.check()
+    record_reward(ctx,"rw_failed")
+    raise PromptExhausted("补按 F 仍在原奖励点，转交副本重进")
 
 
 # 原标在等待 F 的过程中已重新出现，只能回主循环重新定位，不代表到达或领取。
@@ -780,8 +865,8 @@ def _late_prompt(ctx,budget,open_options):
         if vision.exploration(frame) and locate(frame) and not _possible_reward(frame):
             vision.require_frame(frame)
             page=seek_page(frame)
-            if (page.world() and not page.blocking_notice() and not page.battle_objective()
-                    and not page.has(*_CONFLICTS,"领取奖励","放弃","是否","开启对话")):
+            if (page.world() and not page.battle_objective()
+                    and not _conflict(page) and not page.has("领取奖励","放弃","是否")):
                 return frame,None
         return None
 
@@ -841,6 +926,10 @@ def map_shift(before,after):
 class Unreachable(RuntimeError):
     """已明确判定本场寻路异常。出口由公共层审核，仅传回错误。"""
 
+class PromptExhausted(Unreachable):
+    """打开选项未成功，原场补按已用尽。交给副本重进，不再重复交互。"""
+
+
 @dataclass
 class SeekBudget:
     """保存一次寻奖的起点、初始失焦等待量、已核实奖励时的焦点序号和累计操作数。"""
@@ -849,6 +938,7 @@ class SeekBudget:
     verified_epoch: int | None
     steps: int = 0
     turns: int = 0
+    presses: int = 0
 
     @classmethod
     def begin(cls,ctx):
@@ -907,15 +997,16 @@ def seek(ctx, *, open_options=True, budget=None):
         except (PromptDrift,vision.TimedOverlay) as error:
             incidents.signal(ctx,"dungeon_return",frame=getattr(error,"frame",None),error=error)
             raise
-    raise RuntimeError("原场寻奖临按多次变化，已停止移动，未重发交互")
+    raise Unreachable("原场寻奖临按多次变化，交给副本纠错")
 
 def _target(ctx,budget,*,initial=None):
     """只在松键后找同一白标的相邻双帧，遇到清楚的领取提示立即交给交互核验。"""
     previous=None
     reason="rw_scene"
+    blocked=None
 
     def probe(frame):
-        nonlocal reason
+        nonlocal reason,blocked
         budget.check(ctx)
         reason="rw_scene"
         if not vision.exploration(frame):
@@ -923,9 +1014,15 @@ def _target(ctx,budget,*,initial=None):
             return None
         try:
             label=interaction(frame)
-        except PromptDrift:
-            reason="rw_cover"
+        except PromptDrift as error:
+            reason=error.reason
+            record_reward(ctx,reason)
+            # 同一处歧义已经局部补读，又在新帧复现时，换恢复路径，不把五轮延时原样跑遍。
+            if blocked==reason:
+                return frame,error,None
+            blocked=reason
             return None
+        blocked=None
         if label:
             return frame,label,None
         aim=locate(frame)
@@ -960,15 +1057,18 @@ def _target(ctx,budget,*,initial=None):
     found=reading.confirmed(ctx,probe,initial=initial,deadline=budget.deadline(ctx),same=same,pause=.05,
                             ready=lambda item:item[1] is not None,code="dungeon_return",waiting=clearing)
     if found:
+        if isinstance(found[1],PromptDrift):
+            found[1].frame=found[0]
+            raise found[1]
         return (*found,previous)
     budget.check(ctx)
     record_reward(ctx,reason)
     if reason=="rw_missing" and (budget.verified_epoch==ctx.focus_epoch or budget.steps or budget.turns):
         record_reward(ctx,"rw_lost")
         raise Unreachable("停步补读后宝箱和领取提示均已离开视野")
-    if reason=="rw_cover":
-        raise PromptDrift("交互遮挡仍未消失，未按 F")
-    raise RuntimeError("未核实唯一且稳定的本场奖励标志，未移动或重打")
+    if reason in ("rw_cover","rw_choices","rw_text"):
+        raise PromptDrift("交互行仍未出现，未按 F",reason=reason)
+    raise Unreachable("本场奖励标志未稳定，交给副本纠错")
 
 
 
@@ -1007,7 +1107,7 @@ def _approach(ctx,*,open_options,budget,initial=None):
             if result is False or ctx.focus_epoch!=epoch:
                 continue
             incidents.signal(ctx,"dungeon_return")
-            raise RuntimeError("当前位置出现其他交互，未继续靠近或重打")
+            raise PromptDrift("交互位置未能读清，转交副本纠错",reason="rw_choices")
         view=_in_view(first,frame,old,aim)
         # 光弧扫过时亮心可能暂缺一帧。单帧只让角色停下补证，不能按它迈步，也不要立刻大幅转身。
         if (not view and ring_wait<2 and not aim.meters and aim.y<137+position.RADIUS*.375
@@ -1103,7 +1203,7 @@ def _approach(ctx,*,open_options,budget,initial=None):
         else:
             stuck=unread=0
         if unread and stuck+unread>=3:
-            # 缺地图纹理不能证明卡住。达到原来的三步保护线后只读补证，不额外走动或据此重开。
+            # 缺少地图纹理先补看交互和距离，没有进展才交给原关纠错。
             def progress(image):
                 if ctx.focus_epoch!=epoch:
                     return True
@@ -1123,7 +1223,7 @@ def _approach(ctx,*,open_options,budget,initial=None):
                 shift=map_shift(anchor,image)
                 return True if shift is not None and shift>=1.15 else None
             if not reading.confirmed(ctx,progress,initial=frame,deadline=budget.deadline(ctx),code="dungeon_return"):
-                raise RuntimeError("连续短步后缺少可靠的位移证据，已停步，未判定卡住或重打")
+                raise Unreachable("连续短步后仍未读到位移或交互，转交副本纠错")
             anchor=last=None
             stuck=unread=0
             continue
@@ -1172,8 +1272,10 @@ def _possible_reward(frame):
     # 探索状态时复核本帧交互带；距离不是一个操作。真实交互仍须逐行核实才能按 F。
     if not vision.exploration(frame) or not locate(frame):
         return True
-    page=vision.sections(frame,(position.expand((900,530,1240,598)),)).safe()
-    if page.blocking_notice() or page.has(*_CONFLICTS):
+    page=_interaction_band(frame)
+    if _conflict(page):
         return True
-    return any(not re.fullmatch(r"[0-9]{1,3}m",item.text,re.I)
-               and (item.text.upper()=="F" or re.search(r"[一-鿿]",item.text)) for item in page.labels)
+    # 距离、场景说明或单独的 F 字形不代表已走到奖励点。刹车后只看对应交互栏里的选项。
+    return any(position.inside(item.x,item.y,(1035,530,1330,600))
+               and (_ACTION.match(item.text) or _caption(item.text) or item.text in ("奖励","领奖"))
+               for item in page.labels)

@@ -41,7 +41,7 @@ def _review_seek(proof,fresh,point,moving):
             raise SeekChanged("已找回白标，重新对准")
         return
     if proof.kind=="奖励交互":
-        # 真正按 F 之前必须重新读两个裁剪框，移动和开启奖励不能互借凭据。
+        # 临按新图复用同一套 F 行识别，移动和打开面板不能互借凭据。
         _require(not moving)
         if not beacon.interaction(fresh):
             raise SeekChanged("奖励文字暂时消失，未按 F")

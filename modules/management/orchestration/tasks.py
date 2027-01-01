@@ -426,6 +426,12 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
         ledger=receipts.Ledger() if kinds else None
         if ledger is not None:
             ledger.require_clear(kinds,preflight=True)
+        # 所有普通本入口在同一处预载。此时预检已交还窗口，战斗控制器尚未取得输入资格。
+        if (task_id in (*sequence.DUNGEONS,"repeat","seek","reward_reach")
+                or task_id=="sequence" and any(key in sequence.DUNGEONS for key in plan)
+                or task_id=="daily_plan" and any(not row.hotel for row in plan.rows)):
+            from modules.recovery import failure_scene
+            failure_scene.prepare_battle(history,stop,log)
         game=desktop.locate(restore=active and settings.focus_game,stop=stop,expected_game=expected_game or original)
         # 手动切回到进入独占区之间也允许同一原窗平移。直到正式交接结束，始终锁定原进程及尺寸。
         prior=expected_game or original
@@ -486,8 +492,9 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
             ctx.end+=420*limit
         ctx.case_order=case_order
         ctx.cycle_owner=expected_account
-        if (task_id in ("repeat","daily_plan") or settings.approach and
-                (battle_task or task_id=="sequence" and any(k in sequence.DUNGEONS for k in plan))):
+        # 原场回收和原关重进都可能发生在尚未迈步时。试跑不重开，沿用单场预算。
+        if (battle_task or task_id=="daily_plan" or task_id=="sequence" and trial_rows is None
+                and any(k in sequence.DUNGEONS for k in plan)):
             from modules.dungeon.repeat import dungeon_recovery
             ctx.end+=dungeon_recovery.EXTRA_SECONDS
         ctx.preferences=prefs

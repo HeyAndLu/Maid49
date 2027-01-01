@@ -10,6 +10,10 @@ LIMIT=2
 MAX_BACK=6
 # 仅开局明确续玩时返回。保留原页不等于已经观察到主菜单，调用方另核同号登记。
 KEPT_HOTEL=object()
+# 寻奖已确认原场交互未生效且补按用尽。保留所有离场复核，只不再交还同一个 F。
+_SEEK_EXIT=object()
+# 不要求靠近的单场可以交回白标，由原场判据验证相邻两帧，不授权 F。
+STILL_REWARD=object()
 # 只取国服 1080p 已有导航的页名、交互、菜单、提示、地图与战斗目标区。账号和聊天不参与。
 _ZONES=((44,13,340,206),(42,209,410,327),(1360,15,1814,132),(472,430,649,520),
         (365,546,870,648),(627,337,1355,716),(1350,728,1854,1043),(711,897,1269,1031))
@@ -395,8 +399,11 @@ def defeat_button(frame):
 
 
 def _defeat_available(ctx):
-    """只在未开始新任务的旧失败页，或正在交由公共重开的同号周本失败页退出。"""
+    """只在开局前的旧失败页，或公共重开绑定的同号原场失败页退出。"""
     state=vars(ctx)
+    if state.get("_dungeon_defeat"):
+        from modules.dungeon.repeat import dungeon_recovery
+        return dungeon_recovery.defeat_allowed(ctx)
     if ctx.claim_attempted or state.get("_sent") or state.get("_reward_opened"):
         return False
     if ctx.task_id=="preflight":
@@ -765,9 +772,33 @@ def _coffee_city(page,frame):
     return "室内探索" if page.indoors() else ""
 
 
+def _seek_layer(frame,seek):
+    """原场战后只区分所在层和能否打开菜单。看见宝箱或模糊 F 行不等于已经领过。"""
+    from modules.dungeon.repeat import beacon
+    from modules.session.navigation import field
+
+    # 复用寻奖原有的探索栏、交互区、战斗目标和报价区。临按仍在新图核实，不认旧画面。
+    page=beacon.seek_page(frame)
+    if (not page.world() or page.main_menu() or _navigation_blocked(page)
+            or page.has(*beacon._CONFLICTS,"战斗中","挑战中","再来一次","单份","双份","获取奖励","倍奖励")
+            or not vision.clear_frame(frame)):
+        return None
+    # 只允许探索交互行上的领取字样。异位按钮、报价或其他弹窗仍须保留。
+    if any("领取" in row.text and not position.inside(row.x,row.y,beacon._REWARD_BOX) for row in page.labels):
+        return None
+    if seek is not _SEEK_EXIT:
+        try:
+            label=beacon.interaction(frame)
+        except beacon.PromptDrift:
+            # 原场已按轮次补读，交互字不完整只撤销 F，不撤销探索页的菜单键。
+            label=None
+        if label or seek is STILL_REWARD and beacon.locate(frame):
+            return "原奖励"
+    return "探索" if field.target(page,"menu",frame) else None
+
+
 def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=False):
     """输入当前帧、同一副本名和战后标志，返回已辨明的页面类别。未知页、弹窗、战斗均无按键资格。"""
-    from modules.dungeon.repeat import beacon
     from modules.management.energy import energy
     from modules.session.navigation import field
     from modules.dungeon import gear
@@ -875,6 +906,8 @@ def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=Fa
         if city!="":
             return city
     world=None if opening else vision.exploration(frame)
+    if seek and world:
+        return _seek_layer(frame,seek)
     # 快路均未确认时一次识别扩展区。无关标题出现也不能截断其他控件和遮挡检查。
     regions=tuple(vision.text_area(zone) for zone in _ZONES[:3])
     regions+=tuple(position.expand(zone) for zone in _ZONES[3:])
@@ -957,19 +990,8 @@ def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=Fa
             return None
     if world:
         page.safe()
-        if seek and (page.has("开启历练","交谈","对话","暂停","历练成功","消耗","是否")
-                     or len(beacon.page_pairs(frame))>1):
-            return None
         if not page.world() or page.has("消耗","战斗中","挑战中","进入历练","放弃","领取"):
-            if seek and page.has("领取奖励") and beacon.interaction(frame):
-                return "原奖励"
             return None
-        # 迟到交互优先交回本场寻奖。仅靠疑似键帽不得用 Esc 误关正在展开的领奖页。
-        if seek:
-            if beacon.interaction(frame):
-                return "原奖励"
-            if beacon._possible_reward(frame) or page.has("进入历练"):
-                return None
         if field.target(page,"menu",frame) and not page.main_menu():
             return "探索"
         return None
@@ -1123,7 +1145,8 @@ def _menu_transition(ctx,layer,sent_at,deadline):
     return retrying.observe(ctx)
 
 
-def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=False,keep_hotel=False):
+def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=False,keep_hotel=False,
+            prompt_exhausted=False):
     """开局从当前帧进菜单，不占业务纠错次数。普通纠错仍最多两轮，寻奖途中找回奖励返回假。"""
     if handoff and (opening or seek or mail_only or not vars(ctx).get("_menu_owner")
                     or vars(ctx).get("_menu_window")!=(ctx.game.pid,ctx.game.hwnd)
@@ -1137,6 +1160,8 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
     ctx.check()
     if not _ready(ctx):
         raise RuntimeError("当前有在途操作或未核实的状态，未执行主菜单纠错")
+    if seek and prompt_exhausted:
+        seek=_SEEK_EXIT
     count=getattr(ctx.stop,"_maid49_menu_returns",0)
     started=False
     origin=_scope(ctx)
@@ -1219,11 +1244,11 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
                         if actual:
                             stage=actual
                             return "选阶"
-                if handoff or opening and "探索" in seen:
+                if handoff or (opening or seek) and "探索" in seen:
                     from modules.session.preflight import arrival
                     # 已从城市送达 Esc 后只等同一窗口的菜单，不得再退一层或重按关掉它。
                     identified=arrival.main_menu(frame)
-                    menu_only=coffee_menu or opening and "探索" in seen
+                    menu_only=coffee_menu or (opening or seek) and "探索" in seen
                     if not identified and menu_only:
                         local=vision.sections(frame,(vision.text_area((364,420,872,647)),))
                         identified=local.main_menu()
@@ -1293,13 +1318,13 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
                             overlay.diagnose(ctx,frame,"主菜单")
                 initial=None
             else:
-                # 已有完整页面和遮挡证据的普通退层，临按仍复核同一层。寻奖、结算和询问保留双帧。
+                # 完整探索和原场交互由临按看护再取新图。结算和询问保留双帧。
                 def settled(found):
                     # 仅离店已核实的同一张整页可直接交给临按看护。换图后仍按原规则核对探索。
                     if (coffee_arrival is not None and ctx._frame is coffee_arrival[1]
                             and found in ("探索","室内探索")):
                         return True
-                    return found=="主菜单" or (not seek and found in (
+                    return found=="主菜单" or (seek and found in ("原奖励","探索")) or (not seek and found in (
                         "待办","城中漫游","历练列表","邮件","阶段","行令","地产","设置","模式下拉",
                         "咖啡列表","峰值营业列表","工坊规则","红藤大厅","包厢列表","城中动向","万能事务"))
                 try:
@@ -1403,7 +1428,8 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
                         or not _ready(ctx)):
                     raise RuntimeError("遇到未核实的离店询问，未操作")
                 ctx.log("确认是工坊列表的离店提示，复核两侧按钮后返回主菜单")
-            if not opening and not handoff and not started:
+            # 寻奖的重进次数已由 restart.run 按本场限制，不能再被其他导航的退层次数耗尽。
+            if not opening and not handoff and not seek and not started:
                 if count>=LIMIT:
                     feedback.detail(ctx,"menu_limit")
                     raise RuntimeError("已从主菜单纠错两次，仍未完成当前项，未再次重试")
@@ -1569,6 +1595,7 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
 
 def route(ctx,operation,*,stage=None):
     """只重试显式登记的导航片段 operation，沿用原参数和控制器。战斗、结算与整单执行不得作为回调。"""
+    from modules.recovery import restart
     if vars(ctx).get("_opening_route") or vars(ctx).get("run_record") is None:
         return operation()
     phase=ctx.phase
@@ -1610,6 +1637,9 @@ def route(ctx,operation,*,stage=None):
                     raise RuntimeError("返回主菜单后原任务状态已经变化，未重新执行") from error
                 ctx.phase=phase
         raise RuntimeError("已从主菜单纠错两次，仍未完成当前项")
+    except restart.OriginalReward:
+        # 原场已经接回，交还该场的结果，不把正常交接记为导航异常。
+        raise
     except Exception as error:
         if not ctx.stop.is_set():
             incidents.signal(ctx,"exception",error=error)

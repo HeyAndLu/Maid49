@@ -10,6 +10,17 @@ HOTEL_RESTART=True
 CLOSED_FAILURE=object()
 
 
+class OriginalReward(RuntimeError):
+    """普通副本退出途中已接回原场。单场只到达，连刷只打开报价，均不代表领取或结账。"""
+
+    def __init__(self,ctx,result):
+        super().__init__(result)
+        self.owner=vars(ctx).get("_round_owner")
+        self.panel=vars(ctx).get("_reward_panel")
+        self.action=vars(ctx).get("_last_click")
+        self.result=result
+
+
 class PlayError(RuntimeError):
     """已经过玩法判据确认的本局错误。通用异常、输入保护和不明消费均没有重开资格。"""
     code=""
@@ -273,6 +284,7 @@ def run(ctx,game,*,target,play,leave,reopen,finish_failure=None):
     """运行一局。首次明确玩法错误可退出并同关新开一次，第二次绝不再开。
 
     play 只运行已开局的场次。leave 和 reopen 完成后须严格返回 True。
+    普通副本在离场或原关传送后接回本场时，用 OriginalReward 中止导航，直接交回本场结果。
     仅咖啡可传入 finish_failure(第二张票)，重开后确证失败并退出才返回 CLOSED_FAILURE。
     重开资格在本次调用内消耗，不因重新进入页面而更新总时间、预算、计数或原有手动接管状态。
     """
@@ -317,7 +329,8 @@ def run(ctx,game,*,target,play,leave,reopen,finish_failure=None):
                     ctx.log("当前目标已从旧档重开一次，本次战败不再追加")
                     return False
             run_trace.event(ctx,"重开",{"本局状态":"核实安全退出和原局未领状态","类型":game},origin=True)
-            ctx.log("本局已报错，核实安全退出入口，不在局内继续尝试")
+            ctx.log("寻奖未完成，先核实本场提示和安全退出入口" if game=="dungeon" and error.code=="dungeon_return"
+                    else "本局已报错，核实安全退出入口，不在局内继续尝试")
             if leave() is not True:
                 raise RuntimeError("未核实原局已退出，未重新开局")
             _check(ctx,bound,clear=True)
@@ -349,6 +362,16 @@ def run(ctx,game,*,target,play,leave,reopen,finish_failure=None):
             run_trace.event(ctx,"重开",{"本局状态":"已重开一次，停止追加","类型":game},origin=True)
             ctx.log("同一目标重开后再次报错，已经保留本轮记录，停止追加开局")
             raise
+    except OriginalReward as recovered:
+        # 报价仍须由领取流程核实价格和余额。严禁把原场报价当作重开成功，再跑一场战斗。
+        if (game!="dungeon" or recovered.owner is not bound or state.get("last_dungeon")!=bound.target
+                or bool(state.get("_reward_opened"))!=ctx.paid or (recovered.panel is not None)!=ctx.paid
+                or recovered.panel is not state.get("_reward_panel")):
+            incidents.signal(ctx,"blocked",error=recovered)
+            raise RuntimeError("原场奖励或所属场次已变化，未领取或重开") from recovered
+        _check(ctx,bound,clear=True)
+        run_trace.event(ctx,"重开",{"本局状态":"找回原场奖励，未重打","类型":game},origin=True)
+        return recovered.result
     except Exception as error:
         if ctx.stop.is_set() or isinstance(error,PlayError):
             raise

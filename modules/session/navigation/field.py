@@ -307,7 +307,7 @@ def target(page, action, frame=None, *, quota=None, tier=1, ctx=None):
                     and y-b<=2*max(b-t,v-y))
 
         categories=[t for t in page.labels if below(t)] if name else []
-        if (name and not page.has("领取","对话","确认","取消","交谈","挑战中","开启历练")
+        if (name and not page.conversation_prompt() and not page.has("领取","确认","取消","挑战中","开启历练")
                 and len(categories)==1 and vision.literal_score(categories[0].text,categories[0].confidence)
                 and not any(position.inside(t.x,t.y,(1000,475,1540,705))
                             and t.text not in ("实战锻炼","日常筹备") for t in page.labels)):

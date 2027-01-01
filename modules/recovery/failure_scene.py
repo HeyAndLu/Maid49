@@ -2,9 +2,11 @@
 import hashlib
 import os
 import re
+import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from typing import NamedTuple
 
 from modules.management.resources import state_paths
@@ -121,6 +123,36 @@ def enabled(history):
     prefs=history._prefs
     return bool(prefs and prefs.save_failure_scene is True and prefs.save_events is True
                 and prefs.save_runs is True and not prefs.read_only and prefs.approved)
+
+
+def prepare_battle(history,stop,log):
+    """战斗输入看护启动前预载一次，避免首次寻奖报错时争用调度。只为允许留图的任务加载。"""
+    from modules.control import desktop,session_guard
+    if not enabled(history) or getattr(stop,"_maid49_sync_scene",False):
+        return
+    if not session_guard.emergency_ready(stop):
+        # 没有整轮监听的分段入口沿用原帧同步检查，不把首次加载推迟到转镜时。
+        stop._maid49_sync_scene=True
+        return
+    from modules.control.vision import vision
+    start=time.monotonic()
+    try:
+        loaded=vision.preload_evidence()
+    except desktop.Stopped:
+        raise
+    except Exception as error:
+        # 本轮仅改为同步扫描同一张已遮号副本，不在转镜过程中反复建模或跳过隐私检查。
+        stop._maid49_sync_scene=True
+        if not stop.is_set():
+            from modules.recovery import incidents
+            incidents.report(history,"exception",log,stop,error=error,text_only=True,
+                             origin="modules/recovery/failure_scene.py · prepare_battle")
+            log("独立留图引擎未就绪，本轮改用原帧同步隐私检查")
+    else:
+        if loaded:
+            log(f"留图隐私引擎预载 {round((time.monotonic()-start)*1000)} 毫秒 · 未申请战斗输入")
+    if stop.is_set():
+        raise desktop.Stopped("预载期间已停止")
 
 
 def _pointer_layer(win):
@@ -318,13 +350,16 @@ def _chronicle_task_mask(page,details):
     return max(0,l-8),max(0,t-8),min(position.WIDTH,r+8),min(position.HEIGHT,b+8)
 
 
-# 只允许一个独立的留图识字器。后台线程不持有窗口、按键看护、账号、收据或可写路径。
-import threading
+# 每张只读副本 1920×1080×3 字节。连同正在处理的一张，四张原帧合计不到 24 MiB。
+# 工作者只拿遮号副本，不能读取控制器、写文件或触碰输入。引擎在整个进程内串行使用。
+_SCAN_LIMIT=4
 _scan_lock=threading.Lock()
+_scan_queue=deque()
 
 
-class _BattleFrame:
-    def __init__(self):
+class _PrivacyFrame:
+    def __init__(self,source):
+        self.source=source
         self.done=threading.Event()
         self.cancel=threading.Event()
         self.result=None
@@ -341,40 +376,73 @@ class _BattleFrame:
             with ocr_review.privacy_check():
                 page=vision.audit_frame(image,self.notes)
                 elapsed=time.monotonic()-self.started
-                self.notes.append(f"隐私文字检查  战斗原帧独立补扫  {elapsed*1000:.0f} 毫秒")
+                self.notes.append(f"隐私文字检查  {self.source}原帧独立补扫  {elapsed*1000:.0f} 毫秒（含排队）")
                 if not self.cancel.is_set():
                     self.result=_private_jpeg(image,page,self.cancel,self.notes,[])
         except Exception:
             # 只向原执行线程退回这份已经遮号的固定副本。不得将异常文字或原始图像写入日志。
             self.retry=image
-            self.result=(None,"战斗原帧独立隐私检查异常，保留文字，不补拍")
+            self.result=(None,"原帧独立隐私检查异常，保留文字，不补拍")
         finally:
             self.notes.append(f"原帧隐私识别与编码耗时  {(time.monotonic()-self.started)*1000:.0f} 毫秒")
-            _scan_lock.release()
-            self.done.set()
 
 
-def _start_scan(frame):
-    """任务间不共享副本。单工位忙时由原同步路径处理，不能让两次识别复用同一会话状态。"""
+def _scan_batch():
+    """队首完成后才交下一张。队列空时退出，启动与退出由同一把短锁保护。"""
+    while True:
+        with _scan_lock:
+            job,frame=_scan_queue[0]
+        job.check(frame)
+        del frame
+        with _scan_lock:
+            _scan_queue.popleft()
+            job.done.set()
+            if not _scan_queue:
+                return
+
+
+def _start_scan(frame,source):
+    """战斗仍只交一张。寻奖连报可排队，工位无法接收时同步处理本帧，绝不覆盖旧图。"""
     from contextvars import Context
-    if not _scan_lock.acquire(False):
-        return None
-    try:
-        item=_BattleFrame()
+    with _scan_lock:
+        if len(_scan_queue)>=_SCAN_LIMIT or _scan_queue and source!="寻奖":
+            return None
+        item=_PrivacyFrame(source)
         frame.setflags(write=False)
-        threading.Thread(target=Context().run,args=(item.check,frame),name="BattlePrivacy",daemon=True).start()
-    except Exception:
-        frame.setflags(write=True)
-        _scan_lock.release()
-        return None
+        _scan_queue.append((item,frame))
+        if len(_scan_queue)==1:
+            try:
+                threading.Thread(target=Context().run,args=(_scan_batch,),name="ScenePrivacy",daemon=True).start()
+            except Exception:
+                _scan_queue.pop()
+                frame.setflags(write=True)
+                return None
     return item
 
 
-def _defer(history,ctx,error,stop,job,folder,stamp,scope,body,kind,when,space):
+class _PendingScene(NamedTuple):
+    """主执行线程独占的首报快照。row 是原时间线中的同一条记录，不凭时间或文字找相似项。"""
+    job:_PrivacyFrame
+    row:list
+    ctx:object
+    game:object
+    stop:object
+    folder:object
+    stamp:str
+    scope:tuple
+    body:bytes
+    run:object
+    space:int
+    notes:dict|None
+    ticket:object
+    code:str
+
+
+def _defer(history,ctx,error,stop,job,folder,stamp,scope,body,kind,when,space,code):
     """固定序号、正文、原窗和事件时间，只有主执行线程能把已过隐私审查的图交给原始索引。"""
     from modules.recovery import run_trace
     trace=history._trace
-    run_trace.put(history,"流程",{"序号":history._scene_seq,"检查结果":"战斗原帧已固定，后台核查隐私"},ctx=ctx,now=when)
+    run_trace.put(history,"流程",{"序号":history._scene_seq,"检查结果":job.source+"原帧已固定，后台核查隐私"},ctx=ctx,now=when)
     run_trace.flush(history,ctx=ctx,force=True)
     head=len(trace["queued"])
     run_trace.put(history,"现场",{"原因":kind,"序号":history._scene_seq},ctx=ctx,now=when)
@@ -384,49 +452,66 @@ def _defer(history,ctx,error,stop,job,folder,stamp,scope,body,kind,when,space):
     ticket=object()
     if isinstance(error,Exception):
         error._maid_pending_frame=ticket
-    history._battle_scan=(job,trace["queued"][-1],ctx,ctx.game,stop,folder,stamp,scope,body,
-                          history._scene_run,space,vars(error) if isinstance(error,Exception) else None,ticket)
+    if history._battle_scan is None:
+        history._battle_scan=deque()
+    history._battle_scan.append(_PendingScene(job,trace["queued"][-1],ctx,ctx.game,stop,folder,stamp,
+        scope,body,history._scene_run,space,vars(error) if isinstance(error,Exception) else None,ticket,code))
 
 
-def pending_frame(history,error):
+def pending_frame(history,error,code):
     """只合并正由本轮核查的同一异常，不把未落盘的原图计作已保存。"""
-    item=getattr(history,"_battle_scan",None)
-    return bool(item and isinstance(error,Exception) and vars(error).get("_maid_pending_frame") is item[-1])
+    pending=getattr(history,"_battle_scan",None)
+    return bool(pending and isinstance(error,Exception) and any(
+        item.code==code and item.run is history._scene_run and vars(error).get("_maid_pending_frame") is item.ticket
+        for item in pending))
 
 
-def settle_frame(history,*,wait=False):
-    """调用方处于可写日志的松键阶段。按原顺序补齐附件，只在新错误或本轮结束时等上一张。"""
-    item=getattr(history,"_battle_scan",None)
-    if not item:
-        return True
-    job,row,ctx,game,stop,folder,stamp,scope,body,run,space,notes,ticket=item
-    if not job.done.is_set() and not stop.is_set() and time.monotonic()-job.started<30:
-        if not wait:
-            return False
-        while not job.done.wait(.015):
-            if stop.is_set() or time.monotonic()-job.started>=30:
-                break
-    history._battle_scan=None
-    seq=row[3]["序号"]
+def settle_frame(history,*,wait=False,make_room=False):
+    """空手时依次交还完成的原件。队满只等腾出一格，结束时按序收齐。急停不等识字线程。"""
+    pending=getattr(history,"_battle_scan",None)
+    while pending:
+        first=pending[0]
+        job=first.job
+        while not job.done.is_set() and not first.stop.is_set() and time.monotonic()-job.started<30:
+            if not wait and not (make_room and len(pending)>=_SCAN_LIMIT):
+                return False
+            job.done.wait(.015)
+        _save_checked(history,pending.popleft())
+    return True
+
+
+def _save_checked(history,item):
+    """在原任务线程核验归属后独占创建脱敏附件。只能修改预留行，不能根据后续画面重新判定。"""
+    job,row,ctx,game,stop,folder,stamp,scope,body,run,space,notes,ticket,code=item
+    def bound():
+        return (enabled(history) and run is history._scene_run and ctx.game is game
+                and not ctx.focus_pending.is_set() and ctx.focus_epoch==scope[1]
+                and history._scene_controller is ctx and history is ctx.run_record)
+
     try:
-        outcome=job.result if job.done.is_set() else None
+        finished=job.done.is_set()
+        outcome=job.result if finished else None
         if not outcome:
             job.cancel.set()
             outcome=None,"急停或留图复核尚未完成，保留文字，不另取图"
-        retry=getattr(job,"retry",None)
-        if retry is not None and not stop.is_set() and enabled(history):
+        retry=getattr(job,"retry",None) if finished else None
+        if retry is not None and not stop.is_set() and bound():
             history._disable_battle_scan=True
             from modules.recovery import ocr_review
             from modules.control.vision import vision
-            with ocr_review.privacy_check():
-                job.notes.append("独立扫描未完成，复用已遮号的同一副本同步核验")
-                outcome=_private_jpeg(retry,vision.scan(retry),stop,job.notes,[])
+            try:
+                with ocr_review.privacy_check():
+                    job.notes.append("独立扫描未完成，复用已遮号的同一副本同步核验")
+                    outcome=_private_jpeg(retry,vision.scan(retry),stop,job.notes,[])
+            except Exception:
+                history._feedback_warning=True
+                outcome=None,"同一副本隐私复核仍异常，只保留文字，不补拍"
         pair,reason=outcome
         data=pair[0] if pair else None
         # 本次只允许交还锁定的原图。期间的新输入不借用旧图，也不替换原序号。
-        if (stop.is_set() or not enabled(history) or run is not history._scene_run or
-                ctx.game is not game or ctx.focus_pending.is_set() or ctx.focus_epoch!=scope[1]
-                or history._scene_controller is not ctx or history is not ctx.run_record):
+        if stop.is_set():
+            data,reason=None,"本轮已停止，只保留文字，不补拍"
+        elif not bound():
             data,reason=None,"原任务、焦点或窗口发生变化，只保留文字"
         if data:
             import shutil
@@ -437,39 +522,39 @@ def settle_frame(history,*,wait=False):
             try:
                 _create(folder/name,data)
             except OSError:
-                name,reason="","战斗判定图写入失败，保留排查记录"
-        note=reason+"\n"+"\n".join(job.notes)
-        body=body.replace(b"__BATTLE_JPEG__",(name or "未保存截图").encode(),1)
-        body=body.replace(b"__BATTLE_PRIVACY__",note.encode(),1)
+                name,reason="","原判定图写入失败，保留排查记录"
+        note=reason+"\n"+"\n".join(job.notes) if finished else reason
+        body=body.replace(b"__SCENE_JPEG__",(name or "未保存截图").encode(),1)
+        body=body.replace(b"__SCENE_PRIVACY__",note.encode(),1)
         if len(body)>MAX_TEXT:
-            raise ValueError("战斗诊断正文超过容量")
+            raise ValueError("诊断正文超过容量")
         _create(folder/(stamp+".txt"),body)
         row[3]["检查结果"]=reason
         row[4]=[stamp,hashlib.sha256(body).hexdigest(),hashlib.sha256(data).hexdigest() if name else ""]
         if notes is not None:
             # 仅保存异常的附加字段，不保存异常对象、调用栈、控制器或截图。
-            history._battle_receipt=(row,notes,scope,run,ticket)
+            if history._battle_receipt is None:
+                history._battle_receipt=[]
+            history._battle_receipt.append((row,notes,scope,run,ticket,code))
     except Exception:
         history._feedback_warning=True
-        row[3]["检查结果"]="战斗原帧保存异常，仅保留触发时的事件"
-    return True
+        row[3]["检查结果"]="原帧保存异常，仅保留触发时的事件"
 
 
 def confirm_index(history,rows):
     """附件和时间线均落盘后才登记同图凭据。不把后台等待、丢弃或失败计成保存成功。"""
-    receipt=vars(history).pop("_battle_receipt",None)
-    if not receipt:
-        return
-    row,notes,scope,run,ticket=receipt
-    if (history._scene_run is not run or notes.get("_maid_pending_frame") is not ticket
-            or not any(item is row for item in rows) or not row[4]):
-        return
-    stamp,_,image=row[4]
-    seq=row[3]["序号"]
-    notes["_maid_scene_note"]=_SceneNote(run,seq,stamp,"battle")
-    if image:
-        notes["_maid_scene_token"]=ticket
-        history._saved_error_frame=(ticket,scope,stamp,seq)
+    receipts=history._battle_receipt
+    history._battle_receipt=None
+    for row,notes,scope,run,ticket,code in receipts or ():
+        if (history._scene_run is not run or notes.get("_maid_pending_frame") is not ticket
+                or not any(item is row for item in rows) or not row[4]):
+            continue
+        stamp,_,image=row[4]
+        seq=row[3]["序号"]
+        notes["_maid_scene_note"]=_SceneNote(run,seq,stamp,code)
+        if image:
+            notes["_maid_scene_token"]=ticket
+            history._saved_error_frame=(ticket,scope,stamp,seq)
 
 
 def _image(history,ctx,error,stop,sample,details,*,marks,previous=None,parallel=False):
@@ -563,12 +648,13 @@ def _image(history,ctx,error,stop,sample,details,*,marks,previous=None,parallel=
         mode="复用同一原帧隐私检查"
     else:
         ctx._check_stop()
-        if (parallel and login is None and not picture and ctx.writable and ctx.game is sample.game
+        if (parallel and not getattr(stop,"_maid49_sync_scene",False)
+                and login is None and not picture and ctx.writable and ctx.game is sample.game
                 and ctx.focus_epoch==sample.epoch and not ctx.focus_pending.is_set()
                 and ctx.delivered==serial and ctx.run_record is history and not stop.is_set()):
-            job=_start_scan(frame)
+            job=_start_scan(frame,parallel)
             if job:
-                return job,"战斗原帧已固定"
+                return job,job.source+"原帧已固定"
         page=vision.scan(frame)
         remember=pending and key is not None and login is None
         mode="原帧遮号后补扫"
@@ -605,7 +691,7 @@ def _image(history,ctx,error,stop,sample,details,*,marks,previous=None,parallel=
 
 def _private_jpeg(frame,page,stop,details,marks,*,login=None,checked=None,remember=False,key=None,
                   sample=None,ctx=None):
-    """同步和独立留图共用一份隐私审查和遮挡规则。战斗副本不带控制器，不能借用纪事特例。"""
+    """同步和独立留图共用一份隐私审查和遮挡规则。独立副本不带控制器，不能借用纪事特例。"""
     from modules.control.vision import position
     if checked is None:
         # 固定编号按原检查顺序分配，只记首个命中编号，禁止记录画面文字。
@@ -768,10 +854,16 @@ def record(history,error,log,stop,*,kind,code,sample,details,wall,when,absence="
     from modules.recovery import run_trace
     indexed=False
     marks=[]
-    if code=="battle" and pending_frame(history,error):
+    # 只让普通副本的寻奖判定复用战斗留图通道。已打开奖励、领取、核账和其他阶段均保持原流程。
+    seeking=bool(getattr(ctx,"phase",None)=="seek" and not vars(ctx).get("_reward_opened")
+                 and not history.pending and code in ("motion","read","unstable","dungeon_return","blocked","same_page"))
+    if (code=="battle" or seeking) and pending_frame(history,error,code):
         return
-    if getattr(history,"_battle_scan",None):
-        settle_frame(history,wait=True)
+    if pending:=getattr(history,"_battle_scan",None):
+        # 同一局从战斗切到寻奖也可以在队尾保留新图，避免等待前一张战斗图完成识字。
+        consecutive=seeking and all(item.ctx is ctx and item.run is history._scene_run for item in pending)
+        if not consecutive or len(pending)>=_SCAN_LIMIT:
+            settle_frame(history,wait=not consecutive,make_room=True)
         run_trace.flush(history,ctx=ctx,force=True)
     try:
         # 同一次临按异常可能由看护和玩法逐层上报。只用同一个异常对象随身携带的标记关联，
@@ -811,6 +903,14 @@ def record(history,error,log,stop,*,kind,code,sample,details,wall,when,absence="
         try:
             space=_space(folder,status=status,check_stop=ctx._check_stop if ctx and not was_stopped else None,
                          stats=stats)
+            # 目录枚举还不含待写附件。仅在最坏尺寸可能触线时结清重算，不能抢占首报的剩余配额。
+            queued=len(getattr(history,"_battle_scan",None) or ())
+            if queued and (stats["count"]+2*(queued+1)>MAX_FILES or space<(queued+1)*(MAX_TEXT+MAX_IMAGE)):
+                settle_frame(history,wait=True)
+                run_trace.flush(history,ctx=ctx,force=True)
+                status=[]
+                space=_space(folder,status=status,check_stop=ctx._check_stop if ctx and not stop.is_set() else None,
+                             stats=stats)
         finally:
             checked_end=time.monotonic()
             cpu=time.thread_time()-cpu
@@ -844,21 +944,25 @@ def record(history,error,log,stop,*,kind,code,sample,details,wall,when,absence="
                 else:
                     review_start=time.monotonic()
                     previous=link[4] if link and len(link)==5 and link[1]==scope else None
-                    # 只在已绑定战斗且无待核交易的阶段异步补扫。普通页面沿用原同步流程。
-                    parallel=bool(code=="battle" and not getattr(history,"_disable_battle_scan",False)
-                                  and trace and not trace["broken"] and not trace["closed"]
-                                  and not history.pending and ctx is not None and ctx.run_record is history
-                                  and not ctx._committing and not ctx._watch.held.active and
-                                  (ctx.phase.startswith(("hotel_battle_","hotel_assist_"))
-                                   or ctx.phase in ("battle","hero_fight","gear_fight","combat_tool")))
+                    parallel=None
+                    if ((seeking or code=="battle") and not getattr(history,"_disable_battle_scan",False) and trace
+                            and not trace["broken"] and not trace["closed"] and not history.pending
+                            and ctx is not None and ctx.run_record is history and not ctx._committing
+                            and not ctx._watch.held.active):
+                        if seeking and sample is not None and sample.phase==ctx.phase:
+                            parallel="寻奖"
+                        elif code=="battle" and (ctx.phase.startswith(("hotel_battle_","hotel_assist_"))
+                                or ctx.phase in ("battle","hero_fight","gear_fight","combat_tool")):
+                            parallel="战斗"
                     result,reason=_image(history,ctx,error,stop,sample,details,marks=marks,previous=previous,
                                          parallel=parallel)
-                    if isinstance(result,_BattleFrame):
-                        body=_report(history,ctx,error,wall,"__BATTLE_PRIVACY__","__BATTLE_JPEG__",kind,details)
-                        _defer(history,ctx,error,stop,result,folder,stamp,scope,body,kind,when,space)
+                    if isinstance(result,_PrivacyFrame):
+                        details.append(f"主线程核窗、遮号和交图耗时  {(time.monotonic()-review_start)*1000:.0f} 毫秒")
+                        body=_report(history,ctx,error,wall,"__SCENE_PRIVACY__","__SCENE_JPEG__",kind,details)
+                        _defer(history,ctx,error,stop,result,folder,stamp,scope,body,kind,when,space,code)
                         indexed=True
                         try:
-                            log("战斗纠错 · 已固定当时画面和日志 · "+stamp)
+                            log(result.source+"纠错 · 已固定当时画面和日志 · "+stamp)
                         except desktop.Stopped:
                             raise
                         except Exception:

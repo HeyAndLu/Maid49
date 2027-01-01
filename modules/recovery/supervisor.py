@@ -134,7 +134,7 @@ STAGE_NAMES = {**HISTORY_NAMES,**DETAILS,"hero": "手法积累", "hero_fight": "
                "hero_list":"选择手法积累","hero_card":"选择英雄的道路","hero_walk":"走向英雄历练沙漏",
                "settings":"打开设置","back":"返回主菜单","book_exit":"退出历练结算",
                "book_walk":"走向实战锻炼沙漏","book_open":"核对开启实战锻炼","supplies":"选择日常筹备",
-               "hero_enter": "进入英雄历练", "hero_open": "开启英雄历练", "battle": "战斗",
+               "book_enter":"进入实战锻炼", "hero_enter": "进入英雄历练", "hero_open": "开启英雄历练", "battle": "战斗",
                "party":"识别搭档","hero_preview":"手法选阶","book_preview":"材料选阶","revive":"战败复苏",
                "vine_preview":"红藤选关","coffee_preview":"咖啡选关","peak_preview":"峰值检查","vine_tutorial":"首局教学",
                "vine_navigation":"前往红藤","coffee_navigation":"前往咖啡","peak_navigation":"前往峰值",

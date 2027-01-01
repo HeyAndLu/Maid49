@@ -46,24 +46,15 @@ def run(ctx, *, quota=None, seek_reward=False, tier=None):
     """按单场或原预算完成实战锻炼。入口核实实选阶数，离场后由公共流程核实本场奖励。"""
     from modules.dungeon import materials
     from modules.session.navigation import panels
-    from modules.recovery import frame_wait
     if quota is not None and (quota.stage!=panels.BOOK or seek_reward):
         raise ValueError("实战锻炼预算和单场寻路不能混用")
     # 实选档位与入场记录由 panels 同时写入。未指定难度时仍只选一阶，不继承上一场的记录。
     chosen=panels.navigate(ctx,panels.BOOK,tier=1 if tier is None else tier,quota=quota)
     # 十敌本不设材料本的首领标志，仍走原倒计时和十敌进度的判定。
     from modules.dungeon.repeat import dungeon_recovery
-    done,feedback=dungeon_recovery.fight(ctx,boss=False)
+    done,feedback=dungeon_recovery.fight(ctx,boss=False,quota=quota)
     ctx.log(f"实战锻炼本段输入 {done} 次，正在核对结果")
-    if quota is not None and not materials.battle_marker(ctx):
-        # 已见战斗模块核准的同场探索双帧时不另扫整页。没有交接标记仍须核实战后落点。
-        def returned(page):
-            """检查本场的结束页。明确失败或其他操作立即停止，旧目标尚未淡出时等待新帧。"""
-            if page.blocking_notice() or page.has("失败","放弃奖励","历练成功","暂停中"):
-                incidents.signal(ctx,"wrong_view")
-                raise RuntimeError("未核实本局战斗已结束并回到探索画面，未寻找奖励")
-            return page.world() and not page.has("击败所有敌人")
-        frame_wait.wait_for(ctx,returned,"战后探索画面")
+    # 首场与再战都由 after_win 接收本局白标或 F 行，不在十敌本另等一组探索页。
     return materials.finish_battle(ctx,panels.BOOK,chosen,quota=quota,seek_reward=seek_reward)
 
 
@@ -342,12 +333,30 @@ def option(ctx,page,frame):
     return None
 
 
-def wait_offer(ctx):
-    """按 F 后只轮询两个价签、领取按钮和右上余额。首次明确识别后直接交给领取步骤。"""
+def wait_offer(ctx,*,original=None):
+    """返回是否打开。只有展开期过后再次认出原场 F 行且没有报价，才报告按键未生效。"""
     appearing=time.monotonic()+.84
     def opening(frame):
         """弹框首图可只有领取奖励标题，按图像到达时间判断展开期，避免识字耗时触发误报。"""
         return bool(frame is ctx._frame and ctx.last_frame and ctx.last_frame<appearing)
+    def no_offer(panel):
+        return (original is not None and not panel.conflict and not panel.rows
+                and not panel.page.blocking_notice()
+                and not panel.page.has("消耗","获取","行程","补充","不足","购买","兑换","道具","支付","确认","取消")
+                and not vars(ctx).get("_payment") and not vars(ctx).get("_reward_quote")
+                and not vars(ctx).get("cost_token") and not getattr(ctx.run_record,"pending",None))
+
+    def same_row(button,text):
+        # 扩区后交互行可能同时落在按钮搜索区。只合并本帧实测相交的同一行，绝不忽略另一处按钮。
+        if button is None:
+            return True
+        bounds=text.bounds or text.sample
+        if not bounds or not button.bounds:
+            return False
+        l,t,r,b=bounds
+        x,y,u,v=button.bounds
+        return min(r,u)>max(l,x) and 2*(min(v,b)-max(t,y))>=min(v-y,b-t)
+
     def probe(frame):
         panel=offer.read(frame)
         # 燃烧实验实机中先显示两行价格，后显示领取按钮和选中圆点。展开时不报缺项，也不提交。
@@ -357,6 +366,14 @@ def wait_offer(ctx):
             visible=panel.page.without_controls(*tip) if tip else panel.page
             if not visible.blocking_notice():
                 return None
+        if not opening(frame) and no_offer(panel):
+            from modules.dungeon.repeat import beacon
+            try:
+                current=beacon.interaction(frame)
+            except beacon.PromptDrift:
+                return None
+            if beacon.same_prompt(original,current) and same_row(panel.claim,current):
+                return False
         _check_quote(ctx,panel.page,frame)
         if not panel.selected or panel.balance is None:
             return None
@@ -368,11 +385,23 @@ def wait_offer(ctx):
 
     ctx.wait(.26)
     panel=reading.confirmed(ctx,probe,waiting=opening)
+    if panel is False:
+        return False
     if panel:
         ctx._reward_panel=panel
-        return
-    incidents.signal(ctx,"timeout")
-    raise RuntimeError("未看到奖励选项，未重复按 F")
+        return True
+    frame=ctx._frame
+    incidents.signal(ctx,"timeout",frame=frame)
+    if original is not None and frame is not None and ctx.frame_epoch==ctx.focus_epoch:
+        from modules.dungeon.repeat import beacon
+        current=offer.read(frame)
+        # 提示退场且仍是原场白标，F 没有切到报价。按原场恢复，不能朝空处补按或重复领取。
+        if (no_offer(current) and not current.claim and vision.exploration(frame) and beacon.locate(frame)
+                and not beacon._conflict(beacon.seek_page(frame))):
+            ctx._reward_opened=False
+            ctx._reward_panel=None
+            raise beacon.Unreachable("仍在原场奖励点，交互提示已离开，重新定位原场")
+    raise RuntimeError("奖励面板状态未读清，没有重复按 F 或提交领取")
 
 
 def _check_quote(ctx,page,frame):

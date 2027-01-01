@@ -50,8 +50,16 @@ def reader():
 
 @lru_cache(maxsize=1)
 def _evidence_reader():
-    """只有战斗留证线程可调用。沿用整图检测和旧识字权重，最多两个推理线程。"""
+    """输入前可先构造。仅独立留证线程推理，沿用整图检测和旧识字权重。"""
     return _create_reader(min(4,os.cpu_count() or 2),audit=True)
+
+
+def preload_evidence():
+    """只初始化独立引擎，不取屏、不推理。缓存命中时不重复记录启动耗时。"""
+    if _evidence_reader.cache_info().currsize:
+        return False
+    _evidence_reader()
+    return True
 
 
 def _create_reader(cores,*,audit=False):

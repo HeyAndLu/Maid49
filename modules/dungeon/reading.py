@@ -26,12 +26,13 @@ def evidence(ctx,frame,expected,box,*,target=None,missing=None,**facts):
 
 
 def relocated(ctx,previous,epoch):
-    """同窗纯平移只延续任务或已发动作的回读。新帧与平移证明均由原控制器提供。"""
+    """同窗平移或自动切回只延续观察。控制器作废旧帧，调用方从新图重新定位。"""
     source=vars(ctx).get("_source",ctx)
     state=vars(source)
     watch=state.get("_watch")
     current=source.game
-    if (not previous or current is previous or not watch or watch.ctx is not source or watch.held.active
+    # 原地切回时可能仍是同一个 Game，只以控制器核准的换代链判定，不靠对象地址变化。
+    if (not previous or source.focus_epoch==epoch or not watch or watch.ctx is not source or watch.held.active
             or source._committing or state.get("_reward_quote") is not None
             or not source.same_read_scope(previous,epoch)):
         return False
@@ -40,7 +41,8 @@ def relocated(ctx,previous,epoch):
         if (state.get("cost_token") is not None or state.get("_reward_delivery") is not None
                 or getattr(state.get("run_record"),"pending",None)):
             return False
-    elif (state.get("_sent") is not True or ticket.name not in ("repeat","single","refill")
+    # 带票只保留已有的移窗回执路径，不让失焦新增签发、重发或核销资格。
+    elif (current is previous or state.get("_sent") is not True or ticket.name not in ("repeat","single","refill")
           or ticket.owner!=source.energy_session.key or ticket.owner!=source.ledger.owner
           or ticket not in source.ledger.pending()):
         return False
@@ -193,7 +195,7 @@ def record_balance(ctx,sample,reread,*,opening=False,clock=None):
                 return sample
             except energy_clock.ReadBalanceAgain as error:
                 ctx.check()
-                # 开局核号主动换页仍交给日常原入口。只有纯平移能在这里继续。
+                # 开局核号主动换页仍交给日常原入口。只有控制器确认的同窗换代能在这里重读。
                 if not relocated(ctx,game,epoch):
                     raise
                 incidents.signal(ctx,"motion",frame=frame,error=error)

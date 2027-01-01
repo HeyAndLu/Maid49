@@ -473,7 +473,7 @@ def clipped(page,frame=None):
     # 分类与上一行中心最大相距 62，另留半行高度。超过此处继续抬头无助于解除裁边。
     return bool((heading and heading.y<=80 or not heading and _cropped_clock(frame))
                 and not page.battle_objective()
-                and not page.has("领取","对话","交谈","确认","取消","开启历练","进入历练","挑战中","教学")
+                and not page.conversation_prompt() and not page.has("领取","确认","取消","开启历练","进入历练","挑战中","教学")
                 and not any(position.inside(t.x,t.y,(1000,475,1540,705)) and t.text not in NAMES for t in page.labels))
 
 
@@ -556,8 +556,8 @@ def landing(frame,icon,name=None):
 def prompt(page):
     """同时要求探索快捷键、唯一的开启历练交互和非战斗画面，仅限已核实的沙漏落点。"""
     from modules.dungeon import hero
-    if (not page.safe().world() or page.has("对话","领取","交谈","进入历练","消耗","确认","取消","击败所有敌人",
-                                          "挑战中","挑战失败","重新挑战","暂停")):
+    if (not page.safe().world() or page.conversation_prompt() or locating.other_gate_action(page)
+            or page.has("领取","进入历练","消耗","确认","取消","击败所有敌人","挑战中","挑战失败","重新挑战","暂停")):
         return None
     # 行装与材料、手法沙漏共用提示区域，允许左侧出现同一条任务距离。
     action=hero.opening_prompt(page) or locating.page_label(page,("沙漏交互",),(1050,520,1235,610))
@@ -595,7 +595,8 @@ def walk_gate(ctx,name,page,frame):
     # 行装默认用狼王、督察和乱党已通过的 0.68 秒上限，遇到带文字的交互条会提前松键。
     for step in range(4):
         ctx.check()
-        if (not page.safe().world() or page.battle_objective() or page.has("对话","交谈","领取","确认","取消","挑战失败","教学","调查")
+        if (not page.safe().world() or page.battle_objective() or page.conversation_prompt()
+                or page.has("领取","确认","取消","挑战失败","教学") or locating.other_gate_action(page)
                 or any(t.text in NAMES and t.text!=name for t in page.labels)):
             incidents.signal(ctx,"wrong_view")
             raise RuntimeError("行装沙漏旁出现其他交互或目标，已停步")
@@ -623,7 +624,8 @@ def walk_gate(ctx,name,page,frame):
         def next_gate(image):
             current=gate_scene(image)
             if (current.blocking_notice() or current.battle_objective()
-                    or current.has("对话","交谈","领取","确认","取消","挑战失败","教学","调查")
+                    or current.conversation_prompt() or current.has("领取","确认","取消","挑战失败","教学")
+                    or locating.other_gate_action(current)
                     or any(t.text in NAMES and t.text!=name for t in current.labels)):
                 incidents.signal(ctx,"wrong_view",frame=image)
                 raise RuntimeError("行装沙漏旁出现其他交互，未补步")
@@ -652,19 +654,20 @@ def walk_gate(ctx,name,page,frame):
 def approach(ctx,name,icon,*,arrival=None):
     """移动前复核本次传送的同一目标。只往前短走，看到 F 即提前松开，未识别按钮不补按。"""
     from modules.dungeon import materials
+    from modules.dungeon.repeat import dungeon_recovery
     from modules.session.navigation import panels
     timeout=39.
     until=time.monotonic()+timeout
     ctx.phase="gear_gate"
     # 长传送保留原载入期限。出现探索页就切入同一落点的有限复核。
-    while time.monotonic()<until-11:
+    frame=dungeon_recovery.landing_frame(ctx,name)
+    while frame is None and time.monotonic()<until-11:
         ctx.check()
-        frame=retrying.observe(ctx)
-        if frame is not None and vision.exploration(frame):
+        image=retrying.observe(ctx)
+        if image is not None and vision.exploration(image):
+            frame=image
             break
         ctx.wait(.095)
-    else:
-        frame=None
 
     def fallback_location(frame):
         """优先用本次地图和固定行；偏移或抬头后以两行实测标题确认。"""
@@ -681,10 +684,10 @@ def approach(ctx,name,icon,*,arrival=None):
             return None
         if image is not ctx._frame:
             return None
-        page=gate_scene(image)
+        page=dungeon_recovery.landing_page(ctx,name,image) or gate_scene(image)
         # gate_scene 已包括正前方标题。同图有完整同名及探索证据时不再裁前方重跑识别。
         location=title_location(page,name,at_gate=True) or fallback_location(image)
-        if (page.has("对话","交谈","领取","确认","取消","击败所有敌人","挑战失败","教学")
+        if (page.conversation_prompt() or page.has("领取","确认","取消","击败所有敌人","挑战失败","教学")
                 or any(t.text in NAMES and t.text!=name for t in page.labels)):
             incidents.signal(ctx,"wrong_view",frame=image)
             raise RuntimeError("行装落点有其他交互或目标，未靠近")
@@ -811,7 +814,8 @@ def _recover_opening(page,frame):
 
 def gate_page(page,frame):
     """仅替换被任务距离遮住的首行提示。保留其他交互和真实标题，选阶时再读完整副本名。"""
-    if not page.world() or page.battle_objective() or page.has("领取","交谈","调查","宝箱","确认","取消","挑战中","暂停"):
+    if (not page.world() or page.battle_objective() or page.conversation_prompt()
+            or page.has("领取","确认","取消","挑战中","暂停") or locating.other_gate_action(page)):
         return page
     page=_recover_opening(page,frame)
     if prompt(page):
@@ -993,7 +997,7 @@ def _menu(ctx,page,frame,*,preview):
     page,frame=reading.navigation(ctx,page,frame)
     if page.world():
         anchor=field.target(page,"menu",frame)
-        if (not anchor or page.has("交谈","对话","取消","确认","挑战中","击败所有敌人")
+        if (not anchor or page.conversation_prompt() or page.has("取消","确认","挑战中","击败所有敌人")
                 or page.has("领取奖励") and not beacon.prompt(frame,page)
                 or not (panels._gate_switch(ctx,page,frame,anchor) if page.has("开启历练")
                         else panels.menu_ready(ctx,frame,anchor))):
@@ -1156,12 +1160,8 @@ def run(ctx,target,*,tier=0,quota=None,seek_reward=False):
     ctx.log(f"{name}  ·  已进入第 {stage} 阶，等待倒计时")
     try:
         from modules.dungeon.repeat import dungeon_recovery
-        done,result=dungeon_recovery.fight(ctx,boss=True)
+        done,result=dungeon_recovery.fight(ctx,boss=True,quota=quota)
     finally:
         ctx.gear_stage=None
-    if quota is not None:
-        # 这里只报告离场状态。连刷与单场接近都要在公共入口另行核实本局奖励。
-        return result+"。等待核实本场奖励"
-    if seek_reward:
-        return dungeon_recovery.after_win(ctx,name,stage)
-    return result+"。未领取或再战"
+    from modules.dungeon import materials
+    return materials.finish_battle(ctx,name,stage,quota=quota,seek_reward=seek_reward)

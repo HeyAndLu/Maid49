@@ -136,8 +136,6 @@ def _trial_battle(ctx,row):
     from modules.dungeon.repeat import dungeon_recovery
     ctx.check()
     ctx.last_dungeon=None
-    # 材料入口离场时已检查双帧白标，先保存其焦点序号，不能把切窗后的新帧算作该次证据。
-    epoch=None
     # 只对本次免费试跑的当前行开放选阶补读。离场、异常与 F9 都撤销，普通联动没有该标记。
     ctx._trial_row=row
     try:
@@ -147,7 +145,6 @@ def _trial_battle(ctx,row):
             gear.run(ctx,row.stage,tier=row.tier,seek_reward=False)
         else:
             materials.run(ctx,row.stage,tier=row.tier,seek_reward=False)
-            epoch=ctx.frame_epoch
     finally:
         ctx._trial_row=None
     # 必须是本场真正按下的进入按钮。0 阶只表示最高已解锁，实际落点仍需落在一至六阶。
@@ -158,8 +155,8 @@ def _trial_battle(ctx,row):
             or entry[1] not in range(1,7) or row.tier and entry[1]!=row.tier or vars(ctx).get("_reward_opened")):
         incidents.signal(ctx,"wrong_view")
         raise RuntimeError("未核实本场试跑的关卡和阶数，未接近奖励")
-    # 与日常共用战后纠错。材料的双帧证据仅供当前前台首次定位，不能替代走路或开启交互前的复查。
-    return dungeon_recovery.after_win(ctx,*entry,observed_epoch=epoch)
+    # 各类试跑同样只在这里核实一次离场奖励。
+    return dungeon_recovery.after_win(ctx,*entry,trial=True)
 
 
 def free_item(ctx,key,*,marks=False):

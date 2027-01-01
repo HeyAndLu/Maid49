@@ -328,13 +328,16 @@ def flush(history,*,ctx=None,force=False):
             held=getattr(getattr(ctx,"_watch",None),"held",None)
             if getattr(ctx,"_committing",False) or getattr(ctx,"_brewing",None) or held and held.active:
                 return
-        # 后台只核遮号图，事件序号与输入摘要已在触发时固定。未交回时不让后写的记录越过它。
+        # 同批可有多张原帧。只写到首个未完成附件之前，按对象认行，绝不把排队中的现场写成缺图。
+        count=len(trace["queued"])
         if getattr(history,"_battle_scan",None):
             from modules.recovery import failure_scene
             if not failure_scene.settle_frame(history):
-                return
+                first=history._battle_scan[0].row
+                count=next(i for i,row in enumerate(trace["queued"]) if row is first)
+                if not count:
+                    return
             force=True
-        count=len(trace["queued"])
         if not force and count<100 and monotonic()-trace["last"]<4.:
             return
         folder=_folder()
@@ -353,6 +356,7 @@ def flush(history,*,ctx=None,force=False):
                 notes+=1
                 images+=int(bool(event_row[4][2]))
         if not blob:
+            history._battle_receipt=None
             del trace["queued"][:count]
             return
         if file.is_symlink() or file.resolve()!=file:
@@ -374,12 +378,14 @@ def flush(history,*,ctx=None,force=False):
         trace["notes"]+=notes
         trace["images"]+=images
         trace["last"]=monotonic()
-        if getattr(history,"_battle_receipt",None) and good==count and not trace["lost"]:
+        if getattr(history,"_battle_receipt",None):
             from modules.recovery import failure_scene
-            failure_scene.confirm_index(history,trace["queued"][:count])
+            # 容量不够时也要释放本批回执引用，不能拿下一批的写入冒充本批成功。
+            failure_scene.confirm_index(history,trace["queued"][:count] if good==count and not trace["lost"] else ())
         del trace["queued"][:count]
     except Exception:
         trace["broken"]=True
+        history._battle_receipt=None
         trace["lost"]+=len(trace["queued"])
         trace["queued"].clear()
         _warning(history)

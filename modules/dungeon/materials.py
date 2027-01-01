@@ -73,8 +73,8 @@ def landing(page,name,frame=None):
     """检查本次材料沙漏的名称、类型、探索快捷键和其他交互。返回同一关卡的标题或空。"""
     section=cards.tab_for(name)
     if (not section or not page or not page.safe().world() or page.indoors()
-            or page.has("领取","确认","取消","放弃","挑战中","击败所有敌人","进入历练","暂停","交谈",
-                        "对话","是否","挑战失败","消耗精力","重新挑战","点击空白")):
+            or page.conversation_prompt() or page.has("领取","确认","取消","放弃","挑战中","击败所有敌人","进入历练","暂停",
+                        "是否","挑战失败","消耗精力","重新挑战","点击空白")):
         return None
     title=_gate_name(frame,page,name)
     if not title or any(t.text in (*cards.DESTINATIONS,*gear.NAMES,panels.HERO) and t.text!=name for t in page.labels):
@@ -184,7 +184,7 @@ def _list(ctx,name,page,frame,preview):
     if page.world():
         anchor=field.target(page,"menu",frame)
         # 结算窗口不能被 Esc 关掉。世界中的奖励图标只允许离开，不按 F。
-        if (not anchor or page.has("对话","交谈","确定","是否","击败所有敌人","放弃","重新挑战","进入历练")
+        if (not anchor or page.conversation_prompt() or page.has("确定","是否","击败所有敌人","放弃","重新挑战","进入历练")
                 or page.has("领取奖励") and not beacon.prompt(frame,page)
                 or not (panels._gate_switch(ctx,page,frame,anchor) if page.has("开启历练")
                         else panels.menu_ready(ctx,frame,anchor))):
@@ -370,25 +370,26 @@ def _list(ctx,name,page,frame,preview):
 
 def _arrival(ctx,name):
     """刚发出快速移动后等待同名沙漏。只允许使用本次传送确定的地点，未到达前不移动。"""
+    from modules.dungeon.repeat import dungeon_recovery
     start=time.monotonic()
     end=start+40
+    frame=dungeon_recovery.landing_frame(ctx,name)
     # 正常传送先等探索标记。世界已出现或进入最后的核实区间后，只能补读同一落点。
-    while time.monotonic()<end-11:
+    while frame is None and time.monotonic()<end-11:
         ctx.check()
-        frame=retrying.observe(ctx)
-        if frame is not None and vision.exploration(frame):
+        image=retrying.observe(ctx)
+        if image is not None and vision.exploration(image):
+            frame=image
             break
         ctx.wait(.13)
-    else:
-        frame=None
 
     def probe(frame):
         world=vision.exploration(frame)
         if not world:
             return None
-        page=gear.gate_scene(frame)
+        page=dungeon_recovery.landing_page(ctx,name,frame) or gear.gate_scene(frame)
         # gate_scene 已用本帧 exploration 作底页并由 sections 按真实交叠合并，不能再按快捷键旧框心补造标签。
-        if page.has("取消","是否","确认","交谈","对话","放弃","进入历练","挑战失败","击败所有敌人"):
+        if page.conversation_prompt() or page.has("取消","是否","确认","放弃","进入历练","挑战失败","击败所有敌人"):
             incidents.signal(ctx,"wrong_view",frame=frame)
             raise RuntimeError("材料传送后出现其他交互，未移动")
         if not page.world():
@@ -404,7 +405,10 @@ def _arrival(ctx,name):
     found=reading.confirmed(ctx,probe,initial=frame,deadline=end,ready=lambda item:item[2],
                             same=lambda first,last:not first[2] and not last[2],pause=.13)
     if found:
-        ctx.log(f"{name} · 传送落点耗时 {time.monotonic()-start:.1f} 秒")
+        if vars(ctx).get("_replay_stage")==name:
+            ctx.log(f"{name} · 已核实原关沙漏，准备靠近")
+        else:
+            ctx.log(f"{name} · 传送落点耗时 {time.monotonic()-start:.1f} 秒")
         return found[:2]
     incidents.signal(ctx,"wrong_view")
     raise menu_recovery.Unreadable("未核实"+name+"对应的沙漏落点，未自动移动")
@@ -416,8 +420,8 @@ def _move_marker(ctx,name,page,frame):
         return False
     def obscured(p):
         """只接受唯一同名近处沙漏和实测“开启m”残字，任何其他动作都不能引发视角变化。"""
-        if (not p.safe().world() or p.indoors() or p.battle_objective() or p.has("对话","交谈","放弃","领取","取消","确认","是否",
-                "进入历练","宝箱","点击空白","暂停","调查","购买","兑换")):
+        if (not p.safe().world() or p.indoors() or p.battle_objective() or p.conversation_prompt() or p.has("放弃","领取","取消","确认","是否",
+                "进入历练","点击空白","暂停","购买","兑换") or locating.other_gate_action(p)):
             return False
         words=[v for v in p.labels if position.inside(v.x,v.y,(1000,475,1540,705))
                and v.text!=name and not cards.section_word(v)]
@@ -451,7 +455,8 @@ def _after_walk(ctx,name):
         if not vision.clear_frame(frame):
             continue
         page=gear.gate_scene(frame)
-        if page.check_update().blocking_notice() or page.has("领取","确认","取消","交谈","对话","开启宝箱","放弃","进入历练","击败所有敌人"):
+        if (page.check_update().blocking_notice() or page.conversation_prompt()
+                or page.has("领取","确认","取消","放弃","进入历练","击败所有敌人") or locating.other_gate_action(page)):
             incidents.signal(ctx,"wrong_view",frame=frame)
             raise RuntimeError("靠近沙漏后出现其他操作，已停止移动")
         page=panels._gate_shortcuts(page,frame)
@@ -487,7 +492,7 @@ def _entry(ctx,name,page,frame,*,just_arrived=False):
             def gate_now(image):
                 current=gear.gate_scene(image)
                 current=panels._gate_shortcuts(current,image)
-                if (current.blocking_notice() or current.has("对话","交谈","领取","取消","确认","放弃","进入历练")
+                if (current.blocking_notice() or current.conversation_prompt() or current.has("领取","取消","确认","放弃","进入历练")
                         or any(t.text in (*cards.DESTINATIONS,*gear.NAMES,panels.HERO)
                                and t.text!=name for t in current.labels)):
                     incidents.signal(ctx,"wrong_view",frame=image)
@@ -698,15 +703,15 @@ def _navigate(ctx,name,*,tier=0,preview=False,quota=None):
 
 
 def battle_marker(ctx):
-    """战斗双帧只证明已见本场奖励。未交接、已换代或超时仍需新图。"""
+    """只有同一场原帧且其后没有输入时，才能复用战斗交接的白标或交互证据。"""
     marker=vars(ctx).get("_victory_marker")
     return bool(marker and marker[:2]==(vars(ctx).get("last_dungeon"),ctx.focus_epoch)
                 and ctx._frame is not None and ctx.focus_epoch==ctx.frame_epoch
                 and not ctx.focus_pending.is_set() and not vars(ctx).get("_reward_opened")
-                and 0<=time.monotonic()-marker[2]<=2)
+                and marker[2] is ctx._frame and marker[3]==ctx.delivered)
 
 
-def reward_visible(ctx):
+def reward_visible(ctx,*,initial=None):
     """在战后动画消退时复查两帧白色标记或唯一的领取提示，始终不按 F。"""
     record_reward(ctx,"rw_wait")
     ctx.check()
@@ -721,15 +726,17 @@ def reward_visible(ctx):
             return None
         try:
             target=beacon.interaction(frame)
-        except beacon.PromptDrift:
-            return None
+        except beacon.PromptDrift as error:
+            # 残字不能授权交互，但本帧还可独立核实白标。
+            incidents.signal(ctx,"unstable",frame=frame,error=error,expected="领取")
+            target=None
         if target:
             return True,None
         current=beacon.locate(frame)
         return (False,current) if current else None
 
     try:
-        found=reading.confirmed(ctx,probe,code="dungeon_return",pause=.11,
+        found=reading.confirmed(ctx,probe,initial=initial,code="dungeon_return",pause=.11,
                                 ready=lambda item:item[0],same=lambda a,b:b[1].same_marker(a[1]))
     except retrying.FrameChanged:
         record_reward(ctx,"rw_focus")
@@ -754,7 +761,7 @@ def run(ctx,name,*,tier=0,seek_reward=False,quota=None):
     try:
         # 手法挑战启用首领战策略，入战目标仍取本场实际敌人数，不能套用英雄本的敌人名称。
         from modules.dungeon.repeat import dungeon_recovery
-        actions,feedback=dungeon_recovery.fight(ctx,boss=name in cards.METHODS)
+        actions,feedback=dungeon_recovery.fight(ctx,boss=name in cards.METHODS,quota=quota)
     finally:
         # 退出、急停、识别中断都清空入口标记，防止别的战斗借用本局核对结果。
         ctx.material_stage=None
@@ -762,15 +769,9 @@ def run(ctx,name,*,tier=0,seek_reward=False,quota=None):
 
 
 def finish_battle(ctx,name,tier,*,quota,seek_reward):
-    """按本场关卡与实选档位分流。单场驻留在此核实，需寻路的流程只在公共入口核实一次。"""
+    """各普通副本共用本场交接。连刷、试跑由其调用者接续，普通单场按设置接近或原地确认。"""
     label=f"{name} · {tiers.title(tier)}"
-    # 原档重打由上一层寻路接续，连刷由 repeat 按固定份数接续。此处只说明已经离场。
-    if quota is not None or vars(ctx).get("_replay_stage")==name:
+    if quota is not None or vars(ctx).get("_trial_row") is not None or vars(ctx).get("_replay_stage")==name:
         return label+" · 战斗结束，等待核实本场奖励"
-    if seek_reward:
-        from modules.dungeon.repeat import dungeon_recovery
-        return label+" · "+dungeon_recovery.after_win(ctx,name,tier)
-    if not reward_visible(ctx):
-        incidents.signal(ctx,"dungeon_return")
-        raise RuntimeError(label+" · 未核实战后奖励，未领取")
-    return label+" · 已确认战后奖励 · 未领取"
+    from modules.dungeon.repeat import dungeon_recovery
+    return label+" · "+dungeon_recovery.after_win(ctx,name,tier,approach=seek_reward)

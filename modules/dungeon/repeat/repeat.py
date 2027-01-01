@@ -1087,7 +1087,8 @@ def _play(ctx,quota,current,tier):
                 ctx.gear_stage=quota.stage if quota.stage in gear.NAMES else None
                 ctx.material_stage=quota.stage if not ctx.gear_stage and quota.stage not in (panels.HERO,panels.BOOK) else None
                 try:
-                    done,result=dungeon_recovery.fight(ctx,boss=bool(ctx.gear_stage or quota.stage in material_cards.METHODS))
+                    done,result=dungeon_recovery.fight(ctx,boss=bool(ctx.gear_stage or quota.stage in material_cards.METHODS),
+                                                       quota=quota)
                 finally:
                     ctx.gear_stage=ctx.material_stage=None
                 ctx.log(result)

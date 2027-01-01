@@ -14,6 +14,13 @@ def regions(frame,*boxes,base=None):
     return vision.sections(frame,tuple(position.expand(box) for box in boxes),base).safe()
 
 
+def other_gate_action(page):
+    """只判断沙漏交互栏里的调查或宝箱。左侧追踪任务也写着「调查」，不属于 F 选项。"""
+    # 1080p 的 F 行约在 (1100,564)，包含相邻行，向四边再按全局容差扩展一次。
+    return any(("调查" in t.text or "宝箱" in t.text) and position.inside(t.x,t.y,(905,455,1540,705))
+               for t in page.labels)
+
+
 def unique(page,names,box,*,minimum=.65):
     """扩大区内只有一个完整同名目标才返回。低分重名也参与排除。"""
     matches=[t for t in page.labels if t.text in names and position.inside(t.x,t.y,box)]

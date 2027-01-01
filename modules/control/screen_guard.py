@@ -595,8 +595,8 @@ def classify(ctx,page,frame):
     if phase=="seek":
         # 城市探索画面不代表可以任意移动。战后只接受独立的白色标记或可验证的 F 交互。
         from modules.dungeon.repeat import beacon
-        _require(page.world() and not page.has("开启历练","击败所有敌人","挑战失败","放弃奖励",
-                                                      "对话","挑战中","暂停","取消","消耗","历练成功"))
+        _require(page.world() and not page.conversation_prompt()
+                 and not page.has("开启历练","击败所有敌人","挑战失败","放弃奖励","挑战中","暂停","取消","消耗","历练成功"))
         if beacon.prompt(frame,page):
             return "奖励交互"
         _require(not page.has("领取奖励") and beacon.locate(frame))
@@ -868,7 +868,8 @@ def _entry_capture(ctx,kind):
         valid=(request is state.get("_defeat_exit") and request[1:3]==(epoch,sent)
                and request[3]==menu_recovery._scope(ctx) and request[4] is state.get("_round_owner")
                and request[5] is proof.control and proof.target==point and menu_recovery.returning(ctx)
-               and order is state.get("_return_intent") and not state.get("_reward_opened") and not ctx.claim_attempted)
+               and order is state.get("_return_intent") and not state.get("_reward_opened")
+               and (not ctx.claim_attempted or state.get("_dungeon_defeat") and state["_dungeon_defeat"][0] is request[4]))
     else:
         valid=(request is state.get("_dungeon_entry") and point==state.get("_dungeon_entry_point")
                and order is state.get("_case_request") and (order is None or point==state.get("_case_entry_point")))

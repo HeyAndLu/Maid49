@@ -109,7 +109,7 @@ def _gate_scene(frame,world):
     # “戈锻炼”“常筹备”当成另一项交互。保留全部原覆盖范围和对话、奖励、键帽检查。
     areas=((313,35,1608,705),)
     page=_gate_shortcuts(_sections(frame,areas,world).safe(),frame)
-    if page.has("领取","交谈","是否","确认","取消","对话","挑战中","击败所有敌人"):
+    if page.conversation_prompt() or page.has("领取","是否","确认","取消","挑战中","击败所有敌人"):
         return page
     if hero.opening_prompt(page):
         return page
@@ -166,7 +166,8 @@ def distance_book(frame,world):
 
 def tracked(page):
     """从已读页面找正前方唯一的四米提示，任何已有交互、费用和不同关卡文字都拒绝。"""
-    if (not page or not page.safe().world() or page.has("确认","取消","放弃","领取","开启历练","对话","交谈",
+    if (not page or not page.safe().world() or page.conversation_prompt()
+            or page.has("确认","取消","放弃","领取","开启历练",
                 "挑战中","击败所有敌人",HERO,BOOK)
             or any(position.inside(t.x,t.y,(1000,475,1540,705)) and t.text!="4m" for t in page.labels)):
         return None
@@ -1071,7 +1072,7 @@ def wait_click(ctx, action, *, timeout=None, repeat=None, retry_target=None):
     raise menu_recovery.Unreadable(f"等待{STAGES[action]}超时，停止导航")
 
 
-def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_recovery.Unreadable):
+def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_recovery.Unreadable, initial=None):
     """按给定检测器观察局部页面。只有耗尽观察次数才抛出 missing，冲突、急停和其他错误原样传递。"""
     ctrl=_evidence_controller(ctx)
     static=region!="hourglass" and timeout is None
@@ -1089,7 +1090,8 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
     misses=0
     local_at=started+.18
     awaiting=False
-    late=None
+    # 重开落点的同一张新图可直接用作首次观察。失效时沿用原来的等待流程。
+    late=initial
     def confirmed(page):
         """初读、补读及代理只交还本次原图。菜单正文和上层提示须分别通过。"""
         if not detect(page):
@@ -1706,7 +1708,7 @@ def _gate_shortcuts(page,frame):
     # 不能从缺字、其他交互、多个候选或部分被路标覆盖的提示生成一个新按钮。
     weak=[t for t in page.labels if t.text=="开启历练" and position.inside(t.x,t.y,(1050,520,1235,610))]
     if (len(weak)==1 and weak[0].bounds and .5<=weak[0].confidence<=vision.PAGE_SCORE and frame.shape==(1080,1920,3)
-            and not page.battle_objective() and not page.has("领取","交谈","确认","取消","放弃","对话")):
+            and not page.battle_objective() and not page.conversation_prompt() and not page.has("领取","确认","取消","放弃")):
         old=weak[0]
         # 首先补本帧实测字框，其次按同一完整文字更换留白，绝不截取固定字宽。
         label=vision.ocr_review.measured(frame,old,("开启历练",),minimum=activity_marks.READ_MIN)
@@ -1788,7 +1790,8 @@ def _same_trial_gate(frame,name):
     """在当前探索画面核对原关卡沙漏。只用于结束原地等待，不能直接据此走路、按键或选择难度。"""
     from modules.dungeon import gear, materials
     page=regions(frame,"hourglass")
-    if not page or not page.safe().world() or page.has("领取","确认","取消","放弃","交谈","对话","挑战失败","进入历练"):
+    if (not page or not page.safe().world() or page.conversation_prompt()
+            or page.has("领取","确认","取消","放弃","挑战失败","进入历练")):
         return False
     if name in (HERO,BOOK):
         walk,enter=("hero_walk","hero_open") if name==HERO else ("book_walk","book_open")
@@ -2061,21 +2064,12 @@ def _reward_page(page,frame):
     """复核探索中的奖励提示，返回同帧页面。文字或位置暂未稳定时抛出可补读的提示。"""
     from modules.dungeon.repeat import beacon
     if page.has("领取奖励"):
-        # 探索态 F 的文字会随背景变化。低分时只接受同一帧两组独立裁剪的精确结果。
-        # 该结果只供按 Esc 导航使用，实际领取依然经过独立的选项、预算、回执核对。
-        labels=[t for t in page.labels if "领取奖励" in t.text]
-        if (len(labels)!=1 or not page.world() or page.has("消耗","花费","点击空白区域","对话","交谈",
+        # 只借用探索页的 F 行判断能否开菜单。用同一帧的局部判据，避免整页残字否决已经读清的提示。
+        if (not page.world() or page.conversation_prompt() or page.has("消耗","花费","点击空白区域",
                 "重新挑战","历练成功","开启历练","进入历练","暂停","是否")):
             raise RuntimeError("有未结束的奖励交互，未进行历练导航")
         if not beacon.prompt(frame,page):
-            label=beacon.interaction(frame)
-            if not label:
-                raise beacon.PromptDrift("奖励提示正在显现，未打开菜单")
-            if not beacon.same_prompt(labels[0],label):
-                raise beacon.PromptDrift("奖励提示正在移动，未进行历练导航")
-            page=vision.Page(tuple(label if t is labels[0] else t for t in page.labels))
-            if not beacon.prompt(frame,page):
-                raise beacon.PromptDrift("未确认探索中的奖励提示，未进行历练导航")
+            raise beacon.PromptDrift("奖励提示正在显现，未打开菜单")
     return _gate_shortcuts(page,frame)
 
 
@@ -2087,8 +2081,8 @@ def reward_exit_ready(ctx,frame):
     epoch=ctx.frame_epoch
     try:
         page=scene(frame,gate=False)
-        if page.blocking_notice() or page.has("确认","取消","放弃奖励","击败所有敌人","挑战失败",
-                "暂停中","补充精力","开启对话","进入历练","历练成功","重新挑战","交谈","对话","点击空白区域","消耗"):
+        if page.blocking_notice() or page.conversation_prompt() or page.has("确认","取消","放弃奖励","击败所有敌人","挑战失败",
+                "暂停中","补充精力","开启对话","进入历练","历练成功","重新挑战","点击空白区域","消耗"):
             incidents.signal(ctx,"blocked",frame=frame)
             raise RuntimeError("前一场结束状态不清，未进入下一场")
         if not page.world():
@@ -2175,7 +2169,7 @@ def _gate_switch(ctx,page,frame,anchor):
             continue
         try:
             view=page if current is frame else scene(current,gate=False)
-            if view.blocking_notice() or view.has("对话","交谈","领取","取消","确认","消耗","挑战中","放弃"):
+            if view.blocking_notice() or view.conversation_prompt() or view.has("领取","取消","确认","消耗","挑战中","放弃"):
                 return False
             anchor=anchor if current is frame else field.target(view,"menu",current)
             if not anchor or not _menu_gate(view,current):
@@ -2207,7 +2201,7 @@ def to_map(ctx, name, *, settings=True, initial=None, quota=None):
         if world:
             anchor=field.target(page,"menu",frame)
             from modules.dungeon.repeat import beacon
-            if (page.has("对话","交谈") or page.has("领取奖励") and not beacon.prompt(frame,page)
+            if (page.conversation_prompt() or page.has("领取奖励") and not beacon.prompt(frame,page)
                     or not (_gate_switch(ctx,page,frame,anchor) if page.has("开启历练")
                             else menu_ready(ctx,frame,anchor))):
                 raise RuntimeError("请先回到空闲探索画面")
@@ -2439,7 +2433,7 @@ def transfer(ctx,name,page,frame):
             continue
         if not still_here:
             try:
-                dungeon_recovery.check_return(ctx,name)
+                dungeon_recovery.check_return(ctx,name,initial=frame)
                 _wait_trial_gate(ctx,name)
             except menu_recovery.Unreadable as error:
                 clicks.failed(ctx,"read",error=error,pending=True)
@@ -2629,10 +2623,11 @@ def reach(ctx,name,initial=None,*,preview=False):
 
 def _relocate_hero(ctx,name,preview):
     """仅在英雄未按 F 时接一次原地重定位，失败不交整段导航重试。"""
-    from modules.dungeon import gear
+    from modules.dungeon import gear, locating
     # 走到圈边、角色滑过沙漏等情况，都放弃旧方向。必须从实时探索页重新确认，不能重发已按过的交互。
     page,frame=start(ctx)
-    if not page.world() or page.has("领取","交谈","对话","调查","消耗","挑战中","放弃"):
+    if (not page.world() or page.conversation_prompt() or page.has("领取","消耗","挑战中","放弃")
+            or locating.other_gate_action(page)):
         raise RuntimeError("当前不在空闲探索页，未再次前进")
     if field.target(page,"hero_open") and gear.opening_text(frame):
         return gear.open_gate(ctx,name,page,frame)
@@ -2668,9 +2663,11 @@ def _reach_once(ctx,name,initial,*,preview):
         # 只有当前函数刚刚复核过实战锻炼和快速移动，才允许用替代路标走一步。外部传入的四米提示无效。
         allow_track=(name==BOOK and trip is not None and trip is not previous_trip and trip[2]==BOOK
                      and ctx.same_read_scope(origin,epoch) and (preview or combat.confirmed(ctx)))
+        from modules.dungeon.repeat import dungeon_recovery
         page,frame=wait_page(ctx,lambda p: field.target(p,walk) or field.target(p,activate)
                              or allow_track and ctx.same_window_after_shift(origin,epoch) and tracked(p),
-                             name+"沙漏",timeout=35,region="hourglass",missing=RuntimeError)
+                             name+"沙漏",timeout=35,region="hourglass",missing=RuntimeError,
+                             initial=dungeon_recovery.landing_frame(ctx,name) if vars(ctx).get("_replay_stage") else None)
     try:
         if transferred and allow_track and tracked(page):
             page,frame=_book_step(ctx,frame,trip,epoch,origin=origin)

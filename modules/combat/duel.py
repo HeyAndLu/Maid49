@@ -1400,7 +1400,8 @@ def outcome(ctx,frame,page):
         incidents.signal(ctx,"blocked",frame=frame,error=error,expected="战斗")
         raise
     # 战败页右侧重试会标消耗。只认同帧的标题、左退出和右重试，交给公共重开流程核实。
-    if ctx.task_id=="case_run" and page.has(*FAILURES):
+    bound=vars(ctx).get("_round_owner")
+    if page.has(*FAILURES) and (ctx.task_id=="case_run" or bound and bound.target==vars(ctx).get("last_dungeon")):
         from modules.recovery import menu_recovery
         if menu_recovery.defeat_button(frame):
             restart.fail(ctx,"battle",frame=frame,expected="战斗",observed="结算")
@@ -1592,8 +1593,13 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
     from modules.dungeon.repeat import beacon
     try:
         if beacon.prompt(frame,page):
+            if vars(ctx).get("last_dungeon") and frame is ctx._frame and epoch==ctx.frame_epoch:
+                ctx._victory_marker=(ctx.last_dungeon,epoch,frame,ctx.delivered)
             return "已回到探索画面并看到领取奖励交互"
-    except (beacon.PromptDrift,vision.TimedOverlay) as error:
+    except beacon.PromptDrift as error:
+        # 交互行残字不决定白标是否有效。只把同一原场交回寻奖，不能据此按 F。
+        incidents.signal(ctx,"unstable",frame=frame,error=error,expected="领取")
+    except vision.TimedOverlay as error:
         incidents.signal(ctx,"unstable",frame=frame,error=error,expected="领取")
         feedback.detail(ctx,"rw_cover")
         return None
@@ -1603,7 +1609,7 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
         incidents.signal(ctx,"read",frame=frame,expected="领取")
         if not attempt:
             ctx.log("战后已见探索栏，原地补读奖励标记与交互，不按键")
-        if attempt==retrying.MAX_RETRIES and not page.has("领取"):
+        if attempt==retrying.MAX_RETRIES:
             return "已回到探索画面，胜利未核实"
         return None
     ctx.check()
@@ -1625,7 +1631,7 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
     if ctx.focus_epoch!=epoch:
         raise retrying.FrameChanged("战后核对白标期间原窗口或输入变化，未交接")
     # 第二帧也核实探索、任务和中央弹窗。仅下方快捷键透出不能给战后白标背书。
-    marker=None
+    marker=state=None
     if current is not None and vision.exploration(current):
         latest=after_fight(current)
         if latest.has(*PAUSE_HINTS) and check_pause(ctx,current,latest):
@@ -1633,10 +1639,11 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
         state=outcome(ctx,current,latest)
         if "胜利未核实" in state and not latest.has("放弃奖励","开启历练","进入历练"):
             marker=beacon.locate(current)
-    # 方向只用于后续寻路。用原图中心或缩图对应的原像素区间核同一白标，仍排除米数冲突。
-    if (not aim.same_marker(marker) or
-            aim.meters is not None and marker.meters is not None and marker.meters!=aim.meters):
+    # 同一白标的位置和距离容差由寻奖共用判据统一核实。
+    if not aim.same_marker(marker):
         incidents.signal(ctx,"unstable",frame=current,expected="领取")
+        if attempt==retrying.MAX_RETRIES and state and "胜利未核实" in state:
+            return state
         return None
     ctx.check()
     if scope.moved(ctx):
@@ -1647,7 +1654,7 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
         incidents.signal(ctx,"timeout",frame=current,expected="领取")
         return None
     if vars(ctx).get("last_dungeon"):
-        ctx._victory_marker=(ctx.last_dungeon,epoch,time.monotonic())
+        ctx._victory_marker=(ctx.last_dungeon,epoch,current,ctx.delivered)
     return "已回到探索画面并确认战后奖励标记"
 
 
@@ -1824,6 +1831,9 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
             if step is None:
                 current=frame if frame is ctx._frame and ctx.frame_epoch==ctx.focus_epoch==epoch else None
                 incidents.signal(ctx,"timeout",frame=current,expected="战斗",sent_count=len(times))
+                if not weekly and times and vars(ctx).get("_round_owner"):
+                    result=""
+                    break
                 raise RuntimeError("原场观察期内未核实战斗或离场，已停止输入")
             attempt,review=step
             if review:
@@ -2047,6 +2057,9 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
             if now-lost>19:
                 incidents.signal(ctx,"timeout",frame=frame,expected="战斗",sent_count=len(times),
                                  elapsed_ms=int((now-lost)*1000))
+                if not weekly and times and vars(ctx).get("_round_owner"):
+                    result=""
+                    break
                 raise RuntimeError(f"战斗标志持续消失（主要缺失{max(missing,key=missing.get)}），未确认结算，已停止输入")
         elif frame is ctx._frame and ctx.frame_epoch==ctx.focus_epoch==epoch and not ctx.focus_pending.is_set():
             frozen=False
@@ -2071,6 +2084,18 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
                                  elapsed_ms=int((now-captured)*1000),pending=bool(pending))
             stats["changed"]+=1
     press.close()
+    if not result and times and not weekly and lost is not None:
+        # 观察到期只结束出招。若战斗确实已退到原场探索页，把缺失的宝箱交还给寻奖纠错。
+        # 不从超时推断胜利，仍在战斗、陌生页面或待确认弹窗均不能因此触发退出。
+        bound=vars(ctx).get("_round_owner")
+        if bound and bound.target==vars(ctx).get("last_dungeon") and bound.task==ctx.task_id:
+            ctx.check()
+            end_frame=retrying.observe(ctx)
+            if (end_frame is not None and end_frame is ctx._frame and epoch==ctx.focus_epoch==ctx.frame_epoch
+                    and not ctx.focus_pending.is_set()):
+                final_page=after_fight(end_frame)
+                if final_page.has(*FAILURES) or final_page.world():
+                    result=outcome(ctx,end_frame,final_page)
     if not result or not times:
         # 采样后到达观察截止时保留这张判定图。切窗或换图不能借用之前的战斗图。
         current=frame if frame is ctx._frame and ctx.frame_epoch==ctx.focus_epoch==epoch else None

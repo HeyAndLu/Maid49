@@ -5,7 +5,7 @@ import time
 
 from modules.control.evidence import NavChanged
 from modules.control.vision import vision
-from modules.recovery import clicks, incidents, retrying
+from modules.recovery import clicks, incidents, restart, retrying
 
 
 # 成功页看护只向业务传入图像和步骤。实点和只读复核仅绑定这一次同步临按。
@@ -161,6 +161,16 @@ def outcome(ctx,code="wrong_view"):
     result=Outcome(ctx,code)
     try:
         yield result
+    except restart.OriginalReward as recovered:
+        # 本次传送已用落点新图核销，报价交还原场时不把退出导航误记成传送失败。
+        active=vars(result.source).get("_last_click")
+        if (active and active is recovered.action and active.finished
+                and recovered.owner is not None and recovered.owner is vars(result.source).get("_round_owner")
+                and recovered.panel is vars(result.source).get("_reward_panel")):
+            result.closed=True
+        else:
+            result.fail(error=recovered)
+        raise
     except Exception as error:
         result.fail(error=error)
         raise
@@ -334,7 +344,7 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
             raise RuntimeError("原步骤、报价或投递状态已经变化，未重发输入")
         if attempt and not retrying.wait_retry(ctx,attempt,report=False):
             break
-        if not charged and ctx.game is not game:
+        if not charged and (ctx.game is not game or ctx.focus_epoch!=epoch):
             if not unissued():
                 raise RuntimeError("原窗或未发步骤未获核准，未操作")
             # 这里只继承本步意图，原图和临按许可丢弃，业务层从新图重查。
@@ -353,7 +363,7 @@ def issue(ctx,locate,*,initial=None,ticket=None,review_again=None):
             incidents.signal(ctx,"read",frame=frame,attempt=attempt+1,limit=retrying.MAX_RETRIES)
             continue
         ctx.check()
-        if not charged and ctx.game is not game and unissued():
+        if not charged and (ctx.game is not game or ctx.focus_epoch!=epoch) and unissued():
             continue
         if not unissued() or frame is not ctx._frame:
             incidents.signal(ctx,"motion",frame=frame)

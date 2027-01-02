@@ -70,7 +70,7 @@ class SeekChanged(RuntimeError):
 
 
 class RewardInView(SeekChanged):
-    """周本转镜已有明确进展。只停止本次转镜，不能凭此继续走动或交互。"""
+    """普通本或周本转镜已有明确进展。只停止本次转镜，不能凭此继续走动或交互。"""
 
 
 class SeekRefocus(SeekChanged):

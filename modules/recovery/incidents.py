@@ -400,7 +400,7 @@ def unreadable(ctx,pixels,error):
     if history is None and vars(ctx).get("_picture_only") is True:
         _picture_result(ctx,pixels,pixels,error)
         return
-    if getattr(history,"_scene_controller",None) is not ctx:
+    if getattr(history,"_scene_controller",None) is not ctx or getattr(history,"_private_login",False):
         return
     _keep_rejected(ctx,history)
     history._scene_frames.clear()
@@ -438,7 +438,7 @@ def observed(ctx,frame,*,source=None):
         # 仅 Controller.normalize 会在同一次采集上做等比例缩放，绑定到这份实际供业务使用的图。
         if source is not None and source is not frame and frame_clear(ctx,source):
             ctx._capture_evidence=(weakref.ref(frame),ctx.game,ctx.focus_epoch,ctx.delivered,history)
-        if getattr(history,"_scene_controller",None) is not ctx:
+        if getattr(history,"_scene_controller",None) is not ctx or getattr(history,"_private_login",False):
             return
         _keep_rejected(ctx,history)
         clear=frame_clear(ctx,frame)
@@ -612,6 +612,10 @@ def signal(ctx,code,*,frame=None,error=None,text_only=False,_deferred=None,_pinn
     history=getattr(ctx,"run_record",None)
     if history is None:
         return
+    if getattr(history,"_private_login",False):
+        # 账号交接仍报告步骤及原因，连延迟上报也不携带登录画面。
+        text_only=True
+        frame=_pinned=None
     try:
         # 玩法 finally 会撤掉临时凭据。即使关闭本机日志，仍要让同一异常带回待核事实。
         if (isinstance(error,Exception) and values.get("pending") is True
@@ -748,6 +752,9 @@ def report(history,code,log,stop,*,frame=None,error=None,origin="",values=None,w
            text_only=False,traced=False,pinned=None):
     """在第一条判定处固定时间。按动作、阶段和原因合并重读，不用后到的帧替换首错。"""
     now=time.monotonic() if when is None else when
+    if getattr(history,"_private_login",False):
+        frame=pinned=None
+        text_only=True
     wall=wall or datetime.now()
     from modules.recovery import failure_scene,run_trace
     if type(code) is not str or code not in REASONS:

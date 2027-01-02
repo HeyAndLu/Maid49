@@ -377,7 +377,7 @@ class Session:
                     raise RuntimeError("本号体力或余项已变化，保留旅馆原单")
                 self.book.note_hotel(key,stamp,claims[0][2],claims[-1][2],spent)
                 if row is not None:
-                    self.book.remember(key,stamp,todo)
+                    self._remember(ctx,key,stamp,todo)
                 self.book.write(key,measured)
                 check_plan()
         except Exception as error:
@@ -453,7 +453,7 @@ class Session:
             if stored!=replace(self.last,by_receipt=None) or self.book.leftover(key,now)!=previous:
                 incidents.signal(ctx,"receipt")
                 raise RuntimeError("本号的余额记录或余项已变化，未继续计划")
-            self.book.remember(key,now,todo)
+            self._remember(ctx,key,now,todo,skipping=True)
             self.book.write(key,measured)
             # 等写锁期间可能已换日或被本人叫停。提交前回滚本行，不能只推进余项。
             check_plan()
@@ -512,6 +512,13 @@ class Session:
                     or not ctx.same_read_scope(game,epoch)):
                 raise RuntimeError("精力实读的任务、账号或窗口已变化，未沿用余额") from None
             raise ReadBalanceAgain("请在原页重新核实当前精力，未重新发起操作") from None
+
+    def _remember(self,ctx,key,stamp,todo,*,skipping=False):
+        """复用原体力写事务。普通、旅馆和跳过的剩余次数与轮换断点一并生效。"""
+        self.book.remember(key,stamp,todo)
+        if getattr(ctx.stop,"_maid49_rotation_record",None):
+            from modules.management.daily_plan.rotation import track_rows
+            track_rows(self.book,ctx.stop,key,day(stamp),todo,skipping or bool(self.skipped))
 
     def _record(self,ctx,value,*,pending=False,settled=False,received=False,units=1,weekly=False,
                 clock=None,trial_entry=None,opening=False,refill_ticket=None,check_read=None,recheck=None):
@@ -674,14 +681,17 @@ class Session:
                         incidents.signal(ctx,"uid")
                         raise RuntimeError("精力时钟归属有变化，未使用预览结果")
                     if (epoch==ctx.focus_epoch and not ctx.focus_pending.is_set() and type(next_at) is int
-                            and value<MAX_ENERGY and 0<next_at-stamp<=TICK):
+                            and value<MAX_ENERGY and -TICK<next_at-stamp<=TICK):
                         anchor=next_at-TICK
+                elif self.last is None and not (pending or credited or refilled or ticket):
+                    # 首次只读整数不重置已校准的倒计时。余额始终来自本次画面，不据此批准操作。
+                    anchor=self.book.display_anchor(key,stamp,value)
                 # 原价窗读数只在这次领取送达后扣一次。待核行不计已完成次数，不能凭它补领。
                 debit=pending and reward
                 measured=Reading(stamp,value-ticket.cost if debit else value,reserve,required,pending,
                                  by_receipt=bool(debit or received),anchor=anchor)
                 if active and plan_day==day(stamp):
-                    self.book.remember(key,stamp,todo)
+                    self._remember(ctx,key,stamp,todo)
                 try:
                     self.book.write(key,measured,settling=self.last if protected else None)
                 except RuntimeError as error:
@@ -743,7 +753,10 @@ class Session:
         if accounting or pending:
             ctx._check_stop()
         if clock is not None and key and measured.anchor==clock[2]-TICK:
-            ctx.log(f"体力 {value}/240，下一点 {clock[2]-stamp} 秒 · 每 6 分钟恢复 1 点")
+            if clock[2]>stamp:
+                ctx.log(f"体力 {value}/240，下一点 {clock[2]-stamp} 秒 · 每 6 分钟恢复 1 点")
+            else:
+                ctx.log(f"体力实读 {value}/240，返回时恰逢自然恢复，按游戏倒计时估算显示")
         notify=vars(ctx).get("on_update")
         if notify is not None:
             notify("energy",(key,self.last))

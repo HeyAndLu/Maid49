@@ -340,20 +340,7 @@ def _delivery_uncertain(ctx):
 
 def require_settled(ctx):
     """重新进页或交接任务前，同时检查未发送报价、已登记操作和未结清的资源凭据。"""
-    state=vars(ctx)
-    ledger=state.get("ledger")
-    run=state.get("run_record")
-    session=state.get("energy_session")
-    # 已送达的历史标志会保留到整轮结束，须由本轮账本和运行记录同时证明已经结清。
-    sent=state.get("_sent") or state.get("claim_attempted")
-    if (_delivery_uncertain(ctx) or clicks.pending_store(ctx)
-            or (sent and (getattr(run,"pending",None) is None or ledger is None))
-            or (ledger is not None and ledger.pending())
-            or getattr(run,"pending",None)
-            or getattr(session,"_pending_ticket",None) is not None
-            or any(state.get(key) is not None for key in
-                   ("_payment","cost_token","_reward_quote","coffee_ticket","_monthly","_reward_success",
-                    "_reward_delivery","_reward_result","_again","_dungeon_entry"))):
+    if clicks.in_flight(ctx):
         incidents.signal(ctx,"receipt",pending=True)
         raise RuntimeError("本轮操作仍待核对，保留当前页面，未重新发起")
 

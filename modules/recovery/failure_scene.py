@@ -850,6 +850,9 @@ def record(history,error,log,stop,*,kind,code,sample,details,wall,when,absence="
         return
     if type(error) is desktop.Stopped and not history.pending and stop.is_set():
         return
+    if getattr(history,"_private_login",False):
+        sample=None
+        absence="账号交接仅记录步骤"
     ctx=history._scene_controller
     from modules.recovery import run_trace
     indexed=False

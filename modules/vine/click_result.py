@@ -168,7 +168,7 @@ def _turn_fade(kind,frame,elapsed):
     """已送达的免费导航短时等待过场。只允许等新帧，不据此判断成功或补点。"""
     # 回合横幅和牌型表关闭都有短时叠画。任何一步已出现后继就直接由 inspect 确认。
     span={"下一回合":4.5,"回合开始":2.0,"查看牌型":1.0,"收起牌型":1.0,
-          "选择难度":2.6,"结算常规回合":3.7,"返回角色页":3.2}.get(kind,0.)
+          "展开包厢":2.6,"选择难度":2.6,"结算常规回合":3.7,"返回角色页":3.2}.get(kind,0.)
     if elapsed>=span:
         return False
     from modules.control.vision import vision
@@ -178,6 +178,10 @@ def _turn_fade(kind,frame,elapsed):
             "行程","购买","消耗","放弃","结算","失败","教学","退出","充值","下一回合")
             or kind!="下一回合" and page.has("点击空白处继续")):
         return False
+    if kind=="展开包厢":
+        # 红蔷薇实机右侧已显示难度 VIII，左栏仍只画出七行。仅等列表展开，不能据此选关。
+        from modules.vine.strategy import vine_ui
+        return vine_ui.room_title(page)
     # 已送达且未命中原控件和明确异常，沿用本次动画时限。过场里出现残留字也不算翻页失败。
     return True
 
@@ -206,6 +210,8 @@ def _ordinary(ctx,button,action,inspect,send,*,playing,control_kind):
     game,epoch,phase=ctx.game,ctx.focus_epoch,ctx.phase
     # 结算送达后先放胜利横幅，跳过行程奖励后先翻回列表。观察期间禁止重新发出原操作。
     fade_kind=control_kind if playing else {"vine_finish":"结算常规回合","vine_skip":"返回角色页"}.get(phase)
+    if phase=="vine_intro" and action=="open" and not playing:
+        fade_kind="展开包厢"
     if phase=="vine_select" and action=="select" and button.text.startswith("难度"):
         fade_kind="选择难度"
     sent=ctx.delivered

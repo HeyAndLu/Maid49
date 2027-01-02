@@ -101,6 +101,13 @@ def _symbol(root, name, color, size):
         for x in (8,16):
             line(x,2,x,7)
         line(8,14,11,17,16,12)
+    elif name=="accounts":
+        ring(8,8,3)
+        line(2,20,2,17,5,14,11,14,14,17,14,20)
+        line(14,6,21,6,18,3)
+        line(18,9,21,6)
+        line(21,15,15,15,18,12)
+        line(15,15,18,18)
     elif name=="weekly":
         line(3,3,3,21,22,21)
         line(6,14,11,9,14,12,21,5)

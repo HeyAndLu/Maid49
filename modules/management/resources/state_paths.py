@@ -72,7 +72,9 @@ def confirm_source():
 
 
 ROOT=choose(LEGACY,LOCAL)
-NAMES=frozenset((*BOOKS,*STORED_PREFERENCES,"异常记录.jsonl","运行日志.jsonl","竞秘进度.jsonl","问题反馈.jsonl"))
+# 账号绑定与登录资料是本机独立加密库，不参与日志、配置快照、导出或新旧根目录的选择。
+ACCOUNT_FILE="账号绑定.sqlite3"
+NAMES=frozenset((*BOOKS,*STORED_PREFERENCES,ACCOUNT_FILE,"异常记录.jsonl","运行日志.jsonl","竞秘进度.jsonl","问题反馈.jsonl"))
 
 
 def preference_path(name):

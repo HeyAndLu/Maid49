@@ -1138,14 +1138,8 @@ def _choose(ctx,kind,view,frame,wanted,*,repeated=False,deadline=None):
             incidents.signal(ctx,"unstable",frame=fresh)
             view,frame=checked,fresh
             continue
-        if kind=="coffee" and view.quote and checked.quote!=view.quote:
-            if not checked.quote:
-                _quote_gap(ctx,fresh,peak=False,attempt=attempt)
-                if ctx.task_id!="coffee_preview" or repeated:
-                    continue
-            else:
-                clicks.failed(ctx,"wrong_view",frame=fresh)
-                raise RuntimeError("营业报价变化，未继续选择")
+        # 只切换高亮，不开局。刷新行程时采用新读数，补点仍须通过上方原列表检查。
+        view=checked
         # 按本次整列识别的行距、开放状态及唯一高亮重新求落点。左侧行号与右侧开始分离。
         point=None
         if kind=="coffee":
@@ -1247,48 +1241,30 @@ def _choose(ctx,kind,view,frame,wanted,*,repeated=False,deadline=None):
             break
         if source_only and (not current or not view.same(current)):
             source_only=False
-        # 只读预览无需开局报价。必须已读到当前目标高亮和同名详情。
-        no_price=kind=="coffee" and current and current.tag==view.tag and not current.quote
-        preview_row=bool(no_price and ctx.task_id=="coffee_preview" and current.selected==wanted
-                         and current.level_name and same_list(current))
-        if preview_row and (not previous or previous.quote or previous.selected!=wanted):
-            _quote_gap(ctx,data[1],peak=False,attempt=misses)
-        missing_price=no_price and not preview_row
-        if (kind=="coffee" and ctx.task_id=="coffee_preview" and previous and current
-                and current.selected==wanted and current.level_name and same_list(current)
-                and previous.selected==wanted and (not previous.quote or not current.quote)):
-            # 仅预览目标行且缺一份报价时保留无价结果。来源页和补点仍按原有完整状态比较。
-            previous=replace(previous,quote=None)
-            current=replace(current,quote=None)
-        if (obscured or missing_price or (misses or now>=original_until) and
-                (not current or current.tag!=view.tag or current.selected!=wanted and not source_only
-                 or previous and not current.same(previous))):
-            if missing_price:
-                _quote_gap(ctx,data[1],peak=False,attempt=misses)
-            elif not obscured:
-                clicks.failed(ctx,"read" if not current else "unstable",
-                              frame=data[1] if data else None)
-            # 换关的新高亮及同名详情首先出现时，保留它作为下一对的首帧。
-            # 过场、冲突或原列表变化均不能给补点提供资格。
-            previous=(current if not obscured and not missing_price and current
-                      and current.tag==view.tag and current.selected==wanted and same_list(current) else None)
-            misses+=1
-            if not affairs.wait_read(ctx,misses,deadline=deadline,report=False):
-                break
-            continue
-        if current and current.tag==view.tag and current.selected==wanted and current.same(previous):
+        # 切换后与目标比较。原行到新行本就应不同，不能把正确切换记为相邻帧冲突。
+        # 咖啡须有唯一高亮和右侧同名关卡，红藤须有对应角色、包厢、开锁状态与开始控件。
+        # 本函数只确认选中，不能凭预览的报价开局或领奖。
+        selected=current and current.tag==view.tag and current.selected==wanted
+        if selected and (kind=="coffee" and current.level_name or kind=="vine" and current.room):
             if not same_list(current):
                 clicks.failed(ctx,"wrong_view",frame=data[1])
-                raise RuntimeError("关卡开放状态变化，未开局")
+                raise RuntimeError("角色、关卡进度或开放行变化，未开局")
             if observed(data[1],sent+int(issued)) is not False:
                 previous=None
                 source_only=False
                 continue
-            if time.monotonic()>=deadline:
-                break
             if issued or repeated:
                 clicks.confirm(ctx,frame=data[1])
             return current
+        # 只有仍在原行并且打算补点才需要两次独立的同页证明。
+        if obscured or (misses or now>=original_until) and not source_only:
+            if not obscured:
+                clicks.failed(ctx,"read" if not current else "unstable",frame=data[1] if data else None)
+            previous=None
+            misses+=1
+            if not affairs.wait_read(ctx,misses,deadline=deadline,report=False):
+                break
+            continue
         if (issued and source_only and current and current.same(previous) and current.same(view)
                 and time.monotonic()>=original_until and current.selected!=wanted):
             # 仅预览高亮行。入口状态、角色、开放行、余量、旧高亮和行按钮均未改变才进入公共判断。

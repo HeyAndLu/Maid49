@@ -1,6 +1,6 @@
 """红藤局内成长与实际分差校正。只记录本局已生效的事件，不根据按键次数或估分推进。
 
-卡面依据 https://silverpalace.life/zh-hans/database/scarlet-gambit/ 。双射优先按实得分差支持的
+卡面依据 https://silverpalace.life/zh-hans/database/scarlet-gambit/ 。双射与节律优先按实得分差支持的
 当手累计估算。双射与节律均只在可区分不同解释的实际手牌上缩小本局候选范围。
 """
 from itertools import product
@@ -107,9 +107,10 @@ def increases(item, kind):
         return 0, 0, 1
     mask = item.get("modes", ALL)
     trigger = int(kind in MATCH[name])
-    # 双射连续第二、三次触发的实得分差分别对应 +16、+24。只加已确认层数和本手，
-    # 本局实际分差若已排除当手累计，仍服从本局证据。节律不沿用双射的结论。
-    if mask == NOW or (name == PAIR and mask & NOW):
+    # 双射第二、三次触发分别对应 +16、+24。节律在上轮一次连环后，
+    # 本轮成对实得 (163+15)×56，再出连环实得 (248+30)×49。
+    # 只累加已结算次数和本手触发；本局实际分差排除当手累计时沿用原候选。
+    if mask & NOW:
         stacks = earned + trigger
     else:
         stacks = trigger if mask & PULSE else earned

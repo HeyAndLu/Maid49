@@ -713,7 +713,7 @@ def _session(ctx, *, difficulty=None,resume=False,tutorial_clues=False,build_dec
                         and now[3:]==source[3:] and ctx.focus_epoch==ctx.frame_epoch and not ctx.focus_pending.is_set()
                         and vision.frame_page(image) is not None):
                     frame=image
-            # 免费翻页已核实的后继只作一次首读。失效就按原路取图；_turn_pair 和临按仍分别取新帧。
+            # 免费翻页只传一次已确认的后继页。原帧、任务或窗口变化就沿用常规读图。
             if turn_read:
                 bound=turn_read["scope"]
                 if (not waiting.retries and ctx._frame is turn_read["frame"] and ctx.game is bound[0]
@@ -764,9 +764,16 @@ def _session(ctx, *, difficulty=None,resume=False,tutorial_clues=False,build_dec
             # 牌桌与上一步的遮罩淡出时会同时留下两套文字。仅等待完整的新帧，绝不向过渡页补点。
             why=None
             observed={}
+            banner_ready=False
             try:
                 if turn_read:
                     kind,button=turn_read["kind"],turn_read["button"]
+                    # 离店的回执已排除原回合、教学和弹窗。只复用本次「回合开始」横幅，
+                    # 按下前 _vine_turn 仍在新帧核对同一控件与回合，失效走原重定位。
+                    banner_ready=(kind=="回合开始" and previous=="下一回合" and button is not None
+                                  and not pending_action and not pending_hand and not tutorial_clues
+                                  and frame is ctx._frame and reading.same_scope(ctx,observation)
+                                  and not vine_ui.guide_topic(page))
                     turn_read=None
                 else:
                     kind,button=_lobby(page,difficulty,switched=switched,frame=frame,
@@ -813,7 +820,7 @@ def _session(ctx, *, difficulty=None,resume=False,tutorial_clues=False,build_dec
                        and not pending_action and not pending_hand and not tutorial_clues
                        and not ctx.focus_pending.is_set() and ctx.frame_epoch==ctx.focus_epoch
                        and reading.same_scope(ctx,observation) and not vine_ui.guide_topic(page))
-            if kind in TURN_PAGES and kind!=previous and not same_shop:
+            if kind in TURN_PAGES and kind!=previous and not (same_shop or banner_ready):
                 pair=_turn_pair(ctx,waiting,kind,button,difficulty,switched,state["chapter"],
                                 source_page=page,departed_round=departed_round)
                 if pair is None:
@@ -1387,7 +1394,7 @@ def _session(ctx, *, difficulty=None,resume=False,tutorial_clues=False,build_dec
                         opened.passed_banner(ctx,marker,before)
                     # 点击正常返回才写已发。后续同页只观察，切窗也不能从这里补点。
                     waiting.resumed(ctx,kind)
-                    ctx.log(kind)
+                    ctx.log(kind+(" · 沿用离店回执" if banner_ready and verify is frame else ""))
                 elif kind in ("进入难度页","关卡说明"):
                     _free_page(ctx,kind,again,difficulty,state["chapter"])
                 else:

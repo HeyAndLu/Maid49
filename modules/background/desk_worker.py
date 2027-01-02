@@ -1,6 +1,7 @@
 """分身内独立的阿芙。任务、排程、运行状态、看护和释放确认均留在同一子会话。"""
 from collections import deque
 from dataclasses import asdict
+import re
 import threading
 import time
 import tkinter as tk
@@ -248,12 +249,14 @@ class Worker:
             except Exception as exc:
                 self._broken(exc)
 
-    @staticmethod
-    def _redact(text,bad):
+    def _redact(self,text,bad):
         """沿用主界面日志的隐私筛选。路径、账号标记和异常栈不得留在可接回的摘要中。"""
         value=str(text)
         if any(word in value for word in ("自动·",":\\","\\\\",":/","//","Traceback (")):
             return "未完成，涉及账号或路径的详情已隐藏。" if bad else ""
+        if self.request and self.request["kind"]=="job" and self.data["key"]=="rotation":
+            # 登录资料从不参与通信，意外带入诊断的本机选择号和本连接标记也不保留。
+            value=re.sub(r"[0-9a-f]{32,}","〔已隐藏〕",value)
         return value
 
     def line(self,text,bad=False,*,stamp=None):
@@ -428,6 +431,9 @@ class Worker:
                     self.send("item",[self.started,self.item])
                 return
             if kind=="activity_result":
+                if self.request and self.request["kind"]=="job" and self.data["key"]=="rotation":
+                    # 每号足迹已由该号的 dashboard 更新，不能用最后一个号代表整批完成。
+                    return
                 # 主页离线时也保留这一单的实际回读。定时单的启动时刻为零，用本地序号区分。
                 self.final_activity=None
                 try:
@@ -442,7 +448,11 @@ class Worker:
                 return
             if kind not in ("phase","progress") and (not self.connected() or self.bus.detach_order is not None):
                 return
-            if kind in ("dashboard","activity"):
+            if kind=="rotation_row":
+                # 只同步本次连接的临时代号和展示状态，不转发角色、登录或计划资料。
+                key,state=value
+                self.send(kind,[order.slot_tag(key,self.bus.salt),state])
+            elif kind in ("dashboard","activity"):
                 # 原属帐号标记、原游戏日、五档和漫游进度同包发送。无账号的预览不能挂到上一个号。
                 key,meter,progress=value if kind=="dashboard" else (None,value,None)
                 order.require(self.display_day is not None)
@@ -538,7 +548,7 @@ class Worker:
         # 冻结启动时校验的日期。定时唤醒可能是次日任务，不能沿用昨晚等待记录的日期。
         self.final_activity=None
         self.display_day=self.request["day"] if self.request is not None else ec.day(int(time.time())).isoformat()
-        if task=="hotel" and self.request is not None:
+        if task in ("hotel","rotation") and self.request is not None:
             # app.start 已接过原设置。本端通信只需展示键和编号，后续核图或重连不再持有可执行参数。
             self.request["detail"]=None
             self.data={"key":task}
@@ -567,6 +577,15 @@ class Worker:
 
     def task_finished(self,ok,text,warning):
         """只有实际任务线程结束、输入看护交接完毕，才可以通知主界面解除忙碌。"""
+        if ok and not warning and self.ui.active=="rotation":
+            # 切号可能已正常退出首个实例。借用最后一次正式预检的原窗身份作空闲提示，
+            # 不让旧窗口触发“原游戏已退出”，也不给下一单继承核图或输入许可。
+            identity=getattr(self.ui.stop,"_maid49_window_identity",None)
+            original=self.panel.verified or self.panel.window_hint
+            if identity and original and identity[:2]!=original[:2]:
+                self.panel.verified=self.panel.minimized_hint=None
+                self.panel.window_hint=(*identity[:2],desktop.SIZE)
+                self.panel.picture_ready=self.panel.motion_ready=False
         self.finish(ok,text,warning)
 
     def _settings(self,switches):
@@ -739,10 +758,16 @@ class Worker:
             # 工具开关及正式任务有独立交接流程。其余请求在发接单回执前核实子端仍然空闲。
             if op not in ("job","tools"):
                 order.require(self.panel.free(),"分身已有任务、工具或计划，未接下本次请求")
-            if op=="job" and body["key"]=="hotel":
-                # 在接单前拒绝插队，不能取消原来的计划或让它随后带起旅馆。
+            if op=="job" and body["key"]=="daily_plan" and app.waiting:
+                # 主端不接收等待账号明文。只在拥有原等待的子端校验新计划，冲突时不占用执行权。
+                settings=body["settings"]
+                order.require(not settings.switch_id and
+                              (settings.plan_owner or settings.required_profile) in (None,app.waiting.outcome.account),
+                              "当前计划与分身等待中的账号不同，未替换原等待")
+            if op=="job" and body["key"] in ("hotel","rotation"):
+                # 在接单前拒绝插队，不能取消原计划或让它随后带起新的独立任务。
                 order.require(not (app.waiting or self.scheduled or app.pending),
-                              "旅馆须在分身没有等待计划和队列时单独确认")
+                              "请先结束分身上的等待计划和队列，再单独确认本次任务。")
             # 等待插队沿用原计划的绑定，活动工具沿用原窗。两者都不使用本次另选的安装目录。
             tool_change=op=="tools" and (app.tools.live is not None or not (body["story"] or body["battle"]))
             handoff=op=="job" and (app.waiting is not None or app.tools.live is not None)
@@ -965,10 +990,12 @@ class Worker:
                     safety.before_restore(*scene)
                 else:
                     scene=self.remote_scene=self.panel.bind_scene(scene)
+        if body["key"] in ("hotel","rotation"):
+            # 核实或启动游戏期间可能已有本端等待，不能交接已撤回或已交出的独立任务。
+            order.require(not (app.waiting or self.scheduled or app.pending),"分身已有计划，独立任务未启动。")
+            order.require(self.request.get("detail") is not None,"本次请求已交接，不能再次提交。")
         if body["key"]=="hotel":
-            # 启动或原窗交接后再次检查独立运行条件，不替旅馆切换独立工具或同步地产状态。
-            order.require(not (app.waiting or self.scheduled or app.pending),"分身已有计划，旅馆未启动")
-            order.require(self.request.get("detail") is not None,"本次旅馆请求已交接，不能再次提交")
+            # 旅馆不切换独立工具或同步地产状态。
             order.check_hotel_handoff(self.request["detail"],body["settings"])
         else:
             self.tool_snapshot=(app.tools.live,order.switches(app),body["tools"])

@@ -290,7 +290,7 @@ def run(ctx,plan,settings,tasks,*,trial_rows=None):
                 result=free_battle(ctx,key,settings)
         ctx.check()
         receipts.require_settled(ctx)
-        ctx.log(name+"  ·  "+result)
+        ctx.log(result if result.startswith(name+" · ") else name+"  ·  "+result)
         # 与结果清单使用同一口径。普通“没有可领取”是正常核对，不能误报为入口故障。
         if result.startswith("跳过"):
             run_history.mark_skipped(ctx)

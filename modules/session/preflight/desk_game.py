@@ -407,7 +407,7 @@ def _current(stop,path,game_id,approved,metadata,log,*,observed=None):
     raise RuntimeError("原游戏窗口仍在移动，未交接旧位置")
 
 
-def reopen_binding(binding,stop):
+def reopen_binding(binding,stop,*,handoff_focus=False):
     """把长期计划的原安装证据重新核准为本次分身冷启动。不修改保存的路径、版本、原计划或额度。"""
     lease=session_guard.desk
     if lease is None or desk_lease.is_console() or not isinstance(binding,official.Binding):
@@ -429,7 +429,7 @@ def reopen_binding(binding,stop):
     if session_guard.desk is not lease or stamp.value<=binding.after:
         raise RuntimeError("分身或本轮开始时刻无法核实，未启动")
     return official.ColdBinding(binding.boot,binding.panel,binding.files,binding.client,binding.approved,
-                                meta,stamp.value,bridge,bridge_meta)
+                                meta,stamp.value,bridge,bridge_meta,handoff_focus=handoff_focus is True)
 
 
 def open_game(stop,log,chosen=None,game_dir=None,*,panel_only=False,verify_pid=None,handoff_focus=False):

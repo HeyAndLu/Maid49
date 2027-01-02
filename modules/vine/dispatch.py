@@ -166,6 +166,11 @@ def _finish_free(ctx, result):
         incidents.signal(ctx,"timeout",frame=check.frame,expected="结算")
         raise RuntimeError("未能重新核实本局免费退出页，保留当前画面")
     ctx.log("竞秘单局 · "+summary.split(" · 已停在")[0])
+    # 统计文字比继续提示先显现。保留刚取得的胜负和分数，不能拿同一张
+    # 还没有按钮的图再次找按钮。后续仍由结算流程定位，不预点也不代领。
+    if layout=="统计" and not page.has("点击空白处继续"):
+        ctx.log("红藤结算 · 统计已读到，等继续提示出现")
+        frame=None
     destination=vine_series.conclude(ctx,won=summary.startswith("竞秘成功"),initial=frame)
     if destination not in ("room","lobby"):
         raise RuntimeError("未证实本局已回到竞秘大厅或列表")

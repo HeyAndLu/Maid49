@@ -96,14 +96,16 @@ class Destination:
         return self.button is not None
 
 
-CARD_BOX=(658,815,1542,864)
+# 1080p 行装横滑区的整条按钮栏。右边只露半张卡时，「前往」仍可完整可见。
+# 取景、找卡、临按和轮查共用这条区域。落点始终取同列实测文字，不用列序推算。
+CARD_BOX=(539,790,1677,889)
+TITLE_BOX=(540,301,1676,347)
 
 
 def list_page(frame):
     """按行合并横滑列表，标题与按钮区域均保留整字。"""
-    # 为候选区端点的标题、分类和前往保留半字以上的取景。实际命中仍由 cards 按原列裁决。
     return locating.regions(frame,(12,0,301,149),(207,258,519,842),
-                            (460,274,1756,374),(539,790,1677,889))
+                            (460,274,1756,374),CARD_BOX)
 
 
 def cards(page):
@@ -112,8 +114,8 @@ def cards(page):
     if (not page or not field.target(page,"gear_list") or page.blocking_notice()
             or page.has("取消","确认","领取","补充","购买","进入历练","挑战失败","兑换","放弃")):
         return ()
-    words=[(t,closest(t.text)) for t in page.labels if position.inside(t.x,t.y,(540,301,1676,347))
-           and t.confidence>=.55 and closest(t.text) and locating.measured(t)]
+    words=[(t,name) for t in page.labels if position.inside(t.x,t.y,TITLE_BOX)
+           and t.confidence>=.55 and locating.measured(t) and (name:=closest(t.text))]
     buttons=[t for t in page.labels if t.text=="前往" and position.inside(t.x,t.y,CARD_BOX)
              and locating.measured(t)]
     result=[]
@@ -156,13 +158,14 @@ def verify_card(frame,card):
 
 
 def read_cards(ctx,*,wanted=None,visited=()):
-    """等待滑动停稳后读取上下横条和左栏。局部缺行时换一次取景，弹窗和错页不输入。"""
+    """同名同列就返回。只露出关名或翻页未移动时，用相邻新帧决定是否继续横滑。"""
     on_page=False
     expanded=False
+    reported=False
     def probe(frame):
-        nonlocal on_page,expanded
-        # 列表已到、局部标题与按钮仍未配齐时，只给下一张新图一次整页取景。
-        if on_page and not expanded:
+        nonlocal on_page,expanded,reported
+        # 只在确有缺项时换一次取景，正常翻页和边缘裁切只读局部。
+        if reported and not expanded:
             expanded=True
             page=vision.recognized(frame).safe()
         else:
@@ -171,38 +174,23 @@ def read_cards(ctx,*,wanted=None,visited=()):
             incidents.signal(vars(ctx).get("_source",ctx),"wrong_view",frame=frame)
             raise RuntimeError("行装列表出现其他提示，未翻页或前往")
         row=cards(page)
-        if not on_page and page.has("行装整顿") and page.has("历练"):
-            on_page=True
-            if not row:
-                reading.evidence(ctx,frame,"关卡列表",CARD_BOX,title_found=True,unique_count=0,
-                                 missing="行装列表已确认，卡名与同列前往尚未唯一配对")
-        if not row:
+        on_page=on_page or bool(row) or (page.has("行装整顿") and page.has("历练"))
+        ids=tuple(NAMES.index(card.name) for card in row)
+        # 目标在两张已识别的卡之间时，先补读缺失的一列，不往任意一边翻走。
+        if not row or (wanted is not None and ids[0]<wanted<ids[-1] and wanted not in ids):
+            if on_page and not reported:
+                reported=True
+                label=NAMES[wanted] if wanted is not None else "行装列表"
+                reading.evidence(ctx,frame,"关卡列表",CARD_BOX,title_found=True,unique_count=len(row),
+                                 missing=label+"的卡名与同列前往尚未配对")
             return None
-        clipped=False
-        if wanted is not None:
-            ids=tuple(NAMES.index(card.name) for card in row)
-            if wanted not in ids:
-                if ids in visited or min(ids)<wanted<max(ids):
-                    return None
-                titles=[t for t in page.labels if closest(t.text)==NAMES[wanted]
-                        and position.inside(t.x,t.y,(540,301,1676,347))]
-                if titles:
-                    # 横滑边缘可能只出现标题。仅当实际列序与相邻列相符且整列按钮中心已在
-                    # 可见候选区以外时才再翻一段。投影只判方向，绝不产生前往落点。
-                    edge=titles[0]
-                    right=wanted>max(ids)
-                    peer=row[-1] if right else row[0]
-                    cx=edge.x+59
-                    l,_,r,_=position.expand(CARD_BOX)
-                    if (len(titles)!=1 or not locating.measured(edge) or edge.text!=NAMES[wanted]
-                            or not locating.ordinary(edge) or (cx<=r if right else cx>=l)
-                            or not position.near(cx,edge.y+514,peer.x+283*(wanted-NAMES.index(peer.name)),peer.y)
-                            or any(t.text=="前往" and abs(t.x-cx)*2<283 for t in page.labels)):
-                        return None
-                    # 确认裁边需要相邻两帧，不为这个正常等待切换为整页识别。
-                    clipped=True
-                    expanded=True
-        return row,frame,page,clipped
+        check_edge=False
+        if wanted is not None and wanted not in ids:
+            # 有标题但按钮被裁切时，只按已核实卡片的顺序判断滚动方向。
+            # 不用预测的按钮中心否决实测文字，也不按缺字的卡片。
+            check_edge=ids in visited or any(position.inside(t.x,t.y,TITLE_BOX)
+                                              and closest(t.text)==NAMES[wanted] for t in page.labels)
+        return row,frame,page,check_edge
 
     found=reading.confirmed(ctx,probe,ready=lambda item:not item[3],
                             same=lambda a,b:tuple(t.name for t in a[0])==tuple(t.name for t in b[0]))
@@ -211,30 +199,35 @@ def read_cards(ctx,*,wanted=None,visited=()):
         ctx._gear_read=(frame,page)
         return row,frame
     if on_page:
-        raise RuntimeError("仍在行装列表，指定列或前往未稳定，未重复翻动或返回主菜单")
+        raise menu_recovery.Unreadable("行装列表未找到匹配的前往，重新定位原关卡")
     incidents.signal(vars(ctx).get("_source",ctx),"wrong_view")
     raise menu_recovery.Unreadable("未能读到行装列表的卡名和前往")
 
 
 def locate(ctx,target):
-    """从任意横向位置找到目标副本，返回卡片和原帧。移动方向由已确认的首末卡决定。"""
+    """从当前横向位置查找目标。翻动未生效只补一次，仍无进展交公共导航恢复。"""
     name=resolve(target)
     wanted=NAMES.index(name)
-    visited=set()
+    visited={}
     for turn in range(6):
         row,frame=read_cards(ctx,wanted=wanted,visited=visited)
         for card in row:
             if card.name==name:
                 return card,frame
         ids=tuple(NAMES.index(card.name) for card in row)
-        if len(visited)>=5:
+        # 此时目标在已配对的卡列之外。重见同一行已在 read_cards 取新帧确认。
+        repeats=visited.get(ids,0)
+        if turn==5 or repeats>=2:
             break
-        visited.add(ids)
-        direction=-1 if wanted<min(ids) else 1
-        ctx.log(f"行装整顿  ·  已见{row[0].name}至{row[-1].name}，向{'右' if direction>0 else '左'}翻页")
+        visited[ids]=repeats+1
+        direction=-1 if wanted<ids[0] else 1
+        action="补翻" if repeats else "翻页"
+        if repeats:
+            incidents.signal(vars(ctx).get("_source",ctx),"same_page",frame=frame)
+        ctx.log(f"行装整顿  ·  已见{row[0].name}至{row[-1].name}，向{'右' if direction>0 else '左'}{action}")
         ctx.slide_gear(direction)
-    incidents.signal(vars(ctx).get("_source",ctx),"wrong_view")
-    raise menu_recovery.Unreadable("行装列表翻页达到上限，未找到"+name)
+    incidents.signal(vars(ctx).get("_source",ctx),"wrong_view",frame=frame)
+    raise menu_recovery.Unreadable("行装列表翻动后仍未定位"+name)
 
 
 def _passive_word(page,frame,word,x):
@@ -307,7 +300,7 @@ def open_map(ctx,target):
             ctx._gear_card=None
     else:
         incidents.signal(vars(ctx).get("_source",ctx),"wrong_view")
-        raise RuntimeError("行装列表仍在移动，未重复点击")
+        raise menu_recovery.Unreadable("行装列表仍在移动，未重复点击")
     ctx.log("行装整顿  ·  "+name+"  ·  "+"/".join(DROPS[name]))
     # 轮查代理点完即撤权。只有在新图核实原列表未变后才申请同一张卡的普通补点。
     with click_result.outcome(ctx) as outcome:
@@ -321,7 +314,8 @@ def wait_map(ctx,target,*,original=None):
     from modules.session.navigation import panels
     source=vars(ctx).get("_source",ctx)
     until=time.monotonic()+28
-    retry_at=time.monotonic()+1.2
+    # 飞驰的灯影实机先展开地图，再滑入右栏。结果一旦完整就返回，不固定等满两秒。
+    retry_at=time.monotonic()+2.0
 
     def probe(frame,*,observed=None):
         page=observed if observed is not None else map_page(frame)
@@ -352,18 +346,20 @@ def wait_map(ctx,target,*,original=None):
     while True:
         ctx.check()
         frame=retrying.observe(ctx)
+        sampled_at=time.monotonic()
         try:
             detail=map_page(frame) if frame is not None else None
             found=probe(frame,observed=detail) if frame is not None else None
             if found:
                 break
+            # 按取图时刻识别切页动画，不能把识字耗时算成旧页面一直没动。
+            if original is not None and sampled_at<retry_at:
+                ctx.wait(.09)
+                continue
             same=frame is not None and original is not None and vision.clear_frame(frame) and unchanged(frame,observed=detail)
         except vision.TimedOverlay as error:
             clicks.failed(source,"read",frame=frame,error=error)
             same=False
-        if same and time.monotonic()<retry_at:
-            ctx.wait(.09)
-            continue
         if same:
             survey=source is not ctx and ctx.phase=="gear_detail"
             if survey:
@@ -571,7 +567,7 @@ def gate_scene(frame):
 
 
 def _clock_in_front(frame):
-    """只决定落点需不需要再观察和缩短首步。实体轮廓不代替关名、朝向或 F 交互。"""
+    """决定首步长短和走近期间是否原地等提示。实体轮廓不代替关名或 F 交互。"""
     l,t,r,b=position.expand((548,36,1102,718))
     blue,green,red=cv2.split(frame[t:b,l:r].astype(np.int16))
     light=np.uint8((blue>180)&(green>170)&(red>148)&(blue-red>6))
@@ -633,7 +629,8 @@ def walk_gate(ctx,name,page,frame):
                 return current,image
             return None
 
-        found=reading.confirmed(ctx,next_gate)
+        # 松键后沙漏主体可见，标题和 F 交互会迟一拍。只在这个过渡里等新图，绝不凭主体补走。
+        found=reading.confirmed(ctx,next_gate,waiting=_clock_in_front)
         if not found:
             raise menu_recovery.Unreadable("松键后未重新核实同一行装沙漏，未补步")
         page,frame=found
@@ -651,7 +648,7 @@ def walk_gate(ctx,name,page,frame):
     return found
 
 
-def approach(ctx,name,icon,*,arrival=None):
+def approach(ctx,name,icon,*,arrival=None,landed=None):
     """移动前复核本次传送的同一目标。只往前短走，看到 F 即提前松开，未识别按钮不补按。"""
     from modules.dungeon import materials
     from modules.dungeon.repeat import dungeon_recovery
@@ -661,6 +658,8 @@ def approach(ctx,name,icon,*,arrival=None):
     ctx.phase="gear_gate"
     # 长传送保留原载入期限。出现探索页就切入同一落点的有限复核。
     frame=dungeon_recovery.landing_frame(ctx,name)
+    if frame is None and landed is ctx._frame and ctx.frame_epoch==ctx.focus_epoch:
+        frame=landed
     while frame is None and time.monotonic()<until-11:
         ctx.check()
         image=retrying.observe(ctx)
@@ -677,9 +676,7 @@ def approach(ctx,name,icon,*,arrival=None):
         pos=landing(frame,icon,name)
         return (pos[0],pos[1]+34) if pos else None
     # 无文字的传送帧远快于整页识别。只按 95 毫秒的最小轮询间隔计算保险上界。
-    delayed=False
     def probe(image):
-        nonlocal delayed
         if not vision.exploration(image) or panels.check_earlier_reward(ctx,image,observe_only=True):
             return None
         if image is not ctx._frame:
@@ -693,10 +690,8 @@ def approach(ctx,name,icon,*,arrival=None):
             raise RuntimeError("行装落点有其他交互或目标，未靠近")
         action=prompt(page) if location and page.world() else None
         if location and page.world() and (action or materials._empty_interaction(page,image)):
-            if not action and not _clock_in_front(image) and not delayed:
-                delayed=True
-                ctx.log("已见行装关名，沙漏主体尚未确认，等新画面再决定首步")
-                return None
+            # 已有同名落点和探索栏。沙漏尚未绘全只影响 walk_gate 的首步长短，
+            # 不在这里再查一次实体，也不把正常淡入上报为识别失败。
             return location,image,page
         if raised<raise_limit and clipped(page,image) and not opening_text(image):
             return None,image,page
@@ -705,16 +700,16 @@ def approach(ctx,name,icon,*,arrival=None):
     # 同一关两次传送各抬一段只移出约 16 像素，首次只能见到金字。每次重新核对遮挡和当前页。
     raise_limit=4
     for raised in range(raise_limit+1):
-        found=reading.confirmed(ctx,probe,initial=frame,deadline=until,ready=lambda x:x[0] is not None,
-                                same=lambda a,b:a[0] is None and b[0] is None,pause=.095)
+        # 同名标题可直接交接。上沿的分类或裁边钟楼已被 clipped 确认时，只抬头，
+        # 不等第二张相同的裁边图；走近前仍需抬头后的新图读到本次关名。
+        found=reading.confirmed(ctx,probe,initial=frame,deadline=until,pause=.095)
         if not found:
             incidents.signal(ctx,"wrong_view")
             raise menu_recovery.Unreadable("仍未核实"+name+"的行装沙漏，未靠近")
         match,fresh,page=found
         if match:
             break
-        incidents.signal(ctx,"read",frame=fresh)
-        ctx.log(f"行装关名仍在画面上沿外，抬头第 {raised+1}/{raise_limit} 段后重新核实")
+        ctx.log(f"行装关名位于画面上沿，抬头第 {raised+1}/{raise_limit} 段后再看关名")
         ctx.raise_view()
         ctx.wait(.23)
         frame=None
@@ -1133,8 +1128,8 @@ def _navigate(ctx,target,*,tier=0,preview=False,quota=None,map_only=False):
         page=observed[1] if observed and observed[0] is frame else page
         with reading.travel_result(ctx):
             with click_result.outcome(ctx,"wrong_view") as outcome:
-                panels.transfer(ctx,name,page,frame)
-                page,frame=approach(ctx,name,icon,arrival=outcome)
+                landed=panels.transfer(ctx,name,page,frame)
+                page,frame=approach(ctx,name,icon,arrival=outcome,landed=landed)
             page,frame=open_gate(ctx,name,page,frame)
     # 只看档位和正式进入都在选阶页完成，不能借沙漏上的交互提示授权点选难度。
     ctx.phase="gear_enter"

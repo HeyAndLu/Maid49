@@ -26,7 +26,7 @@ SLOT_AREA=(1817,194,1861,222)
 REPORT_TITLE=(874,211,1043,269)
 DISPATCH=vision.Label("一键协助",1218,989)
 # 同一份报告上的左侧黑色关闭按钮中心。实机仅在已确认本次领取后允许使用，不能借此确认其它弹窗。
-CLOSE=vision.Label("关闭",706,989)
+CLOSE_AREA=(661,968,751,1011)
 TOPICS=("estate_assist","estate_dispatch")
 
 
@@ -434,139 +434,42 @@ def _right_view(ctx,view):
 
 @dataclass(frozen=True)
 class Report:
-    """仅保存本次报告中已辨认的奖励行，用于比对相邻帧。"""
-    rows:tuple
+    """报告标题和关闭位置证明页面已到，右侧仅用于可选的免费派遣。"""
     free:bool
-    close_point:tuple|None=None
+    close_point:tuple
     send_point:tuple|None=None
 
     def signature(self):
-        """金额允许因报告不同而变化，同一张报告的行和金额须保持稳定。"""
-        return self.rows
+        return self.free
 
 
 def _close_hint(page):
     """只有一枚处在报告底栏的关闭残字时，只等过渡结束，不能凭它确认报告或点击。"""
     controls=[t for t in page.labels if "关闭" in t.text]
     return (len(controls)==1 and controls[0].text=="关闭" and controls[0].bounds
-            and position.inside(controls[0].x,controls[0].y,(661,968,751,1011))
+            and position.inside(controls[0].x,controls[0].y,CLOSE_AREA)
             and not page.has("确认","取消","是否","确定","同意","费用","选择","支付","花费","充值",
                              "消耗","购买","兑换","登录","验证","提示","错误","警告","重试","继续"))
 
 
-def received(page,frame):
-    """只核已经发出的协助领取。返回本次报告和独立的免费派遣判断，派遣资格不能替代领取回执。"""
-    # 完整“关闭”位于公共弹窗区内。先验证当前报告，只有通过下方奖励行、按钮底色
-    # 和位置核实后，才能从风险副本中剔除这一枚按钮。正文和其他同名控件均保留。
+def received(page,frame,*,check_dispatch=True):
+    """识别实际协助报告，建筑名、数量、奖励金额均不参与操作。"""
     page.check_update()
-    # 报告与主页交叠时只等下一帧，绝不从剔除说明后的背景签发关闭、派遣或到账。
-    # 仍先查原页外的收费、账号与其它弹层。没有原页说明时沿用完整报告逐行检查。
-    rest=_without_notes(page,frame)
-    if rest is not page and (rest.has("协助报告","一键协助") or _close_hint(rest)):
-        rest.safe()
-        if not rest.has("是否","确定","确认","取消","支付","收费","交易","消耗","费用","选择","指派"):
-            return None
     heading=locate.caption(page,("协助报告",),REPORT_TITLE,frame=frame)
-    if frame is None or not heading:
+    if not heading:
         if _close_hint(page):
             page.safe()
-            return None
-        safe(page,frame)
-        return None
-    page.safe()
-    close=locate.one(page,frame,("关闭",),(661,968,751,1011))
-    if not close or not heading.bounds or not close.bounds or close.y<=heading.y:
-        return None
-    if any("关闭" in t.text and not close.same_detection(t) for t in page.labels):
-        return None
-    labels=[t for t in page.labels if t.text=="一键协助" and position.inside(t.x,t.y,(1160,968,1275,1011))]
-    if len(labels)>1:
-        return None
-    option=labels[0] if labels else None
-    send=locate.one(page,frame,("一键协助",),(1160,968,1275,1011))
-    # 报告按实测行排序。金额左侧可能另有数量，两个数字须同一行且各自落在所属列中。
-    numbers=[]
-    places=[]
-    for mark in page.labels:
-        if mark in (close,option,heading) or close.same_detection(mark) or heading.same_detection(mark):
-            continue
-        if position.inside(mark.x,mark.y,(1850,12,1919,38)) and re.fullmatch(r"(?:[0-9]{1,3}[fr]ps|[fr]ps)",mark.text,re.I):
-            continue
-        if (position.inside(mark.x,mark.y,(555,295,741,809))
-                and re.fullmatch(r"M?[\u4e00-\u9fff]{2,12}",mark.text)
-                and not any(w in mark.text for w in ("获得","协助","领取","付款","派出","需要","奖励","购买","兑换"))):
-            places.append(mark)
-        elif (position.inside(mark.x,mark.y,(504,378,709,912))
-              and re.fullmatch(r"[1-9][0-9]{0,7}",mark.text)):
-            numbers.append(mark)
         else:
-            return None
-    groups=[]
-    for mark in sorted(numbers,key=lambda t:t.y):
-        # 原实测数量和金额在同一行。字号不同造成字心差时只允许实测框上下交叠，不能拼邻行。
-        first=groups[-1][0] if groups else None
-        if first and (abs(mark.y-first.y)<=24 or first.bounds and mark.bounds
-                      and max(first.bounds[1],mark.bounds[1])<min(first.bounds[3],mark.bounds[3])):
-            groups[-1].append(mark)
-        else:
-            groups.append([mark])
-    if not 1<=len(groups)<=4 or len(places)>len(groups):
+            safe(page,frame)
         return None
-    rows=[]
-    for i,group in enumerate(groups):
-        if len(group)>2:
-            return None
-        group.sort(key=lambda t:t.x)
-        mark=group[-1]
-        cy=402+162*i
-        if (not mark.bounds or not 0<mark.bounds[0]<mark.bounds[2]<1920
-                or not 0<mark.bounds[1]<mark.bounds[3]<1080
-                or not position.inside(mark.x,mark.y,(619,cy-24,709,cy+24))):
-            return None
-        count=None
-        if len(group)==2:
-            left=group[0]
-            if (not position.inside(left.x,left.y,(504,cy-24,590,cy+24)) or left.confidence<.70
-                    or len(left.text)>2 or not left.bounds or not mark.bounds or left.bounds[2]>=mark.bounds[0]):
-                return None
-            count=left.text
-        if mark.confidence<.65:
-            # 归属来自本行实测金额边界。相邻数量也在 150 范围内，不能借旁列的读数补足本栏。
-            l,t,r,b=mark.bounds
-            limit=group[0].bounds[2] if len(group)==2 else 0
-            boxes=tuple(dict.fromkeys((max(limit,l-pad),max(0,t-pad),min(1920,r+pad),min(1080,b+pad))
-                                      for pad in (4,8,12)))
-            words=[w for w,q in vision.words_at(frame,*boxes) if w and .70<=q<=1]
-            if len(words)<2 or any(w!=mark.text for w in words):
-                return None
-        rows.append((count,mark.text))
-    seen=set()
-    for place in places:
-        # 地点是金额上方的建筑行。图标与金额共用横向位移，不能从别行挪用建筑图案。
-        matches=[i for i,g in enumerate(groups) if 0<g[-1].y-place.y<162]
-        if len(matches)!=1 or matches[0] in seen:
-            return None
-        i=matches[0]
-        seen.add(i)
-        # 左侧图案按本行实测金额横坐标和地点行的纵坐标取样，金额自身按栏定位而非固定宽度。
-        # 原建筑图案横向为 514…555，同一行金额参考中心为 664。
-        glyph=locate.around(frame,groups[i][-1].x,place.y,(514-664,-19,555-664,18))
-        if glyph is None or not 220<=(glyph.min(2)>155).sum()<=640:
-            return None
-        # 两份奖励数值可能相同。可见的建筑名也属于原报告行，不可借同价的另一行。
-        rows[i]=(*rows[i],place.text)
-    left=locate.around(frame,close.x,close.y,(-125,-25,125,21))
-    if left is None or left.mean(axis=(0,1)).max()>38:
+    close=locate.one(page,frame,("关闭",),CLOSE_AREA)
+    if not close:
         return None
-    if (groups[0][-1].y<=heading.y or groups[-1][-1].y>=close.y
-            or send and (send.x<=close.x or send.y<=groups[-1][-1].y)):
-        return None
-    rest=page.without_controls(close)
-    if rest.has("关闭"):
-        return None
-    safe(rest)
+    # 只有已识别的左侧关闭属于本报告。其它弹窗仍交公共处理。
+    safe(page.without_controls(close),frame)
+    send=locate.one(page,frame,("一键协助",),(1160,968,1275,1011)) if check_dispatch else None
     free=bool(send and _free_dispatch(frame,send))
-    return Report(tuple(rows),free,(close.x,close.y),(send.x,send.y) if free else None)
+    return Report(free,(close.x,close.y),(send.x,send.y) if free else None)
 
 
 def _free_dispatch(frame,button):
@@ -597,34 +500,33 @@ def report(page,frame):
 
 
 def current_report(ctx,page,frame):
-    """在操作前和临按时核实本次报告的行及本阶段唯一按钮，返回是否仍允许当前动作。"""
+    """仅一键派遣需要原报告、席位与免费资格。"""
     origin=vars(ctx).get("_assist_origin")
     if not origin or not origin.same_run(ctx):
         return False
-    item=report(page,frame) if ctx.phase=="estate_dispatch" else received(page,frame)
-    return bool(item and ctx.phase in ("estate_dispatch","assist_close")
-                and vars(ctx).get("_assist_rows")==item.rows and _matches_input(ctx,item))
+    item=report(page,frame)
+    return bool(item and ctx.phase=="estate_dispatch" and _matches_input(ctx,item))
 
 
 def _point(info,phase):
     if isinstance(info,Income):
         return {"estate_claim":info.claim_point,"estate_assist":info.assist_point}.get(phase)
     if isinstance(info,Report):
-        return {"estate_dispatch":info.send_point,"assist_close":info.close_point}.get(phase)
+        return info.send_point if phase=="estate_dispatch" else None
     return None
 
 
 def action_point(frame,phase):
     """供公共看护在移动和按下前独立复核实际点，不从名义常量发放凭据。"""
     page=vision.recognized(frame)
-    info=received(page,frame) if phase in ("estate_dispatch","assist_close") else read(page,frame,side=phase)
+    info=received(page,frame) if phase=="estate_dispatch" else read(page,frame,side=phase)
     return _point(info,phase)
 
 
 def _identity(info,phase=None):
     """左右两组操作独立。普通收益只看金条，协助看完成标记和本次席位。"""
     if isinstance(info,Report):
-        return info.rows,info.free
+        return info.free
     if phase=="estate_claim":
         return info.ready,getattr(info.claim_label,"text",None)
     if phase=="estate_assist":
@@ -666,7 +568,6 @@ def _issue(ctx,scope,view):
     phase=ctx.phase
     identity=scope.estate_identity=_identity(view.info,phase)
     original=vars(ctx).get("_assist_origin")
-    rows=vars(ctx).get("_assist_rows")
     report_step=isinstance(view.info,Report)
     expected=(phase,identity,scope) if phase=="estate_assist" else (phase,identity)
 
@@ -679,13 +580,12 @@ def _issue(ctx,scope,view):
                     and original.issued is not None and original.issued.phase=="estate_assist"
                     and original.issued.sent_at and not original.issued.uncertain
                     and original.issued.before+1==ctx.delivered
-                    and rows is vars(ctx).get("_assist_rows") and rows==view.info.rows
-                    and (phase!="estate_dispatch" or view.info.free and _has_vacancy(original)))
+                    and phase=="estate_dispatch" and view.info.free and _has_vacancy(original))
         return phase!="estate_claim" or not income_sent(ctx)
 
     def rebuild(frame):
         page=vision.recognized(frame)
-        info=received(page,frame) if report_step else _observe(ctx,side=phase)(page,frame)
+        info=report(page,frame) if report_step else _observe(ctx,side=phase)(page,frame)
         if not info:
             return None
         if not _matches_input(ctx,info) or report_step and not original.same_run(ctx):
@@ -725,7 +625,7 @@ def _retry_original(ctx,scope,frame,info):
     if phase=="estate_dispatch":
         original=vars(ctx).get("_assist_origin")
         if (not info.free or not _has_vacancy(original) or not original.same_run(ctx)
-                or original.issued.before+1!=scope.issued.before or info.rows!=vars(ctx).get("_assist_rows")):
+                or original.issued.before+1!=scope.issued.before):
             return False
     expected=phase,scope.estate_identity
     ctx._estate_expected=expected
@@ -740,7 +640,7 @@ def _retry_original(ctx,scope,frame,info):
 
 
 def _click(ctx,view,label,reader,topic,*,before_slots=None):
-    """第三帧复核后持久登记指定动作，确认待核对记录可读才输入，返回本次凭据。"""
+    """登记本次领取或派遣，复用当前帧已经定位的按钮。"""
     ctx.phase=topic
     ledger=vars(ctx).get("ledger")
     if ledger is None:
@@ -757,7 +657,7 @@ def _click(ctx,view,label,reader,topic,*,before_slots=None):
         incidents.signal(ctx,"unstable",frame=active.frame)
         raise RuntimeError("领前协助位变化，未登记领取")
     if topic=="estate_dispatch" and (not _has_vacancy(origin) or not origin.same_run(ctx) or active.frame is not ctx._frame
-            or not active.info.free or active.info.rows!=vars(ctx).get("_assist_rows")):
+            or not active.info.free):
         incidents.signal(ctx,"receipt",frame=active.frame)
         raise RuntimeError("原协助报告、领前空位或免费资格未确认，未登记派遣")
     if not point:
@@ -795,7 +695,7 @@ def _assist_once(ctx,view):
                     _retry_original(ctx,scope,frame,info)
                     return None
                 scope.miss_sample=None
-            item=received(page,frame)
+            item=received(page,frame,check_dispatch=_has_vacancy(scope))
             if item:
                 scope.claim_changed=True
             return item
@@ -803,100 +703,15 @@ def _assist_once(ctx,view):
         clicks.confirm(ctx,frame=dialog.frame)
     scope.require(ctx,dialog.frame)
     receipts.finish(ctx,scope.ticket)
-    # 协助领取已经结清。后续只保留其来源，重新核实原窗、本号、实测报告与派遣是否免费。
+    # 协助领取已经结清。关闭直接用左侧按钮，只有实际派遣才需要右侧免费状态。
     ctx._assist_origin=scope
-    ctx._assist_rows=dialog.info.rows
     try:
-        available=_has_vacancy(scope)
-        ctx.phase="estate_dispatch" if available else "assist_close"
-        epoch=ctx.focus_epoch
-        consecutive=0
-        # stable 已对原报告的奖励行做过双帧核对。无空位时直接交给关闭前复核，
-        # 只有确实可能派遣才补验两帧免费状态。换帧、平移时仍重新取证。
-        reuse=(not available and dialog.frame is ctx._frame and ctx.frame_epoch==epoch
-               and not ctx.focus_pending.is_set() and scope.same_run(ctx))
-        current=dialog if reuse else None
-        matched=2 if reuse else 0
-        for image in (() if reuse else retrying.pairs(ctx,initial=dialog.frame)):
-            current=None
-            if (image is None or ctx.focus_epoch!=epoch or image is not ctx._frame
-                    or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
-                epoch=ctx.focus_epoch
-                matched=0
-                consecutive=0
-                continue
-            if not scope.same_run(ctx):
-                incidents.signal(ctx,"blocked",frame=image)
-                raise RuntimeError("协助报告原窗口或账号变化，未派遣或关闭")
-            try:
-                if image is dialog.frame and not image.flags.writeable:
-                    page,item=dialog.page,dialog.info
-                else:
-                    page=vision.recognized(image)
-                    item=received(page,image)
-            except vision.TimedOverlay as error:
-                incidents.signal(ctx,"read",frame=image,error=error)
-                matched=consecutive=0
-                continue
-            if not item:
-                incidents.signal(ctx,"daily",frame=image)
-                matched=0
-                consecutive=0
-                continue
-            if item.rows!=ctx._assist_rows:
-                incidents.signal(ctx,"daily",frame=image)
-                raise RuntimeError("协助报告奖励行变化，未派遣或关闭")
-            matched+=1
-            if available and not item.free:
-                incidents.signal(ctx,"daily",frame=image,checked=False)
-            current=city.View(page,image,item)
-            if not available and matched>=2:
-                break
-            consecutive=consecutive+1 if item.free else 0
-            if available and consecutive>=2:
-                return _dispatch(ctx,current),True,""
-        if (matched<2 or current is None or ctx.focus_epoch!=epoch or current.frame is not ctx._frame
-                or ctx.frame_epoch!=epoch or ctx.focus_pending.is_set()):
-            # 公共双帧重读已耗尽。读不清报告时无权关闭或再次申请同一动作。
-            incidents.signal(ctx,"daily",frame=ctx._frame)
-            raise RuntimeError("原协助报告未能连续核实，未派遣或关闭")
+        if _has_vacancy(scope) and dialog.info.free:
+            ctx.phase="estate_dispatch"
+            return _dispatch(ctx,dialog),True,""
         ctx.phase="assist_close"
         with checking(ctx):
-            checked=city.verify(ctx,current,CLOSE,received)
-            close_scope=ClaimScope(ctx,None)
-            if not scope.same_run(ctx) or _identity(checked.info)!=_identity(current.info):
-                clicks.failed(ctx,"receipt",frame=checked.frame)
-                raise RuntimeError("协助报告原状态变化，未关闭")
-            _issue(ctx,close_scope,checked)
-
-            def same_close(frame):
-                """仅允许原报告的关闭键，报告行或免费派遣状态变化即放弃。"""
-                page=vision.recognized(frame)
-                # received 同时核实标题、原奖励行、关闭键与免费状态，补点不另套较窄的旧页名框。
-                item=received(page,frame)
-                if (item and vars(ctx).get("_assist_origin") is scope and scope.same_run(ctx)
-                        and item.rows==ctx._assist_rows and _identity(item)==_identity(current.info)):
-                    return city.View(page,frame,item)
-                return None
-
-            fresh=relocate(ctx,"dismiss",same_close)
-            if fresh is not None:
-                checked=city.verify(ctx,fresh,CLOSE,received)
-                # 补点的请求已由公共层签发。再遇未发撤销也不能伪装成首次关闭。
-                if not scope.same_run(ctx) or _identity(checked.info)!=_identity(current.info):
-                    clicks.failed(ctx,"receipt",frame=checked.frame)
-                    raise RuntimeError("补点前协助报告已经变化，未操作")
-                close_scope.require_input(ctx,checked.frame)
-                ctx._estate_expected=ctx.phase,_identity(current.info)
-                try:
-                    ctx.click(*checked.info.close_point)
-                finally:
-                    ctx._estate_expected=None
-            home=city.stable(ctx,_observe(ctx,side="estate_assist"),"关闭协助报告后的地产主页",heading=("城市地产",TITLE))
-            if not scope.same_run(ctx) or not close_scope.same_run(ctx) or home.frame is not ctx._frame:
-                clicks.failed(ctx,"receipt",frame=home.frame)
-                raise RuntimeError("协助报告关闭后原窗口或账号变化，未继续")
-            clicks.confirm(ctx,frame=home.frame)
+            home=_close_report(ctx,dialog,scope)
         # 关闭回执已经核实。单个完成数和报告行数均不换算容量，不重开这笔报告。
         if home.info.assist is None or home.info.assist is False and home.info.occupied is None:
             ctx.phase="estate_assist"
@@ -905,7 +720,45 @@ def _assist_once(ctx,view):
             return home,False,None
         return home,False,"已核实协助领取并关闭报告，后续状态未确认"
     finally:
-        ctx._assist_rows=ctx._assist_origin=None
+        ctx._assist_close=ctx._assist_origin=None
+
+
+def _close_report(ctx,dialog,origin):
+    """报告已经确认到账。首击沿用当前关闭点，仅在未发或原页仍在时重新找按钮。"""
+    close_scope=ClaimScope(ctx,None)
+    ctx._assist_close=(dialog.frame,dialog.info.close_point)
+
+    def locate_close(frame):
+        page=vision.sections(frame,(REPORT_TITLE,CLOSE_AREA)).check_update()
+        if not locate.caption(page,("协助报告",),REPORT_TITLE,frame=frame):
+            return None
+        button=locate.one(page,frame,("关闭",),CLOSE_AREA)
+        if button:
+            return button.x,button.y
+
+    def rebuild(frame):
+        point=locate_close(frame)
+        if point:
+            ctx._assist_close=(frame,point)
+            return "关闭",point,origin
+
+    claim_click(ctx,close_scope,dialog.info.close_point,rebuild,frame=dialog.frame)
+    first=vars(ctx).get("_last_click")
+    point=relocate(ctx,"dismiss",locate_close)
+    if point is not None:
+        from modules.control import screen_guard
+        ctx._assist_close=(ctx._frame,point)
+        try:
+            ctx.click(*point)
+        except (screen_guard.NavChanged,retrying.FrameChanged) as error:
+            # 原点击可能已迟到生效。补点明确未发时回看主页，不再点第三次。
+            clicks.failed(ctx,"motion",error=error,can_repeat=False)
+            if not clicks.withdraw_menu(ctx,first):
+                raise
+    ctx._assist_close=None
+    home=city.stable(ctx,_observe(ctx,side="estate_assist"),"关闭协助报告后的地产主页",heading=("城市地产",TITLE))
+    clicks.confirm(ctx,frame=home.frame)
+    return home
 
 
 def _dispatch(ctx,dialog):
@@ -998,15 +851,14 @@ def _moving_text(page):
 
 def _waiting_report(ctx,page,frame,*,scope=None):
     """残存画面不作派遣成功依据。只有原报告、免费重派键、原票都还成立才允许补点。"""
-    rows=vars(ctx).get("_assist_rows")
-    if not rows or ctx.phase not in ("estate_dispatch","assist_close"):
+    if ctx.phase not in ("estate_dispatch","assist_close") or not vars(ctx).get("_assist_origin"):
         return False
     if not (page.has("协助报告","一键协助") or page.has("关闭") and _close_hint(_without_notes(page,frame))):
         return False
+    if ctx.phase=="assist_close":
+        # 关闭动画中的文字可能分批消失，等地产主页即可，不重新结算。
+        return True
     item=received(page,frame)
-    if item and item.rows!=rows:
-        incidents.signal(ctx,"receipt",frame=frame,pending=True)
-        raise RuntimeError("原协助报告的奖励行已变化，未继续操作")
     if item is None:
         if scope:
             scope.miss_sample=None

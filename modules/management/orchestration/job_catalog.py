@@ -45,6 +45,7 @@ def _catalog():
     identity="自动核号先读左下角，未读清才进待办。本轮原窗沿用已核实的账号"
     city="游戏（"+identity+"），新任务经主菜单交接"
     add("daily_plan","日常计划","游戏未开时通过官方启动器打开。"+identity+"，各独立分项经主菜单交接",surface=Surface.FLOW)
+    add("rotation","多账号轮换",city+"，逐号执行已保存的计划或更新体力",surface=Surface.FLOW)
     add("sequence","连续执行",city+"，按列出的项目逐项交接",surface=Surface.FLOW)
     add("chores","日常连领",city+"，漫游与邮件之间回主菜单",surface=Surface.FLOW)
     check("energy_read","更新体力",city+"，同步体力和漫游进度后返回")

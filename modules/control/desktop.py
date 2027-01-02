@@ -1848,7 +1848,7 @@ class Controller:
         # 只读、持键、拖动、消费和未建立看护的阶段均不能插入点击。松键后下一帧再处理。
         # 开局核号的补读只允许受控导航，不在此期间插入剧情或教学点击。
         if (not self.writable or not self._watch or self._committing or vars(self).get("_reconnecting")
-                or vars(self).get("_account_pages")
+                or vars(self).get("_account_pages") or self.phase=="account_switch"
                 or self.phase=="lesson_card" or vars(self).get("_monthly")
                 or self._watch.held.active or vars(self).get("_payment") or vars(self).get("_brewing")):
             return frame
@@ -1892,6 +1892,9 @@ class Controller:
         self._seek_marker=None
         self._seek_prompt=None
         self.last_frame=time.monotonic()
+        if self.phase=="account_switch":
+            # 登录面板没有月卡、教学或剧情动作。交还进城流程后才恢复原处理。
+            return self._frame
         if vars(self).get("_city_series") is not None:
             # 进城连点期间只取图。若已出现月卡，先撤销余下点击，后续正式预检再按原授权独立核实。
             return self._frame
@@ -1961,15 +1964,19 @@ class Controller:
         budget=outer if outer is not None else [count]
         self._read_budget=budget
         try:
-            if isinstance(error,RefreshInput):
-                incidents.signal(self,"motion",error=error,attempt=budget[0]+1)
+            # 原菜单目标未变但指针回弹也占用本动作的补读次数。不能当成等本人松键，每次从零开始。
+            pointer=vars(self).get("_menu_mark") is not None and getattr(error,"_nav_offset",None) is not None
+            if isinstance(error,RefreshInput) or pointer:
+                if not pointer:  # 实鼠偏移已经由 before_down 记录过原临按帧与差值。
+                    incidents.signal(self,"motion",error=error,attempt=budget[0]+1)
                 name=recovery.STAGE_NAMES.get(self.phase,"操作入口")
                 if not retrying.wait_retry(self,budget[0]+1,report=False):
                     if self.phase=="mail_back":
                         from modules.recovery import menu_recovery
                         raise menu_recovery.Unreadable("邮箱返回连续复核未通过，尚未按下") from error
                     raise self._navigation_missing(f"{name} · 连续复核仍未核实同一控件或定位，未按下") from error
-                self.log(f"{name} · 控件还在变化，第 {budget[0]}/{retrying.MAX_RETRIES} 次重新定位，未按下")
+                why="鼠标偏离原入口" if pointer else "控件还在变化"
+                self.log(f"{name} · {why}，第 {budget[0]}/{retrying.MAX_RETRIES} 次重新定位，未按下")
             self._retry_input(code,point,interruption=error)
             return budget[0]
         finally:
@@ -2237,8 +2244,13 @@ class Controller:
             raise RuntimeError("鼠标定位失败，未点击。请检查游戏和助手是否在同一前台桌面、权限是否一致") from exc
         return point
 
+    def fill_account_field(self,item,field,point,frame,epoch):
+        """仅供当前账号切换页在点击已确认的字段上使用，不接受自由文本或系统快捷键。"""
+        from modules.control.account_input import write_chosen_field
+        write_chosen_field(self,item,field,point,frame,epoch)
+
     def _align_click(self,point,action):
-        """统一处理分身悬停后的落点取整偏差。按原窗口的实际目标回正一次，随后照常用新图核按钮。"""
+        """每次悬停只校正一次。普通菜单用刚确认的同一入口，其他操作维持原有校正范围。"""
         watch=self._watch
         target=watch.target
         if (not action or not point or target is None or watch.held.active or action.attempted
@@ -2249,9 +2261,13 @@ class Controller:
             return
         # 搜索余量不能扩大点击区域。只移回原来核实的点，不点击偏移位置或沿用新的窗口坐标。
         game=self.game
-        actual=position.client_point(game.origin,game.size,cursor)
-        if (not position.near(*actual,*point) or target!=game.point(*point)
-                or gui.WindowFromPoint(cursor)!=game.hwnd or gui.GetForegroundWindow()!=game.hwnd):
+        marker=vars(self).get("_menu_mark")
+        # 菜单图标已实测，读图时指针可能回到旧位置。仅回到原按钮，绝不把偏移处当成按钮。
+        menu=(marker is not None and watch.confirmed and watch.confirmed[2] is marker
+              and not action.restricted and action.point==point and marker[1]==action.phase==self.phase)
+        if (not menu and not position.near(*position.client_point(game.origin,game.size,cursor),*point)
+                or target!=game.point(*point) or gui.WindowFromPoint(cursor)!=game.hwnd
+                or gui.GetForegroundWindow()!=game.hwnd):
             return
         self._check_stop()
         watch.before_move(target)
@@ -2323,9 +2339,13 @@ class Controller:
                                                or self.focus_epoch!=self.frame_epoch or self.focus_pending.is_set()):
                         self._check_stop()
                         raise screen_guard.CombatChanged("实战决定所属画面已被撤销，未发送原指令")
-                    if point is not None and code==wc.VK_LBUTTON:
+                    aligning=point is not None and code==wc.VK_LBUTTON
+                    menu_click=aligning and vars(self).get("_menu_mark") is not None
+                    if aligning and not menu_click:
                         self._align_click(point,action)
                     self._watch.confirm_frame(self,point)
+                    if menu_click:
+                        self._align_click(point,action)
                     if entry is not None:
                         # 定位和新帧检查已经完成。锁外按绝对时刻补齐余量，短睡期间仍逐段核对 F9 和前台。
                         while (left:=entry.due-time.monotonic())>0:
@@ -2499,7 +2519,8 @@ class Controller:
             "pass_chronicle","pass_book","pass_notice_close","daily_back","refill_pick","refill_abort","refill_cancel","travel_cancel")
         coffee=self.phase in ("coffee_select","coffee_start","coffee_intro","coffee_play","coffee_end",
                               "coffee_claim","coffee_report","coffee_back","coffee_shop_exit","coffee_failure","coffee_recover")
-        if not (menu or ordinary or vine or coffee) or unsent and not (ordinary or vine):
+        # 选关若尚未按下也让开指针，下一帧才不会把悬停行当作另一条已选行。
+        if not (menu or ordinary or vine or coffee) or unsent and not (ordinary or vine or self.phase=="coffee_select"):
             return False
         watch=self._watch
         original=self.game.point(x,y)

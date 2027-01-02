@@ -60,6 +60,40 @@ def observe(ctx):
         return None
 
 
+def region_settled(box,*,first=None,ready=None):
+    """只在刚切页或短暂失去战斗标识时观察局部运动，不能代替页面、目标或输入的判断。"""
+    import cv2
+    from modules.control.vision import position
+    left,top,right,bottom=position.expand(box)
+    def outline(frame):
+        return cv2.cvtColor(frame[top:bottom:4,left:right:4],cv2.COLOR_BGR2GRAY)
+
+    previous=outline(first) if first is not None else None
+    def shown(frame):
+        nonlocal previous
+        current=outline(frame)
+        before,previous=previous,current
+        if before is None or before.shape!=current.shape:
+            return False
+        # 进度栏实测描边和红点有轻微闪动。只看亮度变化超过 24 的像素占比，不要求画面完全相同。
+        return (cv2.absdiff(before,current)>24).mean()<.025 and (ready is None or bool(ready(frame)))
+    return shown
+
+
+def after_fade(ctx,*,seconds=1.65,ready=None):
+    """搭档等切页偶有全黑底加鼠标。短暂等可读内容，超时仍由原步骤判读和纠错。"""
+    end=min(ctx.end,time.monotonic()+seconds)
+    while True:
+        frame=observe(ctx)
+        # 稀疏取样只跳过接近全零的过渡，灰暗背景和正常低亮页面直接交还。
+        if time.monotonic()>=end:
+            return frame
+        if frame is not None and frame[::8,::8].any(axis=2).mean()>=.02:
+            if ready is None or ready(frame):
+                return frame
+        ctx.wait(.09)
+
+
 def _evaluate(ctx,frame,judge,value):
     """只读判定出错也走原步骤重读。调用者的观察轮次、回执与输入权限均不重置。"""
     try:

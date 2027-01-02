@@ -191,6 +191,10 @@ class Meter:
     def window(self,game):
         """只以本轮已经核实的游戏快照定位，禁用显示时任务线程不会发这个事件。"""
         self.bound=game
+        if game is None:
+            self.feed.recent.clear()
+            if not self.owner.desk.background:
+                self.owner.root.title(self.title)
         self._paint()
 
     def _loop(self):

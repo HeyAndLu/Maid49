@@ -311,8 +311,8 @@ def receive(shop,ctx,state,bill,*,resumed=False):
         seen=0
         flashing=False
         while (image is not None and not resumed and ctx.focus_epoch==epoch
-               and time.monotonic()-began<1.25):
-            income=layout.income_flash(image)
+               and time.monotonic()-began<(1.65 if flashing else 1.25)):
+            income=layout.income_flash(image,fading=flashing)
             if not income and not _moving_badge(image,bill):
                 break
             flashing=flashing or income
@@ -325,6 +325,7 @@ def receive(shop,ctx,state,bill,*,resumed=False):
             ctx.log(f"知情者出售 · 等待{reason}结束 · 局部观察 {seen} 次")
         after=None
         while image is not None:
+            captured=time.monotonic()
             page=vision.scan(image)
             same=market._store_identity(page,*order.identity)
             panel=holdings.panel_visible(page) if same else False
@@ -348,7 +349,8 @@ def receive(shop,ctx,state,bill,*,resumed=False):
                       and after.money in (order.balance,order.balance+bill.quote)
                       and after.count in (order.count,order.count-1))
             after=None
-            if resumed or not (panel or updating) or time.monotonic()-began>=1.65:
+            # 回执是摄取这一帧时的状态。判读用时不应挤占正常的淡入时间。
+            if resumed or not (panel or updating) or captured-began>=1.65:
                 break
             image=step.take(.07)
         if after is None:

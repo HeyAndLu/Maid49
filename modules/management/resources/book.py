@@ -13,8 +13,9 @@ from modules.management.energy.energy import MAX_ENERGY
 from modules.management.resources import state_paths
 from modules.daily_rewards import footprints
 
-from modules.management.resources.readings import CASE_COST, day, week, Reading, Daily
-from modules.session.account.profiles import AUTO, SINGLE, PROFILES, owner_mode, book_path, _key, verify_slot
+from modules.management.resources.readings import CASE_COST, TICK, day, week, Reading, Daily
+from modules.session.account.profiles import (AUTO, SINGLE, LEGACY_PLAN, UNASSIGNED, owner_mode,
+                                               book_path, _key, verify_slot)
 
 
 def matches_leftover(plan,saved):
@@ -63,6 +64,8 @@ class Book:
                         profile TEXT, stamp INTEGER NOT NULL, value INTEGER NOT NULL, receipt INTEGER);
                     CREATE TABLE IF NOT EXISTS drafts(profile TEXT PRIMARY KEY, payload TEXT);
                     CREATE TABLE IF NOT EXISTS remainder(profile TEXT PRIMARY KEY, stamp INTEGER, payload TEXT);
+                    CREATE TABLE IF NOT EXISTS rotation_day(profile TEXT PRIMARY KEY,day TEXT NOT NULL,
+                        signature TEXT NOT NULL,state TEXT NOT NULL,remaining TEXT);
                     CREATE TABLE IF NOT EXISTS tasks(profile TEXT PRIMARY KEY, monday TEXT, days INTEGER,
                         properties INTEGER, energy INTEGER);
                     CREATE TABLE IF NOT EXISTS daily_status(profile TEXT PRIMARY KEY, stamp INTEGER,
@@ -122,7 +125,7 @@ class Book:
                 raise ValueError("只读核号缺少原匿名映射，未创建新映射")
             # 若本机仍有旧账号或独立的消费记录，不能生成一个新的匿名号绕过原消费锁。
             for table in ("tasks","readings","drafts","remainder","daily_status","recovery_clock","case_status",
-                          "travel_clock","daily_coffee","weekly_claims","hotel_weekly","hotel_charges"):
+                          "travel_clock","daily_coffee","weekly_claims","hotel_weekly","hotel_charges","rotation_day"):
                 # travel_refresh 只从已有时钟行派生。旧版只读账本没有该辅助表。
                 if self.db.execute(f"SELECT 1 FROM {table} WHERE profile LIKE '自动·%' LIMIT 1").fetchone():
                     raise ValueError("匿名账号映射缺失，请核实本机记录")
@@ -185,6 +188,24 @@ class Book:
                             (key,reading.stamp,reading.value,int(reading.pending),reading.anchor))
             if owner_mode(key)==self.profile:
                 self.remember_display(key,reading)
+
+    def display_anchor(self,key,stamp,value):
+        """新任务只读到余额时，沿用本号已校准的显示秒数。空表或不匹配不影响本次实读。"""
+        if self.profile!=AUTO or value>=MAX_ENERGY:
+            return None
+        # 仅从上次显示的实读行取计时起点，排除未结清、回执估值、旧版本和切换账号。
+        row=self.db.execute(
+            "SELECT c.stamp,c.value,c.anchor FROM recovery_clock c "
+            "JOIN energy_display d ON d.id=1 AND d.profile=c.profile AND d.stamp=c.stamp AND d.value=c.value "
+            "JOIN readings r ON r.profile=c.profile AND r.stamp=c.stamp AND r.value=c.value "
+            "WHERE c.profile=? AND c.pending=0 AND r.pending=0 AND d.receipt=0 AND c.anchor IS NOT NULL",
+            (self._slot(key),)).fetchone()
+        if row is None or any(type(n) is not int for n in row):
+            return None
+        last,balance,anchor=row
+        if not (0<anchor<=last<=stamp<4102444800 and last-anchor<2*TICK and 0<=balance<MAX_ENERGY):
+            return None
+        return Reading(last,balance,0,0,anchor=anchor).carry(stamp,value)
 
     def remember_display(self,key,reading):
         """只保留一次最近更新。归属不明时只存时间和数值，不创建账号、余项或消费记录。"""
@@ -331,19 +352,42 @@ class Book:
             else:
                 yield rows,today,remaining
 
+    def draft_keys(self):
+        """仅取当前记录方式可见的方案键。旧手动档不参与自动角色匹配。"""
+        return tuple(key for key, in self.db.execute("SELECT profile FROM drafts ORDER BY rowid")
+                     if owner_mode(key)==self.profile or
+                     self.profile==AUTO and key in (AUTO,LEGACY_PLAN,UNASSIGNED))
+
+    def split_shared_draft(self,owners):
+        """首次升级时把原方案分给已有角色，保留旧版入口与一份独立原稿。并发打开也不会改写已有方案。"""
+        if self.profile!=AUTO or self.readonly:
+            raise ValueError("请在本机自动识别档案中导入旧计划")
+        with self.observation():
+            if self.db.execute("SELECT 1 FROM drafts WHERE profile=?",(LEGACY_PLAN,)).fetchone():
+                return
+            row=self.db.execute("SELECT payload FROM drafts WHERE profile=?",(AUTO,)).fetchone()
+            if not row:
+                return
+            # 先校验再原样拷贝，保留初版数据格式。只有整批成功才会留下升级标记。
+            Plan.parse(row[0])
+            keys=set(owners)
+            for table in ("readings","tasks","hotel_weekly"):
+                keys.update(k for k, in self.db.execute(f"SELECT profile FROM {table}"))
+            keys=sorted(key for key in keys if owner_mode(key)==AUTO)
+            self.db.executemany("INSERT OR IGNORE INTO drafts(profile,payload) VALUES(?,?)",
+                                ((key,row[0]) for key in (*keys,LEGACY_PLAN)))
+
     def save_draft(self,profile,plan):
-        """保存用户显式选择的配置。自动识别使用公共编辑草稿，不会把执行确认写进草稿。"""
+        """只覆盖一个角色的可编辑内容。原版公共计划及升级副本永久只读。"""
         self._slot(profile,draft=True)
-        if profile not in PROFILES or type(plan) is not Plan:
-            raise ValueError("没有可保存的日常草稿")
+        if profile in (AUTO,LEGACY_PLAN) or type(plan) is not Plan:
+            raise ValueError("没有可保存的个人计划")
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO drafts VALUES(?,?)",(profile,plan.dumps()))
+            self.db.execute("INSERT OR REPLACE INTO drafts(profile,payload) VALUES(?,?)",(profile,plan.dumps()))
 
     def draft(self,profile):
-        """取回一个编辑草稿；读取结果不得直接交给执行器。"""
+        """按完整角色键取回方案。查无记录时由界面显示空白计划。"""
         self._slot(profile,draft=True)
-        if profile not in PROFILES:
-            raise ValueError("未选择草稿槽位")
         row=self.db.execute("SELECT payload FROM drafts WHERE profile=?",(profile,)).fetchone()
         return Plan.parse(row[0]) if row else None
 

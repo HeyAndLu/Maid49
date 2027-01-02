@@ -1588,7 +1588,7 @@ def _admission_frames(ctx,loading,first=None):
         yield fresh,True
 
 
-def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
+def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope,entering=False):
     """探索页仅可交接本场新证据。白标要两帧，交互用原帧完整行，不向游戏发送动作。"""
     from modules.dungeon.repeat import beacon
     try:
@@ -1604,7 +1604,14 @@ def _reward_evidence(ctx,frame,page,epoch,*,deadline,attempt,scope):
         feedback.detail(ctx,"rw_cover")
         return None
     aim=beacon.locate(frame)
+    if not aim and not entering:
+        # 只把淡入轮廓用作相邻帧的起点。下面仍须新图正常定位同标，交接的也是新图。
+        aim=beacon.emerging(frame)
     if not aim:
+        # 普通本敌人消退时探索快捷键可能先于宝箱绘出。仅首张探索页允许自然过渡一帧，
+        # 不按键、不记胜利，下张仍缺白标就走原来的首报及补读。
+        if entering:
+            return ""
         # 交回主循环的同一组五轮。中途再丢白标、转场或平移，都不重领一组重读。
         incidents.signal(ctx,"read",frame=frame,expected="领取")
         if not attempt:
@@ -1920,7 +1927,24 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
             if lost is None:
                 lost=now
                 checked_missing=False
+                world_checked=False
+                check_at=now
+                changes=None
+                animating=False
+                next_motion=now+3.2
+                if times and not weekly and not rebind and frame is not None:
+                    changes=retrying.region_settled((500,270,1420,810),first=frame)
                 feedback.detail(ctx,"bt_missing")
+            # 两次普通本自动绝技的实测特写约 4.6 秒。只在中景仍显著变化时保持短间隔看战斗，
+            # 不把特写误当丢失目标后改成秒级补读。暂停、探索、胜负和明确遮挡仍按原节拍处理。
+            if (not changes or frame is None or rebind or frozen or reason=="中央遮挡"
+                    or lost_rounds is not None or now-lost>=5.2):
+                animating=False
+            elif now>=next_motion:
+                animating=not changes(frame)
+                next_motion=now+.28
+            review_due=now-lost>=3.2 and not animating
+            wait_reward=False
             if reason=="中央遮挡":
                 feedback.detail(ctx,"bt_panel")
             # 一次漏帧绝不打断整局。特效后模板失配时只重读目标，绝不重进、再战或奖励操作。
@@ -1989,7 +2013,7 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
                 # 英雄首领同帧仍有任务、姓名和清晰计时，仅静止时不扫探索键与领奖文字。
                 # 暂停和上层照查。任一标记消失或进入原结算观察期，立即沿用完整分流。
                 frozen_boss=(reason=="画面静止" and reader.boss_pair and not (weekly or outfit or material))
-                outside=(lost_rounds is not None or now-lost>=3.2 or
+                outside=(lost_rounds is not None or review_due or
                          not frozen_boss and not weekly and bool(times) and bool(vision.exploration(frame)))
                 if not outside and not frozen_boss:
                     cues=((1760,891,1826,929),(1756,934,1829,972),(1040,540,1170,589))
@@ -2030,13 +2054,16 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
                             lost_rounds=_review_frames(ctx,frame,min(limit,lost+19,ctx.end),report=False)
                     elif result and times and "胜利未核实" in result:
                         result=_reward_evidence(ctx,frame,page,epoch,deadline=min(limit,lost+19,ctx.end),
-                                                attempt=attempt,scope=receipt)
+                                                attempt=attempt,scope=receipt,
+                                                entering=not world_checked and lost_rounds is None)
+                        world_checked=True
+                        wait_reward=result==""
                         if result is None:
                             frame=ctx._frame
                             if lost_rounds is None:
                                 lost_rounds=_review_frames(ctx,frame,min(limit,lost+19,ctx.end),report=False)
                     stats["scan"]=max(stats["scan"],time.monotonic()-before_scan)
-                    check_at=time.monotonic()+1.2
+                    check_at=time.monotonic() if wait_reward else time.monotonic()+1.2
                     if result:
                         ctx.check()
                         if receipt.moved(ctx):
@@ -2049,8 +2076,8 @@ def _loop(ctx,boss,times,counts,stats,press,*,admitted=None):
                             ctx._victory_marker=None
                             raise retrying.FrameChanged("战后判断时已切换窗口，未交接")
                         break
-            # 3.2 秒是原有结算观察窗口。短动画过后，读不到目标也读不到结果才分轮补读。
-            if lost_rounds is None and now-lost>=3.2:
+            # 普通动画结束后仍看不到目标或结果，才交回同一组分轮补读。
+            if lost_rounds is None and review_due and not wait_reward:
                 incidents.signal(ctx,"read",frame=frame,expected="战斗",sent_count=len(times),
                                  elapsed_ms=int((now-lost)*1000))
                 lost_rounds=_review_frames(ctx,frame,min(limit,lost+19,ctx.end),report=False)

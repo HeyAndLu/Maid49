@@ -23,7 +23,7 @@ TASKS = frozenset(("story_skip","combat_tool","standby_close","standby_open","pr
 # 运行到哪一步由执行器提供固定代号。异常日志和界面共用这份表，不把上一层入口当成实际停机位置。
 # update_restart 仅供解读旧记录。新版遇到此类提示直接停下，不能申请此阶段的输入。
 # 长期运行的开关游戏单独记为步骤。此表只翻译日志，不注册独立任务或键鼠权限。
-DETAILS={"assist_close":"关闭协助报告","standby_close":"结束本轮游戏","standby_open":"重新打开游戏",
+DETAILS={"account_switch":"切换游戏登录记录","assist_close":"关闭协助报告","standby_close":"结束本轮游戏","standby_open":"重新打开游戏",
          "estate_overview":"查看协助总览","estate_choose":"选择空闲协助项目","estate_pick":"选择协助人选",
          "estate_first_start":"开始空位协助","estate_return":"返回协助上页",
          "exit_confirm":"核实本轮游戏","exit_request":"等待游戏关窗","exit_background":"等待后台退出",
@@ -230,18 +230,20 @@ def history():
     return output or ["没有可读取的异常记录"]
 
 
+def pending_claim(ctx):
+    """地产只看本次领取是否发出，之前领过其他项目不代表当前有待核。"""
+    if ctx.phase=="estate_claim":
+        action=vars(ctx).get("_last_click")
+        return bool(getattr(ctx.stop,"_maid49_income_issued",False)
+                    and not (action and action.phase=="estate_claim" and action.finished))
+    return ctx.claim_attempted and ctx.phase in ("monthly_claim","monthly_close")
+
+
 def _pending(ctx):
     """仅看本轮内存凭据。未发送的报价、系统回报不明和仍未结清的原单都不能交给整项重放。"""
     state=vars(ctx)
-    history=state.get("run_record")
-    ledger=state.get("ledger")
-    if (clicks.delivery_unknown(ctx) or clicks.pending_store(ctx) or state.get("_committing")
-            or getattr(history,"pending",None) or ledger is not None and ledger.pending()
-            or getattr(state.get("vine_book"),"change_pending",False)
-            or getattr(state.get("energy_session"),"_pending_ticket",None) is not None
-            or any(state.get(k) is not None for k in (
-                "_monthly","_payment","cost_token","_reward_quote","_reward_delivery","coffee_ticket"))
-            or state.get("claim_attempted") and getattr(history,"pending",None) is None):
+    if (clicks.unsettled(ctx) or state.get("_committing")
+            or getattr(state.get("vine_book"),"change_pending",False)):
         return True
     if state.get("task_id") in ("hotel","daily_plan","sequence"):
         journal=state.get("journal")
@@ -446,7 +448,7 @@ def report_failure(ctx,task,error,*,checking=False,reader=False,diagnostic=False
         pending=bool(_pending(ctx) or incidents.pending_failure(ctx,error)
                      or any(isinstance(item,restart.PlayError) and (item.pending or item.delivery_unknown)
                             for item in incidents.causes(error))
-                     or ctx.claim_attempted and ctx.phase in ("estate_claim","monthly_claim","monthly_close"))
+                     or pending_claim(ctx))
     except desktop.Stopped as stopped:
         _stop(ctx,task,stopped)
     except Exception as check_error:

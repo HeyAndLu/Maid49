@@ -135,4 +135,4 @@ def handoff(ctx, *, stage=None):
         corner_identity.invalidate(ctx)
         ctx._menu_denied=True
         raise
-    ctx.log("主菜单同号核实完成，可以开始下一项")
+    ctx.log("已回主菜单，沿用本轮已核账号" if bound else "主菜单同号核实完成，可以开始下一项")

@@ -74,6 +74,9 @@ def _queued(binding,template,settings,style,outcome,*,after_manual=False,finish_
         # 手动任务期间体力可能已回够。只重新安排待机，不在手动操作后直接接管前台。
         # 给关窗和玩家取消留一分钟。正式续跑仍会核对账号、余项和游戏实读余额。
         due=min(reset,max(now+60,r.window(outcome.target)[1]))
+    # 等待只继承已经验证的游戏归属。下一次自动唤醒不继承一次性切换登录记录的权限。
+    if settings.switch_id:
+        settings=replace(settings,switch_id="")
     return Wait(binding,replace(template,stabilizers=0),settings,style,outcome,due,reset,now,finish_stuck)
 
 
@@ -304,6 +307,10 @@ def _close(binding,game,account,stop,log,*,identity,finish_stuck=False,notify=No
             created=session_guard.creation_time(process)
             if created!=identity[2] or game_launcher._image(game.pid)!=(binding.client,created):
                 raise RuntimeError("游戏实例已变化，未关闭")
+            # 从这里起只跟踪原进程的退出回执。提前收起依附旧窗口的进度条，
+            # 不让它把正常销毁误报为失焦。下一个实例由正式预检重新交接。
+            if notify is not None:
+                notify("window",None)
             log("本轮已核对，3 秒后正常关闭游戏。按 F9 可取消。")
             from modules.session.lifecycle import exit_cleanup
             seen=exit_cleanup.capture(game)
@@ -322,8 +329,14 @@ def _close(binding,game,account,stop,log,*,identity,finish_stuck=False,notify=No
 
 def _open(waiting,stop,log,*,day,manual=False,notify=None):
     """按本轮确认的游戏日 day 从绑定的官方入口启动一次，返回原窗口。手动任务会先等玩家松开键鼠。"""
+    return reopen(waiting.binding,waiting.outcome.account,waiting.settings,stop,log,
+                  day=day,manual=manual,notify=notify)
+
+
+def reopen(binding,account,settings,stop,log,*,day,manual=False,notify=None):
+    """已正常关闭原实例，长期派单和玩家主动切号共用同一次官方启动。"""
     routine_cycle._guard(stop,day)
-    _clear(waiting.outcome.account)
+    _clear(account)
     if desktop.game_pids():
         raise RuntimeError("已有游戏在运行，不自动接管，请手动开始本轮")
     # 两种等待重叠计时。进入启动器前仍会最终核实空闲，不能补点或跳过校验。
@@ -348,16 +361,15 @@ def _open(waiting,stop,log,*,day,manual=False,notify=None):
             raise RuntimeError("等待桌面空闲超时，未启动游戏")
         if time.monotonic()<ready or desktop.game_pids():
             raise RuntimeError("启动条件发生变化，未重复启动游戏")
-        _clear(waiting.outcome.account)
+        _clear(account)
     routine_cycle._guard(stop,day)
     from modules.control import safety
-    ec.check_mode(waiting.settings.profile,safety.load())
-    ec.verify_slot(waiting.settings.profile,waiting.outcome.account)
+    ec.check_mode(settings.profile,safety.load())
+    ec.verify_slot(settings.profile,account)
     # 长期计划保存的是原进程证据，必须在子端给本轮重新核实引导程序，才能走与主页一致的分身启动路径。
-    binding=waiting.binding
     if session_guard.desk is not None:
         from modules.session.preflight import desk_game
-        binding=desk_game.reopen_binding(binding,stop)
+        binding=desk_game.reopen_binding(binding,stop,handoff_focus=bool(settings.switch_id and settings.focus_game))
         routine_cycle._guard(stop,day)
     game=game_launcher.launch(binding,stop,log,notify=notify)
     full_daily.check_stop(stop)
@@ -369,6 +381,10 @@ def _order_scope(stop,log):
     """每次明确派单或唤醒只进入一次。原看护可复用，已核号凭据不能跨同日同窗的两次运行。"""
     # 在启动预检前作废旧凭据。周本、普通副本、换关和免费项都在同一个 yield 内交接。
     vars(stop).pop("_maid49_checked_owner",None)
+    vars(stop).pop("_maid49_requested_account",None)
+    vars(stop).pop("_maid49_switch_verified",None)
+    vars(stop).pop("_maid49_switch_windows",None)
+    vars(stop).pop("_maid49_switch_reopened",None)
     try:
         yield
     except (desktop.Stopped,desktop.Obscured,desktop.InputPending):
@@ -381,6 +397,10 @@ def _order_scope(stop,log):
     finally:
         # 正常结束、切回等待、接管和 F9 均不留核号缓存。原账号约束、当日月卡防重与待核票独立保留。
         vars(stop).pop("_maid49_checked_owner",None)
+        vars(stop).pop("_maid49_requested_account",None)
+        vars(stop).pop("_maid49_switch_verified",None)
+        vars(stop).pop("_maid49_switch_windows",None)
+        vars(stop).pop("_maid49_switch_reopened",None)
 
 
 def daily(plan,settings,style,stop,log,notify,*,long=False,waiting=None,scheduled=False,authorized_day=None,finish_stuck=False):
@@ -419,6 +439,8 @@ def _daily(plan,settings,style,stop,log,notify,*,long,waiting,scheduled,authoriz
         if waiting:
             expected=waiting.outcome.account
             ec.verify_slot(settings.profile,expected)
+            if settings.plan_owner not in (None,expected):
+                raise ValueError("原等待和当前计划属于不同账号，请重新选择。")
         # 首次可以从刚启动的游戏建立长期绑定。已有等待计划仍只复用原安装和同号交接。
         if waiting and not desktop.game_pids():
             game=_open(waiting,stop,log,day=authorized_day,manual=True,notify=notify)

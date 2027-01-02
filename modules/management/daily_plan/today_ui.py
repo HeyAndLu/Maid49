@@ -9,6 +9,7 @@ from tkinter import messagebox,ttk
 
 from ui.widgets import label,fit_wrap,set_text,FONT,INK,TEAL,DIM,PAPER,RED,CASE_CREDIT
 from modules.management.daily_plan import daily_plan as dp
+from modules.management.daily_plan.plan_editor import PlanEditor, Unfinished
 from modules.hotel.hotel_routes import KEEP_LEAD, lead_notice
 from modules.management.resources import energy_clock as ec
 from modules.weekly import weekly_plan
@@ -25,6 +26,7 @@ PHASES=("核对计划和体力","执行挑战安排","领取免费项目","核�
 _SHORT_PHASES=("核对","挑战","领取","足迹")
 _PREVIEW="daily_plan_preview"
 _PAGE_NOTES={
+    "accounts":("逐号执行","勾选参与账号，按列表顺序轮换。每个账号单独保存计划。切号后会按游戏内 UID 载入对应内容。"),
     "background":("单独断开会保留游戏","主页 × 保留任务，分身内 F9 仅急停。退出查看器、明确退出助手或系统确认关机或重启时，会请求注销本次分身。"),
     "weekly":("本机记录","仅显示当前账号的进度。刷新记录不会读取游戏。"),
     "coffee":("营业方式","左侧关卡只用于日常营业。峰值营业和五杯速刷各自单独启动。"),
@@ -52,6 +54,7 @@ class Editor(EnergyEditorPage):
         self.current_key=None
         # 本次打开后只有执行任务或主动更新发来的完整自动账号键可绑定余项。缓存只供倒计时。
         self.live_key=None
+        self.switch_account=None
         self.allow_cached=True
         self._local_notice=None
         self.expected=None
@@ -94,6 +97,7 @@ class Editor(EnergyEditorPage):
         # 道具预算只属于当前这次启动，切换账号、加载计划和执行后均恢复为零。
         self.stabilizers=tk.StringVar(root,"0")
         self.picks={k:tk.BooleanVar(root,True) for k in FREE}
+        self.plans=PlanEditor(self)
         self._home(owner.pages["today"])
         # 仅在新窗口初始化、尚未载入用户方案时调整默认勾选，不覆盖后来的显式选择。
         self._weekly(owner.pages["weekly"])
@@ -109,7 +113,7 @@ class Editor(EnergyEditorPage):
         self.count.trace_add("write",self._show_challenge_cost)
         self.profile.trace_add("write",self.change_profile)
         # 两处周本开关共用一个变量，选中后即使没有普通本也要显示保留量及开战线。
-        for var in (owner.prioritize,*owner.case_counts.values()):
+        for var in (owner.prioritize,*owner.case_counts.values(),*owner.case_tiers.values()):
             var.trace_add("write",self._queue_preview)
         self.target_hint()
         self.draw()
@@ -133,6 +137,12 @@ class Editor(EnergyEditorPage):
         self.uid_toggle=ui._toggle(top,self.uid_enabled,"识别 UID",TEAL)
         self.uid_toggle.configure(command=self.select_mode)
         self.uid_toggle.pack(side="left")
+        from ui import accounts
+        self.account_top=top
+        self.account_line=label(self.overview,"",9,TEAL,True,bd=0)
+        fit_wrap(self.account_line)
+        self.manage_accounts=ui._btn(top,"选择账号",lambda:accounts.open_accounts(self),style="Glass")
+        self.manage_accounts.pack(side="left",padx=(5,0))
         self.travel_button=ui._btn(top," 行程",lambda:ui.begin_check("travel_read"),style="Glass",symbol="refresh")
         self.travel_button.pack(side="right")
         self.energy_button=ui._btn(top," 体力",lambda:ui.begin_check("energy_read"),style="Glass",symbol="refresh")
@@ -140,6 +150,17 @@ class Editor(EnergyEditorPage):
         self.user=label(top,"",9,DIM,bd=0)
         self.user.pack(side="left",padx=(6,0),fill="x",expand=True)
         fit_wrap(self.user)
+        scope=ui._row(self.overview)
+        label(scope,"执行对象",9,DIM,bd=0).pack(side="left")
+        self.scope=tk.StringVar(ui.root,"当前账号")
+        self.scope_pick=ttk.Combobox(scope,textvariable=self.scope,width=13,state="readonly",
+                                     values=("当前账号","指定账号","全部参与轮换"))
+        self.scope_pick.pack(side="left",padx=(7,8))
+        self.scope_pick.bind("<<ComboboxSelected>>",ui.choose_rotation_scope)
+        self.scope_pick.bind("<MouseWheel>",lambda event:"break")
+        ui.controls.append(self.scope_pick)
+        self.manage_rotation=ui._btn(scope,"管理轮换",lambda:ui.select_page("accounts"),style="Glass")
+        self.manage_rotation.pack(side="left")
         # 每个数值与标签同列。未核对值使用横线，绝不把试算余额或预计恢复写成实测。
         values=ui._row(self.overview)
         fields=[]
@@ -226,14 +247,16 @@ class Editor(EnergyEditorPage):
         self.edits=tk.Frame(card,bg=PAPER)
         self.edit_buttons=[]
         for name,command in (("上移",lambda:self.move(-1)),("下移",lambda:self.move(1)),
-                             ("替换选中",self.update_selected),("移除",self.remove),("保存",self.save),("载入",self.load)):
-            holder=tools if name in ("载入","保存") else self.edits
-            widget=ui._btn(holder,name,command,style="Plain" if holder is self.edits else "Soft")
+                             ("替换选中",self.update_selected),("移除",self.remove)):
+            widget=ui._btn(self.edits,name,command,style="Plain")
             widget.configure(padding=(7,4))
-            widget.pack(side="right" if name in ("载入","保存") else "left",padx=(0,4))
-            if name not in ("载入","保存"):
-                self.edit_buttons.append(widget)
-        self.edit_hint=label(tools,"常用计划保存在本机",9,DIM)
+            widget.pack(side="left",padx=(0,4))
+            self.edit_buttons.append(widget)
+        for name,command in (("保存",self.save),("载入",self.load),("复制计划",self.plans.copy)):
+            widget=ui._btn(tools,name,command,style="Soft")
+            widget.configure(padding=(7,4))
+            widget.pack(side="right",padx=(0,4))
+        self.plans.toolbar(tools)
         # 保留量适用于周本和普通本。仅普通本使用次数对应的体力上限和体力药，单排周本时不显示这两项。
         self.budget=tk.Frame(card,bg=PAPER)
         fields=ui._row(self.budget)
@@ -388,8 +411,8 @@ class Editor(EnergyEditorPage):
 
     def _fit_overview(self,event):
         """宽窗给插图留 166 像素和 10 像素间距。窄窗先收图，再缩短更新按钮。"""
-        visible=event.width>=626
-        short=event.width<448
+        visible=event.width>=662
+        short=event.width<512 or visible and event.width<710
         if short!=self.short_actions:
             self.short_actions=short
             self.energy_button.configure(text=" 体力" if short else " 更新体力")
@@ -526,6 +549,9 @@ class Editor(EnergyEditorPage):
         elif ui.busy and ui.active in ("vine","vine_reward") and ui._vine_display:
             entry,note=ui._vine_display
             heading="红藤秘弈 · "+entry
+        elif ui.busy and ui.active=="rotation":
+            heading="多账号轮换"
+            note=ui.rotation_progress
         elif daily:
             self._set_second_phase(PHASES[1])
             heading="今日计划"
@@ -585,6 +611,8 @@ class Editor(EnergyEditorPage):
         """先看已发任务和待续队列，再按当前页面显示计划或使用说明。"""
         ui=self.owner
         page=ui.current_page
+        if self.plans.pending and self.unlocked():
+            self.plans.follow()
         if page=="cases":
             self.paint_case()
         elif page=="today" and not self.loading:
@@ -629,6 +657,12 @@ class Editor(EnergyEditorPage):
         """右栏和预算共用本次绘制的方案，确认运行时仍从当前控件重新取值。"""
         ui=self.owner
         if ui.busy:
+            return
+        if self.scope.get()=="全部参与轮换":
+            self._set_second_phase("各号按保存的计划挑战")
+            set_text(ui.queue_summary,"多账号轮换 · 各执行一次")
+            self._summary("只用各账号已保存的安排。\n在「账号管理」勾选和排序。",DIM)
+            self.launch.configure(text=" 轮换运行全部",state="normal" if self.unlocked() and not self.waiting() else "disabled")
             return
         if plan is None and error is None:
             try:
@@ -758,7 +792,8 @@ class Editor(EnergyEditorPage):
         rec=self.hotel_record
         valid=bool(rec and self.profile.get()==ec.AUTO and rec[0] in (self.live_key,self.current_key)
                    and (not self.live_key or rec[0]==self.live_key) and ec.week(rec[1])==ec.week(int(time.time())))
-        caption=(("本周本地记录 " if self.live_key else "上次账号 · 本周 ")+f"{rec[2]}/3000"+("  已满" if rec[2]==3000 else "")
+        source="本周本地记录 " if self.live_key else "所选账号 · 本周 " if self.switch_account else "上次账号 · 本周 "
+        caption=(source+f"{rec[2]}/3000"+("  已满" if rec[2]==3000 else "")
                  if valid else "本周暂无记录" if self.profile.get()==ec.AUTO else "需识别账号")
         set_text(self.hotel_score,caption)
         color=theme.GREEN if valid and self.live_key and rec[2]==3000 else DIM
@@ -918,12 +953,10 @@ class Editor(EnergyEditorPage):
                 self.empty.pack(fill="x")
                 self.toggle_edits()
                 self.edit_toggle.pack_forget()
-                self.edit_hint.pack(side="left")
         elif not before:
             self.empty.pack_forget()
-            self.edit_hint.pack_forget()
             self.table.pack(side="left",fill="x",expand=True)
-            self.edit_toggle.pack(side="left")
+            self.edit_toggle.pack(side="left",before=self.plans.badge)
         if size<len(before):
             self.table.delete(*(str(i) for i in range(size,len(before))))
         for i,row in enumerate(current):
@@ -1011,6 +1044,7 @@ class Editor(EnergyEditorPage):
                 self.update()
             self.alert(str(exc))
             return
+        self.plans.edited()
         self.rows=rows
         self.alert()
         self.draw(index)
@@ -1034,6 +1068,8 @@ class Editor(EnergyEditorPage):
     def _queue_preview(self,*_):
         """同一轮事件中的互斥勾选、周本调次等只刷新一次，关窗时由主窗口撤销。"""
         if not self.loading and not self.owner.closing:
+            if _:  # Tk 写入跟踪有变量参数。倒计时引发的无参刷新不取消待补读的计划。
+                self.plans.edited()
             self.owner._schedule(_PREVIEW,0,self.update)
 
     def update(self,*_):
@@ -1089,81 +1125,64 @@ class Editor(EnergyEditorPage):
         except ValueError as exc:
             error=str(exc)
             self.preview.configure(text=error,fg=RED)
+        self.plans.paint(plan)
         # 运行中的分身与待续队列拥有自己的右栏，预览不得把草稿显示成执行回执。
         if ui.current_page=="today" and not ui.pending and self.launch.winfo_manager():
             self._paint_today(plan,error)
 
     def load_plan(self,plan):
-        """显式载入已校验的编辑配置，不修改游戏，也不启动任务。"""
-        if not self.unlocked() or type(plan) is not dp.Plan:
+        """还原正式计划或本窗口未填完的输入。两者都不带本次用药许可。"""
+        if not self.unlocked() or type(plan) not in (dp.Plan,Unfinished):
             return
         self.expected=None
+        self.source_day=None
         self.loading=True
         try:
-            self.rows=list(plan.rows)
-            self.reserve.set(str(plan.reserve))
-            dynamic=plan.hotel_energy or bool(plan.rows and plan.rows[-1].runs is None)
-            self.cap.set(str(plan.cap) if dynamic and plan.cap!=ec.MAX_ENERGY else "自动")
             self.stabilizers.set("0")
-            self.hotel_weekly.set(plan.hotel_weekly)
-            self.hotel_energy.set(plan.hotel_energy)
-            self.hotel_continue.set(plan.hotel_continue)
-            self.hotel_lead.set(plan.hotel_lead)
-            self.boost.set(plan.travel=="boost")
-            self.drain.set(plan.travel=="drain")
-            for name,var in self.picks.items():
-                var.set(getattr(plan,name))
-            # 周本还由主窗口监听，成组选项一次提交，不展示中途清零的临时配置。
-            with self.owner._group_choices():
-                self.owner.prioritize.set(bool(plan.cases))
-                if plan.cases:
-                    entries={entry.name:entry for entry in plan.cases}
-                    for name,var in self.owner.case_counts.items():
-                        entry=entries.get(name)
-                        if entry:
-                            self.owner.case_tiers[name].set(tiers.title(entry.tier))
-                        var.set(str(entry.runs) if entry else "0")
+            if isinstance(plan,Unfinished):
+                plan.restore(self)
+            else:
+                self._apply_saved(plan)
         finally:
             self.loading=False
         self.alert()
         self.draw(0)
 
+    def _apply_saved(self,plan):
+        """把已校验的日常方案一次性填入所有编辑控件。"""
+        self.rows=list(plan.rows)
+        self.reserve.set(str(plan.reserve))
+        dynamic=plan.hotel_energy or bool(plan.rows and plan.rows[-1].runs is None)
+        self.cap.set(str(plan.cap) if dynamic and plan.cap!=ec.MAX_ENERGY else "自动")
+        self.hotel_weekly.set(plan.hotel_weekly)
+        self.hotel_energy.set(plan.hotel_energy)
+        self.hotel_continue.set(plan.hotel_continue)
+        self.hotel_lead.set(plan.hotel_lead)
+        self.boost.set(plan.travel=="boost")
+        self.drain.set(plan.travel=="drain")
+        for name,var in self.picks.items():
+            var.set(getattr(plan,name))
+        # 周本还由主窗口监听，成组选项一次提交，不展示中途清零的临时配置。
+        with self.owner._group_choices():
+            self.owner.prioritize.set(bool(plan.cases))
+            entries={entry.name:entry for entry in plan.cases}
+            for i,(name,var) in enumerate(self.owner.case_counts.items()):
+                entry=entries.get(name)
+                self.owner.case_tiers[name].set(tiers.title(entry.tier if entry else 0))
+                var.set(str(entry.runs) if entry else ("3" if not entries and i==0 else "0"))
+
     def save(self):
-        """仅在主动点击保存时写入所选模式的草稿。手动槽位及各账号的进度不变。"""
-        if not self.unlocked() or self.profile.get() not in ec.TRACKED:
-            return
-        try:
-            plan=self.snapshot()
-        except ValueError as exc:
-            self.alert(str(exc))
-            return
-        try:
-            with closing(ec.Book(profile=self.profile.get())) as book:
-                book.save_draft(self.profile.get(),plan)
-            self.alert()
-            self.owner.log("方案已保存，下次运行前会再确认用量。")
-        except (ValueError,OSError,sqlite3.Error) as error:
-            self.owner.ui_fault("保存日常方案",error,"无法保存本机方案，请检查数据目录")
-            self.alert("无法保存本机方案，请检查数据目录")
+        """保存到当前编辑角色，保留其他角色和升级前的公共配置。"""
+        self.plans.save()
 
     def load(self):
-        """只响应主动载入。旧自动草稿没有账号归属，只导入编辑内容，绝不作为同号余项执行。"""
-        if not self.unlocked() or self.profile.get() not in ec.TRACKED:
-            return
-        try:
-            if not ec.book_path(self.profile.get()).is_file():
-                self.alert("本机尚未保存常用计划")
-                return
-            with closing(ec.Book(readonly=True,profile=self.profile.get())) as book:
-                plan=book.draft(self.profile.get())
-            if plan is None:
-                self.alert("本机尚未保存常用计划")
-                return
-            self.load_plan(plan)
-            self.owner.log("已载入本机常用计划。请核对当前游戏账号、副本和额度。")
-        except (ValueError,OSError,sqlite3.Error) as error:
-            self.owner.ui_fault("载入日常方案",error,"方案无法读取，保留当前编辑内容")
-            self.alert("方案无法读取，保留当前编辑内容")
+        """主动丢弃此角色的临时编辑，取回本人保存的方案。"""
+        if self.unlocked():
+            if self.expected:
+                self.plans.leave_remainder()
+                self.plans.follow()
+            else:
+                self.plans.follow(reload=True)
 
     def select_mode(self):
         """首页直接选择记录方式。用户取消、任务占用或偏好冲突时不切换旧档案。"""
@@ -1202,6 +1221,7 @@ class Editor(EnergyEditorPage):
     def apply_mode(self,prefs):
         """仅响应已保存的设置。切换后清掉旧号的临时余项、实读归属和体力药额度。"""
         target=ec.mode(prefs)
+        self.plans.ready=prefs is not None and not self.owner.offline
         self.uid_enabled.set(target==ec.AUTO)
         if prefs is None:
             self.sync(None)
@@ -1214,6 +1234,10 @@ class Editor(EnergyEditorPage):
     def change_profile(self,*_):
         """更换记录方式时清除上次回执。现有草稿只供编辑，运行前必须再次确认。"""
         self._cancel_local_read()
+        self.switch_account=None
+        default_rotation=self.profile.get()==ec.AUTO and getattr(self.owner,"_rotation_default",False)
+        self.scope.set("全部参与轮换" if default_rotation else "当前账号")
+        self.account_line.pack_forget()
         if self.stabilizers.get()!="0":
             self.stabilizers.set("0")
         self.clear_activity(redraw=False)
@@ -1230,14 +1254,12 @@ class Editor(EnergyEditorPage):
         self.remainders={}
         if self.expected is not None:
             # 切换账号时释放旧账号的余项，不把它变成另一个号的普通方案。
-            self.expected=None
-            self.rows.clear()
-            self.draw()
+            self.plans.leave_remainder()
         if self.owner.offline:
             self.fill_accounts()
         else:
             self.read_local()
-        # 仅刷新当前编辑内容，不因识别状态发生变化而自动载入任何付费草稿。
+        # 切换记录方式只还原编辑区，不启动任务。
         self.update()
 
 
@@ -1355,9 +1377,15 @@ class Editor(EnergyEditorPage):
         if not key or key!=self.live_key or key!=self.history_key() or self.profile.get() not in ec.TRACKED:
             raise ValueError("未核实当前账号，不能载入余项")
         ec.verify_slot(self.profile.get(),key)
+        if self.switch_account and self.switch_account.owner!=key:
+            from ui.accounts import choose
+            choose(self,None)
+        self.plans.edited()
+        self.plans.remember()
         self.load_plan(plan)
         self.expected=key
         self.source_day=ec.day(int(time.time()))
+        self.plans.paint(plan)
         self.fill_accounts()
         self.owner.select_page("today")
         self.owner.log("已载入当前账号的今日余项，尚未启动。")
@@ -1369,8 +1397,8 @@ class Editor(EnergyEditorPage):
         # 这里只撤下编辑框中的临时行，原数据库中的余项和常用方案均由各自的入口管理。
         resumed=self.expected is not None
         if resumed:
-            self.rows.clear()
-        self.expected=None
+            self.plans.leave_remainder()
+            self.plans.follow()
         self.stabilizers.set("0")
         self.alert()
         self.draw()
@@ -1379,7 +1407,10 @@ class Editor(EnergyEditorPage):
     def begin(self):
         """只将瓶数交给本次运行的不可变快照，拒绝、取消或启动失败都不留下道具额度。"""
         try:
-            self._confirm_plan()
+            if self.scope.get()=="全部参与轮换":
+                self.owner.begin_rotation()
+            else:
+                self._confirm_plan()
         finally:
             if self.stabilizers.get()!="0":
                 self.stabilizers.set("0")
@@ -1395,7 +1426,12 @@ class Editor(EnergyEditorPage):
             return
         try:
             plan=self.snapshot()
+            selected=self.switch_account
+            owner=self.plans.current()
+            edit_key=self.plans.key
             settings=replace(self.owner.settings_for("sequence" if plan.rows else "daily"),
+                             switch_id=selected.token if selected else "",
+                             plan_owner=owner if not selected and not self.expected else None,
                              profile=self.profile.get(),required_profile=self.expected,footprints=True,
                              focus_game=self.owner.focus_game.get())
         except ValueError as exc:
@@ -1406,6 +1442,14 @@ class Editor(EnergyEditorPage):
         if settings.profile not in ec.TRACKED or self.expected is not None and self.expected!=self.live_key:
             self.alert("未核实当前账号，请先更新体力再确认。")
             return
+        if self.waiting():
+            # 分身的原等待只在子端持有，接单前由子端对账。等待中不继承重新登录的许可。
+            wait=self.owner.waiting
+            if wait and owner and owner!=wait.outcome.account:
+                self.alert("等待中的计划仍在使用另一个账号，原计划未变。")
+                return
+            if selected:
+                settings=replace(settings,switch_id="",plan_owner=owner if not self.expected else None)
         if long and (self.expected or not settings.focus_game):
             self.alert("长期运行需要完整的新计划，并在运行设置中允许切回游戏。")
             return
@@ -1416,6 +1460,10 @@ class Editor(EnergyEditorPage):
             self.alert("今日余项只续原定体力分配。要改消费范围，请另设今日计划。")
             return
         lines=[self.owner.account_notice(settings)] if plan.rows or plan.cases or plan.has_hotel or plan.travel!="off" or settings.profile==ec.SINGLE else []
+        if selected and settings.switch_id:
+            lines.insert(0,"本次账号  ·  "+selected.display+"。"+selected.route)
+        elif settings.plan_owner:
+            lines.insert(0,"计划所属  ·  "+self.plans.caption()+"。使用当前游戏角色，不自动切号。")
         if self.expected:
             lines.append("只续当前账号今日未用完的体力分配。")
         if plan.cases:
@@ -1453,7 +1501,8 @@ class Editor(EnergyEditorPage):
             lines.append("退出清理已开启，原窗口销毁、账目已清且持续无活动时可提前结束游戏残留。未保存的设置可能丢失。")
         elif finish_stuck:
             lines.append("原窗口消失超过 2 分钟、账目已清时，可强制结束原游戏进程。未保存的设置可能丢失。")
-        lines.append(self.owner._launch_notice()+"登录、更新或验证请本人处理。")
+        manual="更新和真人验证请本人处理。" if selected and selected.label and settings.switch_id else "登录、更新或验证请本人处理。"
+        lines.append(self.owner._launch_notice()+manual)
         if self.owner.desk.background or self.owner.desk.lease is not None:
             lines.append("在分身内执行，有账号风险。"+self.owner._focus_notice(settings))
             lines.append("分身获焦后按 F9，或点主界面「停止分身」，可停止任务和等待。")
@@ -1470,7 +1519,9 @@ class Editor(EnergyEditorPage):
                 self.alert("游戏日已切换，请核对新一天的计划。")
                 return
             # 确认框也会处理 Tk 回调，等待中收到其他任务时不能清掉其队列或覆盖进度。
-            if not self.unlocked() or self.expected!=settings.required_profile or self.profile.get()!=settings.profile:
+            if (not self.unlocked() or self.expected!=settings.required_profile
+                    or self.switch_account!=selected or self.profile.get()!=settings.profile
+                    or self.plans.problem or self.plans.key!=edit_key or edit_key!=self.plans.target()):
                 self.alert("任务或账号已变化，本次计划未启动。")
                 return
             self.owner.reset_selection()

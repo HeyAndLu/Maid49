@@ -129,6 +129,13 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
     if not isinstance(settings,tasks.Settings) or settings.profile not in ec.PROFILES:
         raise ValueError("今日计划缺少已确认的任务设置")
     daily_runner.validate(plan,settings)
+    if settings.plan_owner is not None:
+        if expected_account not in (None,settings.plan_owner):
+            raise ValueError("这份计划和原等待账号不同，请重新选择。")
+        expected_account=settings.plan_owner
+    if settings.switch_id:
+        from modules.session.account.vault import target
+        expected_account=target(stop,settings,expected_account)
     if (settings.case_stage or settings.coffee_auto or settings.coffee_cost is not None or settings.coffee_budget is not None
             or settings.refill_keep is not None or settings.threshold_mode or settings.vine_chapter):
         raise ValueError("今日计划不能附带单独挑战、营业或连续刷本设置")
@@ -191,6 +198,10 @@ def run(plan,settings,stop,log,notify,*,style,expected_account=None,bound_game=N
             # 本轮只接收一次正式预检结果，要求原进程原窗口，不能靠日志文字或另一个同名窗口补齐。
             _guard(stop,today)
             verified=getattr(stop,"_maid49_window_identity",None)
+            transition=getattr(stop,"_maid49_switch_windows",None)
+            if (transition and settings.switch_id and getattr(stop,"_maid49_switch_verified",None)==settings.switch_id
+                    and game is not None and game.pid==transition[0].pid and game.hwnd==transition[0].hwnd):
+                game=transition[1]
             if (checked_window or type(value) is not desktop.Game or not verified
                     or verified[:2]!=(value.pid,value.hwnd) or identity is not None and verified!=identity
                     or game is not None and (game.pid,game.hwnd,game.size)!=(value.pid,value.hwnd,value.size)):

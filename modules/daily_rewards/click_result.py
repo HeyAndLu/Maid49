@@ -146,8 +146,15 @@ class ClaimScope:
         self.owners=_owners(ctx)
         self.controller,self.stop,self.watch=ctx,ctx.stop,ctx._watch
         self.issued=self.gift_close=None
+        self.showing_card=False
+        self.card_continue=None
         self.miss_sample=None
         self.claim_changed=False
+
+    @property
+    def gift_source(self):
+        """保留最初领取动作。若中间展示过卡面，关闭到账页要承接实际送达的「继续」。"""
+        return self.card_continue or self.issued
 
     def same_context(self,ctx):
         """只用于判断是否仍能重读原任务。平移后还没有新帧时，不授予输入许可。"""
@@ -271,7 +278,7 @@ def claim_click(ctx,scope,point,rebuild,*,frame=None,deadline=None,valid=None,pr
     mark=vars(ctx).get(attr) if attr else None
     legacy=phase in ("daily_claim","pass_items","pass_experience")
     monthly=phase in ("monthly_claim","monthly_close")
-    navigation=phase in clicks.ESTATE_NAVIGATION
+    navigation=phase in clicks.ESTATE_NAVIGATION or phase=="assist_close"
     deadline=ctx.end if deadline is None else min(ctx.end,deadline)
     frame=ctx._frame if frame is None else frame
     epoch=ctx.frame_epoch
@@ -289,7 +296,7 @@ def claim_click(ctx,scope,point,rebuild,*,frame=None,deadline=None,valid=None,pr
                 or attr and (mark is None or vars(ctx).get(attr) is not mark)
                 or legacy and (mark[3]!=sent or mark[4] is not scope.ticket or mark[6] is not scope)
                 or phase in clicks.ESTATE_CHOICES and mark.scope is not scope
-                or not ctx.claim_attempted and phase not in ("monthly_claim","assist_close") and not navigation
+                or not ctx.claim_attempted and phase!="monthly_claim" and not navigation
                 or refused is not None and not clicks.unsent(ctx,refused)
                 or valid is not None and not valid()):
             clicks.failed(ctx,"receipt",pending=True)
@@ -336,7 +343,7 @@ def claim_click(ctx,scope,point,rebuild,*,frame=None,deadline=None,valid=None,pr
             if prepare is not None:
                 prepare()
                 check()
-            # 仅四个未发的普通协助控件可用一张新图重定位，临按另取新图。开始协助仍核对原票和连续读数。
+            # 关闭和普通选项在未发时只重定位本次按钮，实际派遣仍沿用本次原票。
             for image in retrying.samples(ctx,attempts=1 if navigation else 2,pause=.10,notify_after=2,
                                            observe_only=not monthly,deadline=deadline):
                 check()

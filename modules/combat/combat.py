@@ -402,7 +402,7 @@ def send_current(ctx,issue,*,relocate=True):
                 # 仅当前点击凭据可证明没有送达。普通补点已领过资格也不得在此重建成另一击。
                 if (not relocate or not clicks.unsent(ctx,action)
                         or action.before!=scope.sent or action.phase!=scope.phase or action.task!=scope.task
-                        or vars(ctx).get("_payment") or vars(ctx).get("_sent")):
+                        or not clicks.navigation_clear(ctx)):
                     raise
                 # 只恢复明确未发的意图。下一轮从原业务重新认页、找同一目标、申请全新临按证明。
                 scope.check(ctx)
@@ -483,13 +483,14 @@ def click_result(ctx,kind,send,read):
     raise RuntimeError("原控件仍未生效，已停止本次操作")
 
 
-def read_transition(ctx,identify,delay,*,regions):
+def read_transition(ctx,identify,delay,*,regions,ready=None):
     """结果有据即交接。早期动画缺字不作未生效证明，补点前须有末两张原控件及整页复核。"""
     scope=ReadScope(ctx)
     ctx.wait(delay)
+    first=retrying.after_fade(ctx,ready=ready,seconds=2.6 if ready else 1.65)
     last=None
     stable=False
-    for number,frame in enumerate(retrying.samples(ctx,observe_only=True,deadline=ctx.end)):
+    for number,frame in enumerate(retrying.samples(ctx,initial=first,observe_only=True,deadline=ctx.end)):
         stable=False
         if frame is None:
             last=None

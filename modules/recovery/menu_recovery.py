@@ -19,11 +19,14 @@ _ZONES=((44,13,340,206),(42,209,410,327),(1360,15,1814,132),(472,430,649,520),
         (365,546,870,648),(627,337,1355,716),(1350,728,1854,1043),(711,897,1269,1031))
 _HUD=tuple(vision.text_area(b) for b in ((1768,49,1907,162),(1707,874,1907,1065)))
 # 当前步骤尚有未决效果时不自动退层。此前已结清的操作由本轮账本及执行记录共同证明，不清除领取历史。
-_PENDING=("_payment","cost_token","_reward_quote","_reward_delivery","_reward_result","_reward_success",
-          "_monthly","_again","_dungeon_entry","_tier_choice","_combat","_brewing","_coffee_choice",
-          "coffee_ticket","_stage_reward","_account_move","_map_pending","_hand_step","_vine_turn_target",
+_PENDING=("_tier_choice","_combat","_brewing","_coffee_choice",
+          "_stage_reward","_account_move","_map_pending","_hand_step","_vine_turn_target",
           "_vine_store","_vine_submit",
           "_pass_claim","_pass_turn","_pass_receipt","_pass_notice","_daily_row","_coffee_recovery","_return_intent","_coffee_ending")
+
+
+class TravelUnavailable(RuntimeError):
+    """同名地图仅可追踪且已经安全退回。调用者可跳过这一行，不能据此换本消费。"""
 
 
 class Unreadable(RuntimeError):
@@ -85,25 +88,18 @@ def _ready(ctx,*,stranded=False):
     state=vars(ctx)
     watch=state.get("_watch")
     record=state.get("run_record")
-    ledger=state.get("ledger")
     journal=state.get("journal")
     return bool(ctx.writable and not ctx.stop.is_set() and watch is not None and watch.held is not None
-                and watch.ctx is ctx and watch.armed.is_set() and not clicks.delivery_unknown(ctx)
+                and watch.ctx is ctx and watch.armed.is_set() and clicks.navigation_clear(ctx)
                 and watch.release_error is None and not watch.held.channel_failed
                 and not watch.held.active and not ctx._committing and not ctx.focus_pending.is_set()
                 and not state.get("_account_pages") and not state.get("_reconnecting")
                 and not state.get("_menu_denied") and not state.get("_menu_preserved")
-                and not state.get("_reward_opened") and not state.get("case_started")
+                and not state.get("case_started")
                 and not state.get("vine_focus") and not state.get("vine_focus_requested")
-                and record is not None and not record.pending
-                and not getattr(state.get("_last_click"),"requested",False)
-                and not clicks.pending_store(ctx)
-                and not getattr(state.get("vine_book"),"change_pending",False)
+                and record is not None and not getattr(state.get("_last_click"),"requested",False)
                 and not (journal is not None and (journal.active or journal.pending or journal.broken or journal.pending_send
                     or journal.deferred() or journal.interposed or journal.relocation))
-                and getattr(state.get("energy_session"),"_pending_ticket",None) is None
-                and (ledger is None or not ledger.pending())
-                and (ledger is not None or not ctx.claim_attempted)
                 and all(state.get(k) is None or (stranded and k=="_return_intent" and returning(ctx))
                         for k in _PENDING))
 
@@ -365,7 +361,7 @@ def _peak_list(frame,page=None):
     if not barista.peak_page(page,frame):
         return False
     clean=barista.menu_page(page,frame).safe()
-    return not _exit_blocked(clean) and not clean.has(*barista._DIALOG,"确定","规则说明")
+    return not exit_blocked(clean) and not clean.has(*barista._DIALOG,"确定","规则说明")
 
 
 def defeat_button(frame):
@@ -588,7 +584,7 @@ def _roam_layer(frame):
     return "城中漫游"
 
 
-def _exit_blocked(page):
+def exit_blocked(page):
     """完整页面上的任务或弹层仍然优先。返回键不能代替确认、退出或领取。"""
     return page.blocking_notice() or page.has("是否","确认","取消","放弃","已获得","暂停","领取奖励","进入历练",
                                               "挑战失败","点击空白","重新挑战","退出登录","继续对局","结束经营")
@@ -598,7 +594,7 @@ def _vine_idle(frame,expected=None):
     """红藤页头已有依据时，核当前完整列表及遮挡。进行中的局面不走空闲页退层。"""
     from modules.session.navigation import field
     page=vision.recognized(frame).check_update()
-    if (_exit_blocked(page) or page.battle_objective() or page.conversation_prompt()
+    if (exit_blocked(page) or page.battle_objective() or page.conversation_prompt()
             or page.has("正在加载","当前进度","继续游戏","接手对局","退出战斗","领取行程","选择奖励")):
         return None
     for action,name in (("vine_room_back","包厢列表"),("vine_lobby_back","红藤大厅")):
@@ -849,9 +845,9 @@ def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=Fa
                 return "地产" if estate.returnable(full,frame) else None
         if head.has("设置","图像","战斗"):
             full=vision.recognized(frame).check_update()
-            if full.safe().graphics() and not _exit_blocked(full):
+            if full.safe().graphics() and not exit_blocked(full):
                 return "设置"
-            if full.has("操作模式") and full.only(("设置",),(76,31,169,65)) and not _exit_blocked(full):
+            if full.has("操作模式") and full.only(("设置",),(76,31,169,65)) and not exit_blocked(full):
                 from modules.combat import combat
                 if combat.expanded_mode(full):
                     return "模式下拉"
@@ -868,7 +864,7 @@ def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=Fa
         if any(t.text=="阶段计划" and t.sample==stages.TITLE for t in head.labels):
             full=vision.recognized(frame).check_update()
             if full.only(("阶段计划",),stages.TITLE):
-                return "阶段" if not _exit_blocked(full) and stages.returnable(full,frame) else None
+                return "阶段" if stages.returnable(full,frame) else None
     if opening and not seek:
         # 旧局终态只从中央上方的标题和两个底部按钮定位，不把一般的“确认”当作失败。
         footer=vision.fixed_page(frame,((880,170,1042,225),(650,958,762,1020),(1142,958,1292,1020),
@@ -1012,14 +1008,14 @@ def _layer(frame,stage,seek,*,opening=False,checked_city=False,checked_coffee=Fa
         if not checked_coffee and _peak_list(frame,full):
             return "峰值营业列表"
         full=barista.menu_page(full,frame)
-    if _exit_blocked(full):
+    # 阶段页顶部「领取奖励」属于页内控件。和快速识别、任务收尾走同一套退出判断。
+    if full.only(("阶段计划",),stages.TITLE):
+        return "阶段" if stages.returnable(full,frame) else None
+    if exit_blocked(full):
         return None
     if full.only(("侦探行令",),(99,25,219,65)):
         from modules.daily_rewards import passbook
         return "行令" if passbook.returnable(full,frame) else None
-    if full.only(("阶段计划",),(90,30,235,100)):
-        from modules.daily_rewards import stages
-        return "阶段" if stages.returnable(full,frame) else None
     if full.local_mail():
         from modules.daily_rewards import chores
         inbox=chores._safe(chores.mail_page(frame,full,expected=True))
@@ -1117,6 +1113,16 @@ def verify_escape(ctx,frame,*,fresh):
 def _menu_transition(ctx,layer,sent_at,deadline):
     """已松开 Esc 后只看实际后继和提示。旧层或转场都不授权重发。"""
     from modules.session.preflight import arrival
+    if layer in ("探索","室内探索"):
+        # 战后从白标处开菜单，背景还在虚化时 F 行的“领取”会短暂残留。
+        # 只观察两排菜单的淡入，不在过场扫任意确认词。后继仍由 changed 核实菜单和实际遮挡。
+        remaining=min(deadline-time.monotonic(),.85)
+        if remaining<=0:
+            return None
+        # 马车旁的背景虚化时也可能连续两帧静止。确认菜单已出现再交给原判断。
+        # 局部读数按帧复用，到原时限仍走原有补读，不增加按键。
+        ready=retrying.region_settled((364,420,872,647),ready=arrival.main_menu)
+        return retrying.after_fade(ctx,seconds=remaining,ready=ready)
     estate_path=layer in ("地产","城中动向")
     end=min(deadline,sent_at+_RETRY_ESCAPE[layer] if estate_path else time.monotonic()+.85)
     epoch=ctx.focus_epoch
@@ -1130,8 +1136,8 @@ def _menu_transition(ctx,layer,sent_at,deadline):
                 # 地产通常回到棋盘，也可能直接回城或菜单。标题只缩短等待，完整核实仍交给 _observe。
                 if layer=="地产" and _estate_head(frame).only(("城中动向",),_HUB_TITLE):
                     return frame
-                if arrival.has_alt(frame):
-                    return frame
+            if (estate_path or layer in ("选阶","红藤大厅")) and arrival.has_alt(frame):
+                return frame
             if arrival.main_menu(frame):
                 return frame
             # 遇到可见对话先交回正式判据。本函数不触发任何通用确认。
@@ -1142,6 +1148,13 @@ def _menu_transition(ctx,layer,sent_at,deadline):
     # 首帧若在淡入时截取，识别结束已过就绪期，不把旧图交给纠错重复判断。
     if ctx.focus_epoch!=epoch or ctx.focus_pending.is_set() or time.monotonic()>=deadline:
         return None
+    if layer=="包厢列表":
+        # 从包厢回阿芙等角色页时，挑战按钮已显示，右侧的人物卡仍在翻转。
+        # 只用这一区域的运动决定何时读整页，禁止将它当成可以再按 Esc 的依据。
+        left=min(deadline,sent_at+2.6)-time.monotonic()
+        if left>0:
+            return retrying.after_fade(ctx,seconds=left,
+                                       ready=retrying.region_settled((1120,166,1760,800),first=frame))
     return retrying.observe(ctx)
 
 
@@ -1537,7 +1550,7 @@ def to_menu(ctx,*,stage=None,seek=False,mail_only=False,opening=False,handoff=Fa
             changes=0
             feedback.detail(ctx,"menu_back")
             ctx.wait(.22)
-            if not (mail_only or seek) and layer in ("探索","室内探索","城中漫游","待办","邮件","阶段","设置","地产","城中动向"):
+            if not (mail_only or seek) and layer in ("探索","室内探索","城中漫游","待办","邮件","阶段","设置","地产","城中动向","选阶","行令","历练列表","包厢列表","红藤大厅"):
                 try:
                     initial=_menu_transition(ctx,layer,sent_at,deadline)
                 except vision.MonthlyArrival as error:
@@ -1637,8 +1650,8 @@ def route(ctx,operation,*,stage=None):
                     raise RuntimeError("返回主菜单后原任务状态已经变化，未重新执行") from error
                 ctx.phase=phase
         raise RuntimeError("已从主菜单纠错两次，仍未完成当前项")
-    except restart.OriginalReward:
-        # 原场已经接回，交还该场的结果，不把正常交接记为导航异常。
+    except (restart.OriginalReward,TravelUnavailable):
+        # 原场接回或同名地图已确认不可直达，交给任务层接续或单列跳过。
         raise
     except Exception as error:
         if not ctx.stop.is_set():

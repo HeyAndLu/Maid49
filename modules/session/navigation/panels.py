@@ -175,7 +175,7 @@ def tracked(page):
 
 
 def _search_areas(boxes):
-    """每一原区域四边各扩 150。相邻且高度相似的矩形合并，避免重复检测同一行。"""
+    """按本轮容差扩区。相邻且高度相似的矩形合并，避免重复检测同一行。"""
     result=[]
     for box in boxes:
         l,t,r,b=position.expand(box)
@@ -863,6 +863,22 @@ def wait_click(ctx, action, *, timeout=None, repeat=None, retry_target=None):
     again=repeat is not None or retry_target is not None
     awaiting=False
     late=None
+    # 实机历练标签从 206 滑到 240，手法行从 752 滑到 716。只在本次打开的标签或分类滑入时
+    # 用稀疏采样等局部稳定。沿用最后一张图找目标，不重读标题，也不影响原页补点。
+    zone=None
+    if not again and agenda is not None:
+        sent=getattr(vars(ctrl).get("_last_click"),"sent_at",0.)
+        zone=ZONES["training"][-1]
+    elif not again and pending and pending[0]=="training" and action in ("hero_list","gear_list","supplies"):
+        sent=pending[2]
+        zone=_CATEGORY
+    if zone and sent:
+        now=time.monotonic()
+        end=min(sent+1.35,until)
+        if now<min(sent+.39,end):
+            ctx.wait(min(sent+.39,end)-now)
+        if (left:=end-time.monotonic())>0:
+            late=retrying.after_fade(ctx,seconds=left,ready=retrying.region_settled(zone))
     for _ in _polls(timeout):
         ctx.check()
         now=time.monotonic()
@@ -1092,6 +1108,22 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
     awaiting=False
     # 重开落点的同一张新图可直接用作首次观察。失效时沿用原来的等待流程。
     late=initial
+    idle=0.
+    def waiting(call,*args,**kwargs):
+        """只计已有的取帧、等待和补读间隔。重试与输入仍由原调用控制。"""
+        nonlocal idle
+        then=time.monotonic()
+        try:
+            return call(*args,**kwargs)
+        finally:
+            idle+=time.monotonic()-then
+
+    def report(method):
+        elapsed=round((time.monotonic()-started)*1000)
+        paused=round(idle*1000)
+        # 其余耗时含检测、识字和业务判定，不能统称为识字引擎耗时。
+        ctx.log(f"{label}  ·  {method} 共 {elapsed} 毫秒，取图与等待 {paused}，判读等 {elapsed-paused}")
+
     def confirmed(page):
         """初读、补读及代理只交还本次原图。菜单正文和上层提示须分别通过。"""
         if not detect(page):
@@ -1117,7 +1149,7 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
         if late is not None and late is ctx._frame and ctx.frame_epoch==ctx.focus_epoch:
             frame=late
         else:
-            frame=retrying.observe(ctx) if misses or late is not None else duel.sample(ctx)
+            frame=waiting(retrying.observe if misses or late is not None else duel.sample,ctx)
         late=None
         previous_sent=ctx.delivered
         # 判断这张图是否仍属于切页过程时用取帧时刻，OCR 耗时不能把旧画面变成超时证据。
@@ -1128,23 +1160,30 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
         try:
             if frame is None:
                 if region=="hourglass" or not misses and observed<ready_at:
-                    ctx.wait(.025)
+                    waiting(ctx.wait,.025)
                     continue
                 misses+=1
-                if not affairs.wait_read(ctrl,misses,static=static,deadline=until):
+                if not waiting(affairs.wait_read,ctrl,misses,static=static,deadline=until):
                     break
                 continue
             subset=None
             world=None
             if region:
                 if region=="hourglass":
+                    # 刚传送时常只显示整屏插画。探索栏缺席时，沙漏目标和旧奖励都无法成立。
+                    # 沿用原有进场观察期，末段仍照常检查冲突、重试和纠错。
+                    if (not misses and observed<until-11 and vars(ctrl).get("_travel_read")
+                            and not vision.exploration(frame)):
+                        vision.require_frame(frame)
+                        waiting(ctx.wait,.10)
+                        continue
                     if check_earlier_reward(ctx,frame,observe_only=True):
                         misses+=1
-                        if not affairs.wait_read(ctrl,misses,deadline=until,report=False):
+                        if not waiting(affairs.wait_read,ctrl,misses,deadline=until,report=False):
                             break
                         continue
                 if region in ("agenda","estate_hub") and (world:=vision.exploration(frame)) and confirmed(world):
-                    ctx.log(f"{label}  ·  快捷键核对 {(time.monotonic()-started)*1000:.0f} 毫秒")
+                    report("快捷键核对")
                     clicks.confirm(ctrl,frame=frame)
                     return world,frame
                 page=(fixed(frame,region,list_only=region=="materials" and not ctrl.paid)
@@ -1153,7 +1192,7 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
                 if region=="mode":
                     page=_simple_settings(frame,direct=page) if page and page.has("简化模式") else None
                 if page and confirmed(page):
-                    ctx.log(f"{label}  ·  局部核对 {(time.monotonic()-started)*1000:.0f} 毫秒")
+                    report("局部核对")
                     clicks.confirm(ctrl,frame=frame)
                     return page,frame
                 if region in ZONES and (misses or observed>=min(local_at,fallback)):
@@ -1164,12 +1203,12 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
                         raise RuntimeError("历练导航遇到其他交互")
                     # 模式行由检测器按标题、同行和唯一值核实，经典模式也是有效的初始读数。
                     if confirmed(subset):
-                        ctx.log(f"{label}  ·  分区核对 {(time.monotonic()-started)*1000:.0f} 毫秒")
+                        report("分区核对")
                         clicks.confirm(ctrl,frame=frame)
                         return subset,frame
                     local_at=time.monotonic()+.3
                 if not misses and observed<fallback:
-                    ctx.wait(.012)
+                    waiting(ctx.wait,.012)
                     continue
                 fallback=time.monotonic()+1.2
             if region=="hourglass":
@@ -1187,7 +1226,7 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
                 clicks.failed(ctrl,"blocked",frame=frame)
                 raise RuntimeError("历练导航遇到其他交互")
             if page is not subset and confirmed(page):
-                ctx.log(f"{label}  ·  扩大局部范围 {(time.monotonic()-started)*1000:.0f} 毫秒")
+                report("扩大局部范围")
                 clicks.confirm(ctrl,frame=frame)
                 return page,frame
             if dropdown and observed-dropdown[1]>=1.6:
@@ -1213,7 +1252,7 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
             incidents.signal(ctrl,"read",frame=frame if frame is ctx._frame else None,error=error)
             if (ctx.delivered==previous_sent and not misses and
                     (observed<ready_at or region=="hourglass" and not vision.exploration(frame))):
-                ctx.wait(.035)
+                waiting(ctx.wait,.035)
                 continue
             if ctx.delivered!=previous_sent:
                 raise
@@ -1227,13 +1266,13 @@ def wait_page(ctx, detect, label, *, timeout=None, region=None, missing=menu_rec
                 late=ctx._frame
                 continue
             if region=="hourglass" and (not vision.exploration(frame) or observed<until-11):
-                ctx.wait(.035)
+                waiting(ctx.wait,.035)
                 continue
             if not misses and observed<ready_at:
-                ctx.wait(.025)
+                waiting(ctx.wait,.025)
                 continue
         misses+=1
-        if not affairs.wait_read(ctrl,misses,static=static,frame=frame,deadline=until):
+        if not waiting(affairs.wait_read,ctrl,misses,static=static,frame=frame,deadline=until):
             break
     clicks.failed(ctrl,"timeout")
     last=vars(ctrl).get("_last_click")
@@ -1729,15 +1768,23 @@ def _gate_shortcuts(page,frame):
     return vision.Page((*page.labels,*missing)).safe()
 
 
+_ORDINARY_LANDINGS=frozenset(("sequence","hero","books","gear","hero_preview","book_preview",
+                              "gear_preview","repeat","daily_plan"))
+
+
 class EarlierReward(RuntimeError):
     """同一落点仍是前一场的领奖点，不属于本轮的入场或结算。"""
 
 
-def check_earlier_reward(ctx,frame,*,distant=False,observe_only=False):
+def check_earlier_reward(ctx,frame,*,distant=False,observe_only=False,waiting=False):
     """检查上一场奖励。返回真表示交互仍有漂移，调用方须丢掉本帧；确认旧奖励时仍抛出专用信号。"""
     from modules.dungeon.repeat import beacon
     try:
-        _probe_earlier_reward(ctx,frame,distant=distant,observe_only=observe_only)
+        if _probe_earlier_reward(ctx,frame,distant=distant,observe_only=observe_only):
+            # 未领的奖励还占着原副本是正常的等待状态。只有无法留在原场等待时才交给纠错。
+            if not waiting:
+                incidents.signal(ctx,"wrong_view",frame=ctx._frame)
+            raise EarlierReward("落点仍有上一场奖励，未代领或重新入场")
     except (beacon.PromptDrift,vision.TimedOverlay) as error:
         incidents.signal(ctx,"unstable",frame=getattr(ctx,"_frame",None),error=error)
         # 候选消失不会授权继续，调用方按传送或等沙漏的原时限重新观察。
@@ -1749,7 +1796,7 @@ def _probe_earlier_reward(ctx,frame,*,distant,observe_only):
     """核实快速移动后仍占着沙漏的旧奖励。distant 只在确认没有同名沙漏后检查远处光圈，不按键。"""
     from modules.dungeon.repeat import beacon
     if (vars(ctx).get("_replay_stage") or vars(ctx).get("_reward_opened")
-            or vars(ctx).get("task_id") not in ("sequence","hero","books","gear","repeat","single","daily_plan")
+            or (vars(ctx).get("task_id") not in _ORDINARY_LANDINGS and vars(ctx).get("task_id")!="single")
             or frame is None or not vision.exploration(frame)):
         return
     trip=vars(ctx).get("_travel_read")
@@ -1781,8 +1828,7 @@ def _probe_earlier_reward(ctx,frame,*,distant,observe_only):
         ctx.check()
         if not unchanged(fresh):
             raise beacon.PromptDrift("旧奖励复核期间窗口变化，重新观察")
-        incidents.signal(ctx,"wrong_view",frame=fresh)
-        raise EarlierReward("落点仍有上一场奖励，未代领或重新入场")
+        return True
     raise beacon.PromptDrift("旧奖励标记尚未稳定，丢弃原交互")
 
 
@@ -1802,19 +1848,20 @@ def _same_trial_gate(frame,name):
 
 
 def _wait_trial_gate(ctx,name):
-    """仅在无奖励试跑传送后观察上一场遗留的奖励。原地等同名沙漏回来，不触发交互或补发传送。"""
+    """普通本传送共用旧奖等待，返回可复用的落地图。只观察，不按 F、不代领、不重传。"""
     from modules.dungeon.repeat import beacon
     data=vars(ctx)
     row=data.get("_trial_row")
-    if (not row or row.stage!=name or ctx.task_id!="sequence" or ctx.paid or ctx.claim_attempted
-            or data.get("_replay_stage") or data.get("_reward_opened") or data.get("last_dungeon")
-            or any(data.get(k) is not None for k in ("_payment","_monthly","cost_token"))):
+    trip=data.get("_travel_read")
+    if (not trip or trip[2]!=name or row is not None and (row.stage!=name or ctx.task_id!="sequence")
+            or ctx.task_id not in _ORDINARY_LANDINGS
+            or data.get("_replay_stage") or data.get("_committing") or not clicks.navigation_clear(ctx)):
         return
-    trip=ctx._travel_read
     # 传送后先等探索快捷键和标志淡入。40 秒沿用材料落点的加载区间，超时仍由原导航复核。
     until=min(ctx.end,time.monotonic()+40)
     visible=None
     held=None
+    next_note=None
     phase=ctx.phase
     epoch=ctx.focus_epoch
     delivered=ctx.delivered
@@ -1839,17 +1886,35 @@ def _wait_trial_gate(ctx,name):
                 if visible is None:
                     visible=now
                 try:
-                    if check_earlier_reward(ctx,frame,distant=True,observe_only=True):
+                    if held is not None and (beacon.interaction(frame) or (
+                            (marker:=beacon.locate(frame)) and beacon.ring_center(frame,marker) is not None)):
+                        # 之前已经是相邻帧确认的旧奖。未消失时每轮只看一次，原沙漏另行复核。
+                        stable=misses=0
+                        if next_note is not None and now>=next_note:
+                            ctx.log(f"{name} · 旧奖励仍在，已等 {int(now-held)} 秒，继续观察入口")
+                            next_note=now+30
+                        ctx.wait(.8)
+                        continue
+                    if held is None and check_earlier_reward(ctx,frame,distant=True,observe_only=True,waiting=True):
                         stable=0
                         visible=None
                         misses+=1
                         if not affairs.wait_read(ctx,misses,deadline=until,report=False):
                             raise RuntimeError("旧奖励交互连续漂移，未自动移动")
                         continue
+                except (beacon.PromptDrift,vision.TimedOverlay) as error:
+                    # 横幅或 F 字样淡出时可能短暂缺笔，只补读同一落点，不重走传送。
+                    incidents.signal(ctx,"read",frame=frame,error=error)
+                    stable=0
+                    misses+=1
+                    if not affairs.wait_read(ctx,misses,deadline=until,report=False):
+                        break
+                    continue
                 except EarlierReward:
                     misses=0
                     if held is None:
                         held=now
+                        next_note=now+30
                         until=min(ctx.end,now+315)
                         ctx.phase="trial_gate_wait"
                         ctx.log(name+" · 上一场奖励还在，原地等沙漏恢复，不领取、不重传")
@@ -1857,7 +1922,8 @@ def _wait_trial_gate(ctx,name):
                 else:
                     # 仅同名入口的临时遮挡可留在本窗口补读。不能靠一次缺字清掉前一场奖励。
                     try:
-                        ready=held is None and now-visible>=2 or _same_trial_gate(frame,name)
+                        # 普通入口尚未见到旧奖时，把新图直接交给原落点判据，不额外重复读关名。
+                        ready=held is None and (row is None or now-visible>=2) or _same_trial_gate(frame,name)
                     except (beacon.PromptDrift,vision.TimedOverlay) as error:
                         incidents.signal(ctx,"read",frame=frame,error=error)
                         stable=0
@@ -1874,7 +1940,7 @@ def _wait_trial_gate(ctx,name):
                     misses=0
                     if held is None:
                         if ready:
-                            return
+                            return frame
                     else:
                         stable=stable+1 if ready else 0
                         if stable>=2:
@@ -1882,7 +1948,7 @@ def _wait_trial_gate(ctx,name):
                             if (epoch==ctx.focus_epoch==ctx.frame_epoch and frame is ctx._frame
                                     and not ctx.focus_pending.is_set()):
                                 ctx.log(f"{name} · 等待 {int(now-held)} 秒后已连续核实同名沙漏，继续本项")
-                                return
+                                return frame
                             stable=0
             else:
                 stable=0
@@ -1908,8 +1974,8 @@ def _wait_trial_gate(ctx,name):
             ctx.phase=phase
 
 
-class TravelUnavailable(RuntimeError):
-    """同名地图仅可追踪且已经安全退回。调用者可跳过这一行，不能据此换本消费。"""
+# 导航与任务层共用同一种正常跳过结果，保留原有导入入口。
+TravelUnavailable=menu_recovery.TravelUnavailable
 
 
 def _no_travel(page,frame):
@@ -2243,7 +2309,7 @@ def travel(ctx, name):
     if supplies.guidance_map(page,name,frame):
         leave_map(ctx,name)
         raise TravelUnavailable(name+"地图只有前往和追踪，已返回，未进本")
-    transfer(ctx,name,page,frame)
+    return transfer(ctx,name,page,frame)
 
 
 def transfer_target(frame,name):
@@ -2434,11 +2500,14 @@ def transfer(ctx,name,page,frame):
         if not still_here:
             try:
                 dungeon_recovery.check_return(ctx,name,initial=frame)
-                _wait_trial_gate(ctx,name)
+                landed=_wait_trial_gate(ctx,name)
+                action=vars(ctx).get("_last_click")
+                if (landed is not None and action and action.sent_at and action.phase==ctx.phase):
+                    ctx.log(f"{name} · 从快速移动到入口可用共 {time.monotonic()-action.sent_at:.1f} 秒")
+                return landed
             except menu_recovery.Unreadable as error:
                 clicks.failed(ctx,"read",error=error,pending=True)
                 raise RuntimeError("已发送快速移动，原落点仍未核实，不重传") from error
-            return
         if found:
             if same_map is not None and same_map is not frame:
                 retry=False
@@ -2658,7 +2727,7 @@ def _reach_once(ctx,name,initial,*,preview):
     if transferred:
         origin,epoch=ctx.game,ctx.focus_epoch
         previous_trip=vars(ctx).get("_travel_read")
-        travel(ctx,name)
+        landed=travel(ctx,name)
         trip=vars(ctx).get("_travel_read")
         # 只有当前函数刚刚复核过实战锻炼和快速移动，才允许用替代路标走一步。外部传入的四米提示无效。
         allow_track=(name==BOOK and trip is not None and trip is not previous_trip and trip[2]==BOOK
@@ -2667,7 +2736,7 @@ def _reach_once(ctx,name,initial,*,preview):
         page,frame=wait_page(ctx,lambda p: field.target(p,walk) or field.target(p,activate)
                              or allow_track and ctx.same_window_after_shift(origin,epoch) and tracked(p),
                              name+"沙漏",timeout=35,region="hourglass",missing=RuntimeError,
-                             initial=dungeon_recovery.landing_frame(ctx,name) if vars(ctx).get("_replay_stage") else None)
+                             initial=dungeon_recovery.landing_frame(ctx,name) if vars(ctx).get("_replay_stage") else landed)
     try:
         if transferred and allow_track and tracked(page):
             page,frame=_book_step(ctx,frame,trip,epoch,origin=origin)

@@ -57,8 +57,8 @@ class HotelController(desktop.Controller):
             self.hotel_judgment_frame=frame
         return frame
 
-    def diagnostic_frame(self):
-        """观察图不替换看护的临按凭据，只在本次任务内转给公共首错与点击观察。"""
+    def diagnostic_frame(self,*,for_click=False):
+        """普通点击在定位时就登记业务帧。临按检查和持键观察不替换原帧。"""
         if not getattr(self,'hotel_bound',None):
             return super().diagnostic_frame()
         self.check()
@@ -77,7 +77,7 @@ class HotelController(desktop.Controller):
         previous=vars(self).get('_last_click')
         awaiting=bool(previous and previous.task==self.task_id and previous.sent_at and not previous.finished
                       and previous.before+1==self.delivered and self.same_read_scope(previous.game,previous.epoch))
-        if (changed or awaiting) and not self.hotel_action and not self._watch.held.active:
+        if (for_click or changed or awaiting) and not self.hotel_action and not self._watch.held.active:
             frame=self._fresh_frame(observe_only=True)
         else:
             frame=self._pixels()

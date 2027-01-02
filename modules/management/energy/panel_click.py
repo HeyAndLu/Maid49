@@ -203,7 +203,8 @@ def operate(ctx,point,source,*,kind,original,result,locate,owner=None,known_bala
         until=retrying.static_window(ctx)
         # 初读前给原面板淡入淡出时间。等待与每轮取图都在松键之后，不重走点击或导航。
         # 精力和行程窗在松开 0.40 秒时实测都只有底板。打开时等文字淡入，关闭时仍走快读。
-        ctx.wait(.72 if kind=="open" else .40)
+        # 实机精力窗 0.72 秒时两键还在淡入，避免把半透明按钮交给整套补读。
+        ctx.wait((.92 if phase=="refill_open" else .72) if kind=="open" else .40)
         frame,value,unchanged=read_result(test_original=not attempt and user is not None)
         if value is None:
             clicks.failed(ctx,"same_page" if unchanged else "read",frame=frame)

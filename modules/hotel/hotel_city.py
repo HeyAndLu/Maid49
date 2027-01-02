@@ -42,6 +42,8 @@ def agenda(ctx):
     return title
 
 TAB='希尔伯特旅馆'
+NO_TAB='待办未显示旅馆入口'
+
 def hotel_tab(frame):
     """仅核顶部五栏中间的旅馆。城中漫游任务也有同名文本，绝不在列表内取点。"""
     if header(frame) not in ('城中漫游','历练','假想实验','作战范式'):
@@ -57,6 +59,17 @@ def hotel_tab(frame):
     point=(int(item.x),max(y-half//2,min(239,y+half//2)))
     return layout.Control(TAB,point,(l,y-half,r,y+half+1))
 
+def _daily_tab(frame):
+    """优先找旅馆。只有实见第三栏被作战范式占用时才能跳过，空白和漏字照常补读。"""
+    target=hotel_tab(frame)
+    if target or header(frame) not in ('城中漫游','历练','作战范式'):
+        return target
+    # 1080p 三栏待办的第三栏与五栏待办的旅馆共用位置。只读页签带，不采信下方任务文案。
+    third=page_label(frame,'作战范式',(836,192,1100,283))
+    if third and not page_label(frame,TAB,(244,192,1664,283)) and vision.clear(frame):
+        return NO_TAB
+
+
 def tab(ctx):
     """在已打开的待办进入旅馆资料卡，打开后仍待核实前往按钮。"""
     j=ctx.journal
@@ -65,7 +78,20 @@ def tab(ctx):
         if title==TAB:
             return
         insist(title and not j.pending,'待办切栏前缺少有效标题')
-        click(ctx,'city_tab',hotel_tab,'待办事项 · 查看希尔伯特旅馆页签')
+        caption='待办事项 · 查看希尔伯特旅馆页签'
+        if hasattr(ctx,'_daily_hotel_row') and not (j.active or j.broken or j.deferred() or j.interposed or j.relocation):
+            from modules.hotel.hotel_actions import send_located
+            epoch=ctx.focus_epoch
+            choice=stable(ctx,_daily_tab,frames=1,transition=True,for_click=True)
+            insist(choice is not None,'待办未认清旅馆或第三栏，已补读，保留本号余项')
+            if choice==NO_TAB:
+                ctx.check()
+                insist(ctx.hotel_window_ok() and not j.pending,'待办原窗口或旅馆记录已变化')
+                return NO_TAB
+            # 复用刚定位的本帧按钮。真正发送和临按仍走公共输入，不能把布局结论当成点击目标。
+            send_located(ctx,'city_tab',hotel_tab,caption,'',choice,epoch)
+        else:
+            click(ctx,'city_tab',hotel_tab,caption)
     insist(stable(ctx,lambda f:TAB if header(f)==TAB else None,seconds=9,frames=1,transition=True),'等待旅馆栏目')
     confirm(ctx,'city_tab','待办事项 · 希尔伯特旅馆')
 
@@ -326,7 +352,8 @@ def _travel(ctx):
     for stage in ('首发','补点','重走'):
         if j.pending!='city_card':
             insist(stage!='补点' and ctx.journal is j and task()==original,'旅馆原任务已变，未重走')
-            tab(ctx)
+            if tab(ctx)==NO_TAB:
+                return NO_TAB
             if getattr(ctx,'hotel_weekly',False) and not j.active:
                 # 卡片只有在本次任务真实切到本号旅馆页后才读取。缺字无需阻塞导航，大厅左栏可以补足。
                 from modules.hotel.hotel_lobby import week_pair
@@ -433,8 +460,8 @@ def enter(ctx):
         insist(status,'周报关闭已发，等候核对旅馆大厅')
         confirm(ctx,'weekly_back',status)
         return status
-    if j.pending!='city_f':
-        _travel(ctx)
+    if j.pending!='city_f' and _travel(ctx)==NO_TAB:
+        return NO_TAB
     if not j.pending:
         # 第49、50局传送后首按未切页，原页重新交互按住 150 毫秒即生效。首按采用相同采样长度。
         press(ctx,'city_f',carriage,'interact',.15)

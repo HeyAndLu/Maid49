@@ -52,11 +52,12 @@ def relocated(ctx,previous,epoch):
 
 
 def confirmed(ctx,probe,*,initial=None,deadline=None,same=None,pause=.10,code="read",
-              ready=None,failed=False,count=2,waiting=None,handoff=None):
+              ready=None,failed=False,count=2,waiting=None,handoff=None,transition_until=None):
     """probe 只读一帧并返回业务证据，None 表示缺字。same 要求同轮连续 count 帧通过，返回最后证据。
 
     ready 用于单帧已满足的独立证据。failed 表示调用方已记录初读失败，直接开始公共补读。
-    waiting 只标记当前可证实的正常过场，不增发轮次。实际缺读仍在发生的第一帧上报。
+    waiting 只标记当前可证实的正常过场。已知结束时刻可传 transition_until，不重置原任务期限。
+    正常过场不消耗缺读轮次。实际缺读仍在发生的第一帧上报。
     handoff 仅限两份有效证据之间的已知过渡。第二帧作新起点，最多再读一帧，仍需相邻同态。
     已识别的冲突、账号与收据保护由判据直接抛出。首轮使用给定现场或新帧，后续轮次只取观察帧。
     """
@@ -99,7 +100,9 @@ def confirmed(ctx,probe,*,initial=None,deadline=None,same=None,pause=.10,code="r
         changed=False
         transition=False
         follow=count==2 and handoff is not None
-        for index in range(count+int(follow) if same is not None else 1):
+        index=0
+        required=count+int(follow) if same is not None else 1
+        while index<required:
             if deadline is not None and time.monotonic()+(pause if index else 0)>=deadline:
                 return None
             if index:
@@ -123,14 +126,24 @@ def confirmed(ctx,probe,*,initial=None,deadline=None,same=None,pause=.10,code="r
                 value=probe(frame)
                 # 交互提示、价签或领取动画正在交替时，在同一首读里短轮询。
                 # 不拼接跨过场的两张凭据，也不把动画记作一次延迟重试。
-                if not index and value is None and waiting is not None:
-                    for _ in range(4):
-                        if (frame is None or frame is not ctx._frame or not waiting(frame)
-                                or deadline is not None and time.monotonic()+.09>=deadline):
+                if value is None and waiting is not None and (not index or transition_until is not None):
+                    # 已确认回血横幅等过场时，沿用调用方的原观察窗口。旧版每四帧
+                    # 扣掉一次公共重试，横幅未消失就开始整秒等待。其余业务仍只短读四次。
+                    window=min(transition_until,ctx.end) if transition_until is not None else None
+                    polls=4 if window is None else max(0,int((window-time.monotonic())/.09)+1)
+                    for _ in range(polls):
+                        if (frame is None or frame is not ctx._frame
+                                or window is not None and time.monotonic()>=window
+                                or deadline is not None and time.monotonic()+.09>=deadline
+                                or not waiting(frame)):
                             break
                         if not check_scope():
                             initial=None
                             break
+                        # 第二帧被回血提示挡住时丢弃上一帧。新的相邻证据从遮挡过后起算。
+                        if index:
+                            index=0
+                            previous=initial=None
                         ctx.wait(.09)
                         frame=retrying.observe(ctx)
                         if not check_scope() or frame is None or frame is not ctx._frame or ctx.frame_epoch!=epoch:
@@ -143,7 +156,8 @@ def confirmed(ctx,probe,*,initial=None,deadline=None,same=None,pause=.10,code="r
                     initial=None
                     break
                 if value is None or frame is not ctx._frame:
-                    transition=bool(value is None and frame is not None and frame is ctx._frame and waiting and waiting(frame))
+                    transition=bool(transition_until is None and value is None and frame is not None
+                                    and frame is ctx._frame and waiting and waiting(frame))
                     break
                 if deadline is not None and time.monotonic()>=deadline:
                     return None
@@ -153,12 +167,14 @@ def confirmed(ctx,probe,*,initial=None,deadline=None,same=None,pause=.10,code="r
                     if not same(previous,value):
                         if follow and index==1 and handoff(previous,value):
                             previous=value
+                            index+=1
                             continue
                         changed=True
                         break
                     if index>=count-1:
                         return value
                 previous=value
+                index+=1
             except vision.TimedOverlay as exc:
                 error=exc
                 break

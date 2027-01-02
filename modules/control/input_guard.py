@@ -544,6 +544,9 @@ class Watch:
 
     def note_block(self,reason,frame=None,error=None,*,click=False,releasing=False,**details):
         """保存首次拒绝的帧引用。回调线程、持键和提交期间绝不写图或重新取屏。"""
+        if getattr(getattr(self.ctx,"run_record",None),"_private_login",False):
+            frame=None
+            details["text_only"]=True
         if self.pending_scene is None:
             # 旅馆的 changed 也会回报同一异常。统一归因，避免同一拒绝以两类原因重复留图。
             if reason in ("motion","blocked") and not releasing and not details.get("delivery_unknown"):
@@ -1168,6 +1171,7 @@ class Watch:
                 self.discard()
                 raise screen_guard.LessonChanged("教学按钮暂时不清，未发送，交回本页重读") from exc
             if (screen_guard.local_relocation(ctx)
+                    or ctx.phase=="account_switch" and clicks.unsent(ctx,self.pending_click())
                     or screen_guard.table_intent(ctx) and clicks.unsent(ctx,self.pending_click())
                     and not ctx.claim_attempted and not self._result_pending()):
                 self.discard()
@@ -1384,7 +1388,7 @@ class Watch:
             raise error
         # 预检可重建的动作须具备对应业务凭据。其他静态动作只允许在已证明的悬停阶段复核。
         required={"mail_claim":"_mail_read","stage_claim":"_stage_reward","coffee_claim":"_coffee_claim_point",
-                  "reward_select":"reward_option","estate_dispatch":"_assist_rows","assist_close":"_assist_rows",
+                  "reward_select":"reward_option","estate_dispatch":"_assist_origin","assist_close":"_assist_close",
                   "book_enter":"_dungeon_entry","hero_enter":"_dungeon_entry","gear_enter":"_dungeon_entry",
                   "material_enter":"_dungeon_entry","book_again":"_again","case_party":"_case_party"}
         if ctx.phase in required and state.get(required[ctx.phase]) is None:
@@ -1434,7 +1438,7 @@ class Watch:
         if preparing and ctx.phase!="case_party":
             self.note_block("blocked",failed_frame,error,click=True)
         keys=("_payment","coffee_ticket","_coffee_claim_point","_coffee_opened","_stage_reward",
-              "_assist_rows","_assist_origin","_pass_scope","_pass_notice","_mail_read","reward_option",
+              "_assist_close","_assist_origin","_pass_scope","_pass_notice","_mail_read","reward_option",
               "_pass_receipt","_sent","_round_owner","_case_replay",
               "_coffee_delivered","_reward_quote","_dungeon_entry","_again","last_dungeon",
               "ledger","energy_session","run_record","_coffee_original","_peak_one","case_entry","case_order","_case_party",
@@ -2253,6 +2257,8 @@ class Watch:
                 offset=getattr(exc,"_nav_offset",None)
                 if (offset is not None and click.point is not None and not click.restricted and not click.retries
                         and proof is not None and (proof.kind=="局部导航" and proof.target==click.point
+                            or vars(ctx).get("_menu_mark") is not None and submitted
+                            and submitted[2] is ctx._menu_mark and proof.kind==click.phase==ctx.phase
                             or proof.kind=="竞秘包厢" and submitted and isinstance(submitted[2],_RoomReview)
                             and submitted[2].action is click and submitted[2].frame is frame)
                         and target==game.point(*click.point) and frame is not proof.frame):
@@ -2420,7 +2426,7 @@ class Watch:
                     or state.get("_payment") is not None or state.get("cost_token") is not None):
                 raise retrying.FrameChanged("原日常动作、账号或待核票已经变化，未发送")
             if proof.phase=="dismiss":
-                issued=marker.issued
+                issued=marker.gift_source
                 close=getattr(marker,"gift_close",None)
                 # 补关只允许接在本票第一下关闭之后，不能跳过未确认的领取。
                 if (not marker.same_run(ctx) or pending[0] is not marker.ticket
@@ -2661,7 +2667,7 @@ class Watch:
                     or self.review_frame is None or self.review_frame is proof.frame):
                 self.fail("unknown")
             menu_key=desktop.wc.VK_LBUTTON
-        only={"menu":desktop.KEYS["esc"],"menu_return":menu_key,
+        only={"menu":desktop.KEYS["esc"],"menu_return":menu_key,"account_switch":desktop.wc.VK_LBUTTON,
               "lesson_card":desktop.wc.VK_LBUTTON,
               "coffee_recover":desktop.KEYS["esc"] if proof.kind=="营业暂歇" else desktop.wc.VK_LBUTTON,
               "coffee_end":desktop.KEYS["esc"] if proof.kind=="咖啡暂停" else desktop.wc.VK_LBUTTON,
@@ -2746,7 +2752,8 @@ class Watch:
         if proof.phase in screen_guard._DAILY_ACTIONS:
             if (not isinstance(proof,screen_guard._DailyProof) or code!=desktop.wc.VK_LBUTTON
                     or self.target!=cursor or self.target!=self.ctx.game.point(*proof.target)
-                    or self.review_frame is None or self.review_frame is proof.frame or not proof.bound(self.ctx)):
+                    or not proof.bound(self.ctx)
+                    or proof.phase!="assist_close" and (self.review_frame is None or self.review_frame is proof.frame)):
                 raise retrying.FrameChanged("行录或地产的原票、窗口或落点已变化，未点击")
         if isinstance(proof,screen_guard._PrecisionExit):
             if (code!=desktop.KEYS["esc"] or len(submitted)!=3 or submitted[2] is not proof.binding

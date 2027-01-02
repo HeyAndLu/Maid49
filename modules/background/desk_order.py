@@ -14,12 +14,14 @@ from modules.management.resources import energy_clock as ec
 from modules.daily_rewards import footprints
 from modules.combat import profiles
 from modules.control import safety
+from modules.session.account import profiles as account_profiles
 
 # 发送、接单和执行各自核时。只在本地交接已接单的原客户端时扣除一次实测读盘。
 MAX_AGE=180000
 # 工具开关和未启动的「打开游戏」都不含任务参数。只有 job 会携带完整的本轮快照。
 COMMANDS=frozenset(("open","panel","tools","job","version","approve","proof","inspect","close"))
 SWITCHES=("story","battle","in_task")
+ROTATION_FLAGS=("read_only","current_first","skip_errors","return_first")
 PARTIAL={"skipped":"有跳过","remaining":"有余项","remaining_skipped":"有余项和跳过"}
 # 旅馆只比较本单选择，模式和主题上限共用任务入口的定义。
 HOTEL_FIELDS=tuple(f.name for f in fields(tasks.Settings) if f.name.startswith("hotel_"))
@@ -156,6 +158,17 @@ def check_hotel_handoff(detail,settings):
         require(type(value) is type(raw[name]) and value==raw[name],"旅馆目标或续玩许可已变化，请重新确认")
 
 
+def _check_rotation(body,read_only):
+    """整批只运行一次。账号取自批内各条，读数轮换不能附带领取或执行计划的许可。"""
+    raw=body["settings"]
+    require(raw["profile"]==ec.AUTO and raw["switch_id"]=="" and raw["plan_owner"] is None
+            and raw["required_profile"] is None and raw["resume"] is False
+            and raw["footprints"] is (not read_only) and (not read_only or raw["auto_monthly"] is False),
+            "轮换模式和账号、领取设置不一致，请重新确认。")
+    require(body["trial"] is None and all(body[k] is False for k in ("long","finish","recover","estate")),
+            "账号轮换不能附带试跑、自动续接或其他账号的处理状态。")
+
+
 def freeze(app,key,plan,settings,trial,style,recover,long,finish_stuck,authorized_day):
     """将已确认的任务锁定在内存中，返回与 Tk 控件脱离的快照，不读取任何游戏画面。"""
     today=ec.day(int(time.time()))
@@ -167,7 +180,11 @@ def freeze(app,key,plan,settings,trial,style,recover,long,finish_stuck,authorize
           "settings":asdict(settings),"trial":None if trial is None else [asdict(row) for row in trial],
           "style":asdict(style),"recover":recover,"long":long,"finish":finish_stuck,
           "estate":app.estate_sent.is_set(),"tools":switches(app),"day":authorized_day.isoformat()}
-    if key=="hotel":
+    if key=="rotation":
+        # 保留已冻结的 Batch，到实际发送时才用本次连接的标记构造白名单报文。
+        body["estate"]=False
+        _check_rotation(body,plan.read_only)
+    elif key=="hotel":
         # 只收窄本次传输副本，不修改本人保存的开关或其他任务设置。
         body["settings"]["auto_monthly"]=False
         body["recover"]=False
@@ -257,6 +274,53 @@ def read_state(data):
     return data
 
 
+def _switch_tag(token,salt):
+    """分身只收本连接的临时标记。认证资料和本机条目号都留在同一 Windows 用户下。"""
+    return hashlib.sha256((salt+"|switch|"+token).encode("utf-8")).hexdigest()
+
+
+def _rotation_packet(batch,salt):
+    """只发临时标记和已确认的本号计划，不直接序列化带有本机选择号的 Batch 或 Entry。"""
+    packet={name:getattr(batch,name) for name in ROTATION_FLAGS}
+    packet["entries"]=[{"tag":_switch_tag(item.token,salt),"number":item.number,
+                        "plan":None if item.plan is None else asdict(item.plan)} for item in batch.entries]
+    return packet
+
+
+def _rotation_fields(body):
+    """只校验线路上的标记和计划。整包由管道限制字节数，过期单到此为止，不查账号库。"""
+    plan=exact(body["plan"],("entries",*ROTATION_FLAGS))
+    flags(plan,ROTATION_FLAGS)
+    _check_rotation(body,plan["read_only"])
+    require(type(plan["entries"]) is list and plan["entries"],"本次轮换没有选中账号。")
+    records=[]
+    seen=set()
+    for entry in plan["entries"]:
+        exact(entry,("tag","plan","number"))
+        require(type(entry["number"]) is int and entry["number"]>0,"请重新读取账号列表序号。")
+        tag=entry["tag"]
+        require(type(tag) is str and safety.DIGEST.fullmatch(tag) and tag not in seen,
+                "轮换账号标记无效或重复，请重新选择。")
+        seen.add(tag)
+        require((entry["plan"] is None)==plan["read_only"],"轮换模式与本号计划不符。")
+        records.append((tag,None if plan["read_only"] else _plan(entry["plan"]),entry["number"]))
+    return tuple(records),{name:plan[name] for name in ROTATION_FLAGS}
+
+
+def _local_rotation(plan,salt,settings):
+    """接单前一次核对整批绑定，按原顺序恢复。任一标记失效都不猜号或下发部分任务。"""
+    from modules.management.daily_plan import rotation
+    from modules.session.account.vault import resolve_tags
+    records,options=plan
+    tags=tuple(tag for tag,_,_ in records)
+    tokens=resolve_tags(tags,lambda token:_switch_tag(token,salt))
+    entries=tuple(rotation.Entry(token=token,plan=item,number=number)
+                  for token,(_,item,number) in zip(tokens,records,strict=True))
+    batch=rotation.Batch(entries=entries,**options)
+    rotation.validate(batch,settings)
+    return batch
+
+
 def outgoing(data,salt):
     """仅在已核实的新连接中生成发送副本，本地所选余项号替换为一次性标记。"""
     current(data)
@@ -264,8 +328,13 @@ def outgoing(data,salt):
         return data
     body=dict(data["detail"])
     _check_hotel(body)
+    if body["key"]=="rotation":
+        body["plan"]=_rotation_packet(body["plan"],salt)
     settings=dict(body["settings"])
-    settings["required_profile"]=slot_tag(settings["required_profile"],salt)
+    for name in ("required_profile","plan_owner"):
+        settings[name]=slot_tag(settings[name],salt)
+    if settings["switch_id"]:
+        settings["switch_id"]=_switch_tag(settings["switch_id"],salt)
     body["settings"]=settings
     return dict(data,detail=body)
 
@@ -302,14 +371,22 @@ def packet_fields(data):
     _check_hotel(value)
     raw["battle"]=_battle(raw["battle"])
     require(type(raw["profile"]) is str)
+    require(type(raw["switch_id"]) is str and (not raw["switch_id"] or
+            key in account_profiles.BOUND_JOBS and raw["profile"]==ec.AUTO
+            and safety.DIGEST.fullmatch(raw["switch_id"])))
     tag=raw["required_profile"]
     require(tag is None or type(tag) is str and safety.DIGEST.fullmatch(tag))
+    owner=raw["plan_owner"]
+    require(owner is None or (key=="daily_plan" and raw["profile"]==ec.AUTO and not raw["switch_id"]
+                              and tag is None and type(owner) is str and safety.DIGEST.fullmatch(owner)))
     trial=None if value["trial"] is None else _rows(value["trial"])
     require(not value["finish"] or value["long"])
     require(key=="daily_plan" or not value["long"] and tag is None)
     require(key=="sequence" or trial is None)
     if key=="daily_plan":
         plan=_plan(plan)
+    elif key=="rotation":
+        plan=_rotation_fields(value)
     elif key=="sequence":
         plan=seq(plan,len(tasks.sequence.ORDER))
     elif key=="repeat":
@@ -334,12 +411,18 @@ def decode(data,salt):
     raw=value["settings"]
     # 必须与本机已保存的开关一致，不能由远端任务临时关闭识别或跨库载入余项。
     ec.check_mode(raw["profile"],safety.load())
-    raw["required_profile"]=local_slot(raw["required_profile"],salt,raw["profile"])
+    for name in ("required_profile","plan_owner"):
+        raw[name]=local_slot(raw[name],salt,raw["profile"])
+    if raw["switch_id"]:
+        from modules.session.account.vault import resolve_tag
+        raw["switch_id"]=resolve_tag(raw["switch_id"],lambda token:_switch_tag(token,salt))
     settings=tasks.Settings(**raw)
     if key=="daily_plan":
         from modules.management.daily_plan import daily_runner
         daily_runner.validate(plan,settings)
         require(not value["long"] or settings.focus_game and not settings.required_profile)
+    elif key=="rotation":
+        plan=_local_rotation(plan,salt,settings)
     elif key=="sequence":
         if trial is not None:
             tasks.prepare_trial(plan,trial,settings)
@@ -347,7 +430,7 @@ def decode(data,salt):
             require(bool(plan) and tasks.sequence.ordered(plan)==plan)
     elif key=="repeat":
         tasks.repeat.validate(plan,stage=settings.repeat_stage)
-    return dict(value,settings=settings)
+    return dict(value,plan=plan,settings=settings)
 
 
 @lru_cache(maxsize=1)

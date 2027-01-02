@@ -80,9 +80,8 @@ def _confirm_enter(ctx,fresh,point):
                 raise TitleChanged("临按时右侧登录菜单变化，未点击")
             page=full
         actual=field._wake_from_menu(page,fresh,menu)
-        if vars(ctx).get("_entry_measured") and (not actual or not actual.bounds):
-            # 首帧是实测英文。临按字样淡出时只撤回，不能退化成右栏推导的无字唤醒。
-            raise TitleChanged("开始按钮暂未读清，撤回本次落点",button=True)
+        # 开始行周期性淡出。新帧仍是同一已登录菜单、原点仍在本帧有效范围时，
+        # 无需再要求前后两次 OCR 同时读全英文。验证、更新和其他控件仍由本帧排除。
         if not retained(actual):
             raise TitleChanged("开始位置已变化，重新定位后再按")
         confirm_cursor()

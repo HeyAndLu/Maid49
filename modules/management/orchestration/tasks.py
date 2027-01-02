@@ -3,7 +3,7 @@ import threading
 import time
 from contextlib import ExitStack
 from types import SimpleNamespace
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 
 from modules.control import desktop
 from modules.hotel.hotel_routes import KEEP_LEAD, LEADS
@@ -16,6 +16,7 @@ from modules.management.energy import energy
 from modules.dungeon.repeat import supplies, repeat
 from modules.recovery import incidents, supervisor as recovery
 from modules.session.navigation import activities
+from modules.session.account import profiles as account_profiles
 from modules.combat import lineup, profiles
 from modules.dungeon import tiers
 from modules.session.navigation import panels
@@ -116,9 +117,19 @@ class Settings:
     hotel_reserve:int=0
     coffee_auto:bool=False
     hotel_lead:str=KEEP_LEAD
+    # 只携带本次选中的随机条目标记。原号、备注、登录名和密码都不进入任务参数。
+    switch_id:str=""
+    # 仅限定普通计划的归属，不代表已核号，也不含登录、切号或恢复余项的权限。
+    plan_owner:str|None=field(default=None,repr=False)
 
     def __post_init__(self):
         """提前校验界面和命令行传来的档位与开关，不能借布尔值或空字符串绕过。"""
+        if type(self.switch_id) is not str:
+            raise ValueError("请选择本机账号。")
+        if self.switch_id:
+            from modules.session.account.vault import valid_token
+            if self.profile!=energy_clock.AUTO or not valid_token(self.switch_id):
+                raise ValueError("请打开识别 UID 并重新选择账号。")
         if type(self.balance_only) is not bool:
             raise ValueError("余额快速读取开关无效")
         if type(self.vine_finish_free) is not bool:
@@ -172,6 +183,10 @@ class Settings:
         if type(self.profile) is not str or self.profile not in ("",*energy_clock.PROFILES):
             raise ValueError("请选择账号记录方式")
         energy_clock.verify_slot(self.profile,self.required_profile)
+        if self.plan_owner is not None:
+            if (self.profile!=energy_clock.AUTO or energy_clock.owner_mode(self.plan_owner)!=self.profile
+                    or self.switch_id or self.required_profile is not None):
+                raise ValueError("请重新选择本次个人计划的账号。")
         if type(self.vine_focus) is not bool:
             raise ValueError("红藤失焦续局必须是开关")
         object.__setattr__(self,"gear_stage",gear.resolve(self.gear_stage))
@@ -319,15 +334,20 @@ def execute(task_id, stop, log, focus_wait=20, plan=None, recover=False, setting
         raise ValueError("红藤推关跳过行程报价，不和首局引导或单局领奖合用")
     if settings.vine_chapter>1 and settings.tutorial_clues:
         raise ValueError("首局教学仅适用于红蔷薇第一关")
-    if settings.required_profile is not None and task_id!="daily_plan":
-        raise ValueError("余项记录只能用于今日计划")
-    if settings.required_profile is not None:
-        # 与 routine_cycle 入口一致，余项绑定在预检和处理月卡之前就须生效。
-        if expected_account not in (None,settings.required_profile):
-            raise ValueError("日常余项与本次指定账号不符，未进行预检")
-        expected_account=settings.required_profile
+    if settings.switch_id:
+        if task_id not in account_profiles.BOUND_JOBS or trial_rows is not None or settings.resume:
+            raise ValueError("请从账号管理或今日计划选择账号。")
+        from modules.session.account.vault import target
+        expected_account=target(stop,settings,expected_account)
+    owner=settings.required_profile or settings.plan_owner
+    if owner is not None:
+        # 普通计划与余项都复用启动时的实读。只有 required_profile 会要求今日余项凭据。
+        if task_id!="daily_plan" or expected_account not in (None,owner):
+            raise ValueError("本次计划与指定账号不符，请重新选择今日计划。")
+        expected_account=owner
     if expected_account is not None:
         if (settings.profile not in energy_clock.TRACKED or not (task_id=="daily_plan" and type(plan) is daily_plan.Plan
+                or task_id in account_profiles.BOUND_READS and settings.switch_id
                 or weekly and case_order is not None)):
             raise ValueError("跨阶段账号核对需要沿用日常或周本的记录方式")
         energy_clock.verify_slot(settings.profile,expected_account)

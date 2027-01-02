@@ -334,12 +334,17 @@ def _sync_daily(ctx,view,meter,*,stable=False,overview=False):
     progress=None
     # 还有本轮可领奖励时，后继页会给出新读数。只在收尾或单独更新时补任务列。
     if overview or not stable or meter is None or not meter.ready:
-        progress=routine.energy_progress(view.page,view.frame)
-        if progress is None:
+        title=routine.progress_title(view.page,view.frame)
+        clipped=routine.progress_clipped(view.page,title)
+        if title and not clipped:
+            progress=routine.energy_progress(view.page,view.frame,title=title)
+        if progress is None and not clipped:
             page=_progress_page(view)
-            progress=routine.energy_progress(page,view.frame)
-            if progress is None and (routine.progress_title(page,view.frame)
-                                     or routine.progress_title(view.page,view.frame)):
+            found=routine.progress_title(page,view.frame)
+            clipped=routine.progress_clipped(page,found or title)
+            if found and not clipped:
+                progress=routine.energy_progress(page,view.frame,title=found)
+            if progress is None and (found or title) and not clipped:
                 incidents.signal(ctx,"read",frame=view.frame)
     if view.frame is ctx._frame and (meter is not None or progress is not None):
         session.activity(ctx,meter,progress,confirmed=stable and meter is not None,source=view.frame)
@@ -354,7 +359,7 @@ def _gift_source(ctx,scope):
     """只允许本次已送达的免费原票解释透明背景。当前步骤不能有另一笔在途输入。"""
     if not ctx or not scope or not scope.ticket or not scope.same_run(ctx):
         return False
-    original=scope.issued
+    original=scope.gift_source
     last=vars(ctx).get("_last_click")
     pending=ctx.ledger.pending()
     if (not original or not original.restricted or not original.attempted or not original.sent_at
@@ -852,12 +857,12 @@ def _navigate(ctx,view,action):
             ctx.click(*fresh)
 
 
-def _dismiss(ctx,view,scope):
+def _dismiss(ctx,view,scope,*,card=None):
     """领取与关闭分别核实。首次完整发奖即撤销领取补点，仍在原发奖层时只核实关闭。"""
     if not _gift_source(ctx,scope):
         clicks.failed(ctx,"receipt",frame=view.frame,pending=True)
         raise RuntimeError("发奖层未对应本次已发原票，未关闭")
-    target=_target(view,"dismiss")
+    target=card or _target(view,"dismiss")
     point=_navigation_point("dismiss",target,view.frame)
     if not point:
         clicks.failed(ctx,"read",frame=view.frame,pending=True)
@@ -869,6 +874,9 @@ def _dismiss(ctx,view,scope):
     ctx._daily_gift=scope
     def close_target(frame):
         source=vision.recognized(frame)
+        if card is not None:
+            from modules.daily_rewards import stages
+            return stages.card_continue(source,frame) if _gift_source(ctx,scope) else None
         if scope.ticket.name=="passbook":
             from modules.daily_rewards import passbook
             page=passbook.receipt_page(ctx,frame,source)
@@ -925,6 +933,28 @@ def _receipt(ctx,view,previous,dismissed,*,scope=None):
     if page.blocking_notice():
         clicks.failed(ctx,"blocked",frame=view.frame)
         raise RuntimeError("日常回执中出现其他提示，未继续操作")
+    if (previous is not None and not dismissed and scope and scope.ticket.name=="stages"
+            and scope.issued and scope.issued.phase=="stage_claim" and scope.card_continue is None):
+        # 「继续」只推进已经送达的本笔奖励。它既不是到账凭证，也不授权重按单项。
+        if scope.showing_card and page.obtained() and _complete_gift(page):
+            if not scope.gift_close or not _gift_source(ctx,scope):
+                clicks.failed(ctx,"receipt",frame=view.frame,pending=True)
+                return False
+            scope.card_continue=scope.gift_close
+            scope.gift_close=None
+            scope.showing_card=False
+            scope.miss_sample=None
+        elif not page.has("已获得","阶段计划"):
+            from modules.daily_rewards import stages
+            card=stages.card_continue(page,view.frame)
+            if card:
+                scope.claim_changed=True
+                if not scope.showing_card:
+                    ctx.log("阶段计划 · 展示新卡，继续查看到账提示")
+                    scope.showing_card=True
+                if not scope.gift_close or missed(ctx,scope,view.frame,scope.gift_close):
+                    _dismiss(ctx,view,scope,card=card)
+                return False
     if page.obtained():
         if previous is None:
             incidents.signal(ctx,"blocked",frame=view.frame)
@@ -1113,7 +1143,8 @@ def _retry_daily(ctx,scope,view,identity,button,*,baseline=None):
             return False
         _safe(page)
         if meter:
-            target=identity.button(image) if rewards.read(image,page)==identity else None
+            fresh=rewards.read(image,page)
+            target=fresh.button(image) if identity.same_gifts(fresh) else None
             # 除了同档实测图标内区，还要核原落点确实位于本帧亮灯礼物上。
             return bool(target and target.x-19<=point[0]<target.x+19 and target.y-20<=point[1]<target.y+20
                         and rewards._light(image,point[1],x=point[0])=="ready")
@@ -1361,8 +1392,9 @@ def _reward_target(frame,identity,button):
         return None
     if isinstance(identity,rewards.Meter):
         current=rewards.read(frame,page)
-        target=current.button(frame) if current==identity else None
-        return (current,target) if target and target.text==button.text else None
+        # 明确未发才走这里。重定位比较同一档礼盒，不让滚动中的总分成为按钮身份。
+        target=current.button(frame) if current and current.ready[:1]==identity.ready[:1] else None
+        return (current.ready[0],target) if target and target.text==button.text else None
     try:
         marks=_row_marks(frame,page)
         current=_task_rows(frame,page,marks)
@@ -1518,17 +1550,18 @@ def _meter(ctx,initial,previous,*,scope=None,observe_only=False):
                 last_gap=gap
             continue
         if previous is not None:
-            if current!=previous:
+            # 实机一次合领五档时，总分仍从 107 滚到 210。只有原档变勾才结清。
+            if current.received_from(previous):
                 scope.claim_changed=True
-            if current.score!=previous.score or not set(previous.opened)<=set(current.opened):
-                # 弹窗淡出时旧勾或积分可连续缺失。只在原回执预算内补读，矛盾帧不参与结清。
-                clicks.failed(ctx,"receipt",frame=view.frame,pending=True)
-                continue
-            if previous.ready[0] not in current.opened:
-                clicks.failed(ctx,"receipt",frame=view.frame,pending=True)
-                if not dismissed and current==previous:
-                    _retry_daily(ctx,scope,view,current,current.button(view.frame))
-                continue
+                if current.score!=previous.score:
+                    ctx.log(f"足迹 · 第 {previous.ready[0]} 分档已打勾，活跃 {previous.score} → {current.score}，按当前画面同步")
+                return view,current
+            if not current.same_gifts(previous):
+                scope.claim_changed=True
+            clicks.failed(ctx,"receipt",frame=view.frame,pending=True)
+            if not dismissed and not scope.claim_changed:
+                _retry_daily(ctx,scope,view,current,current.button(view.frame))
+            continue
         return view,current
 
 
@@ -1582,7 +1615,7 @@ def _footprints(ctx,initial,*,paired=False):
                 incidents.signal(ctx,"daily",frame=view.frame)
                 raise RuntimeError("足迹原档的实际落点未确认，未点击")
             break
-        # button 已在本帧核过五档和本档亮灯，临按仍由 same_reward 以新图复核原档。
+        # 正常用本帧核过的亮灯档。只有明确未发或原档未变时才重定位。
         ctx.check()
         ctx.log(f"漫游 {current.score} 分，核实第 {current.ready[0]} 分档亮灯")
         ctx.phase="daily_claim"
@@ -1687,7 +1720,13 @@ def sync_overview(ctx,frame,page,title):
             # 已换帧时让上层重新取得当前历练标题，不能凭最早那张图宣布已到达。
             return frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch
     ctx.phase="roam"
-    meter=_overview_meter(ctx,frame,first_page=page if page is not None and page.daily() else None)
+    first=page if page is not None and page.daily() else None
+    # 实机标题与大字先出现，五档图标随即滑入。只在刚打开且尚未识别过正文时看左栏，
+    # 过渡中比较稀疏采样，稳定就读一次。超出展开时间直接交原读数和缺项重试。
+    sent=getattr(vars(ctx).get("_last_click"),"sent_at",0.)
+    if first is None and frame is not None and sent and (left:=sent+1.65-time.monotonic())>0:
+        frame=retrying.after_fade(ctx,seconds=left,ready=rewards.column_ready(frame))
+    meter=_overview_meter(ctx,frame,first_page=first)
     ctx.log("更新漫游 · "+meter.describe() if meter is not None else "未读清本次活跃和足迹，保留已有记录")
     return True
 
@@ -1700,8 +1739,9 @@ def _overview_meter(ctx,frame,*,first_page=None):
         return (sample is not None and sample is ctx._frame and epoch==ctx.focus_epoch==ctx.frame_epoch
                 and not ctx.focus_pending.is_set())
 
-    # 双帧相邻，跨组渐进等待。任何漏字或切窗都撤销原组，不能用失效的活跃读数更新进度。
+    # 同帧总分与五档对应就返回，缺项才取邻帧。切窗时不拼接先前进度。
     last=None
+    last_gap=None
     epoch=ctx.focus_epoch
     for sample in retrying.pairs(ctx,initial=frame):
         if not current(sample):
@@ -1730,6 +1770,10 @@ def _overview_meter(ctx,frame,*,first_page=None):
             source=_sync_daily(ctx,last,meter,stable=True,overview=True)
             return meter if source is not None and current(source.frame) else None
         locate.missing(ctx,sample,(302,312,435,860))
+        gap=rewards.explain_gap(sample,local)
+        if gap!=last_gap:
+            ctx.log("漫游概览补读 · "+gap)
+            last_gap=gap
     # 分数或档位不稳时只同步能独立读清的任务行，不能把最后一张单帧当成收尾的比较基准。
     if last is not None and current(last.frame):
         _sync_daily(ctx,last,None)

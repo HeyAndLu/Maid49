@@ -311,7 +311,7 @@ class Run:
                                    or incidents.pending_failure(ctx,error)
                                    or any(isinstance(item,restart.PlayError) and (item.pending or item.delivery_unknown)
                                           for item in incidents.causes(error))
-                                   or ctx.claim_attempted and ctx.phase in ("estate_claim","monthly_claim","monthly_close"))
+                                   or supervisor.pending_claim(ctx))
         except desktop.Stopped:
             raise
         except Exception as check_error:
@@ -368,6 +368,10 @@ class Run:
             cause=incidents.stopping(terminal)
             unsettled=(self.pending or self._unresolved
                        or isinstance(cause,desktop.ReleaseUnconfirmed) and cause.pending)
+            if hasattr(stop,"_maid49_rotation_pending"):
+                state=vars(self._controller) if self._controller is not None else {}
+                if unsettled or state.get("_menu_denied") or state.get("_menu_preserved"):
+                    stop._maid49_rotation_pending=True
             if desktop.release_warning(terminal):
                 self.finish("release_pending" if unsettled else "release_warning")
             else:

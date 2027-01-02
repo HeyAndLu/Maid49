@@ -36,6 +36,15 @@ class Meter:
         """仅当总分达到五档上限、五处对勾完整且没有红点时返回真。"""
         return self.score>=GOAL and self.opened==TARGETS and not self.ready
 
+    def same_gifts(self,other):
+        """大字积分滚动不改变礼包身份。补点仍要原来的亮灯和对勾都没变。"""
+        return isinstance(other,Meter) and self.ready==other.ready and self.opened==other.opened
+
+    def received_from(self,before):
+        """原亮灯档转成勾且旧勾都在就已到账。游戏可合领，积分动画和礼包切换不同步。"""
+        return bool(before.ready and before.ready[0] in self.opened
+                    and set(before.opened).issubset(self.opened))
+
     def describe(self):
         """给界面和日志同一份实测结果。缺分和满分漏领分别提示，绝不推算到账。"""
         title=f"活跃 {self.score} · 足迹已领 {len(self.opened)}/{len(TARGETS)}"
@@ -73,14 +82,25 @@ def _number(text):
     return int(text) if text.isascii() and text.isdigit() and 1<=len(text)<=3 else None
 
 
-def _large_mark(frame):
-    """整列漏掉活跃总分时，按实测大字组单独复读。只返回完整、唯一且有两种留白支持的字框。"""
+def score_glyphs(frame):
+    """定位总分笔画。漫游入场时只用来判断进度列是否画好，不据此读数或领奖。"""
     # 70 实拍笔画高 55/56，小号刻度检测框约 28。按数字组的边界找字，不把左侧菱形切进来。
     l,t,r,b=position.expand((305,757,445,864))
     ink=np.uint8(frame[t:b,l:r].min(axis=2)>125)
     parts=cv2.connectedComponentsWithStats(ink)[2][1:].tolist()
-    glyphs=sorted((x+l,y+t,x+l+w,y+t+h) for x,y,w,h,n in parts
+    return sorted((x+l,y+t,x+l+w,y+t+h) for x,y,w,h,n in parts
                   if 4<=w<=46 and 42<=h<=76 and n>=65 and 0<x<x+w<r-l and 0<y<y+h<b-t)
+
+
+def column_ready(first):
+    """进度柱停止滑入并已画出大字时，直接交给五档读图。"""
+    from modules.recovery import retrying
+    return retrying.region_settled(COLUMN,first=first,ready=score_glyphs)
+
+
+def _large_mark(frame):
+    """整列漏掉活跃总分时，按实测大字组单独复读。只返回完整、唯一且有两种留白支持的字框。"""
+    glyphs=score_glyphs(frame)
     groups=[]
     for left,top,right,bottom in glyphs:
         # 等高字组以笔画主体重叠判断同行，保留字间空隙限制，不以首尾各 8 像素否决同一组。

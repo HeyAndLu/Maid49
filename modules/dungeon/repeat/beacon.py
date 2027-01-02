@@ -14,7 +14,7 @@ import numpy as np
 from modules.control.vision import position, vision
 from modules.dungeon import locating
 from modules.management.orchestration.feedback import reward as record_reward
-from modules.control.evidence import SeekChanged, SeekRefocus
+from modules.control.evidence import SeekChanged, SeekRefocus, RewardInView
 
 # 从四个不同站位的实测图标取平均亮度，压成十级轮廓。720 宽下图标含边缘约 17×13。
 # 只保留亮暗关系。不能用场景的白色光效、金色菱形任务指引或小地图作为移动目标。
@@ -121,8 +121,8 @@ def _same_frame(read):
 
 
 @_same_frame
-def _bright(frame):
-    """明亮背景下的补充判定。要求完整暗边、唯一峰值、白色书页和明亮邻域。"""
+def _outline_peak(frame):
+    """暗边匹配只做一次。只缓存数字，不持有原帧或局部图像。"""
     # 只查战后方向标记可能出现的区域，不包含小地图、状态栏和右侧快捷键。
     left,top,right,bottom=vision.text_area((150,70,1760,940))
     roi=frame[top:bottom,left:right]
@@ -137,15 +137,36 @@ def _bright(frame):
     pages=patch[12:20,14:35][model[12:20,14:35]>145]
     light=pages.mean(0)
     margin=score-scores.max()
-    if (margin<.12 or min(light)<153 or np.ptp(light)>30
-            or patch[model<=88].mean()>light.mean()-22):
-        return None
     center=x+left+24,y+top+18
     if not position.inside(*center,(150,70,1760,940)):
         return None
     sx,sy=round((center[0]+.5)*.375-.5),round((center[1]+.5)*.375-.5)
     key="left" if sx<310 else "right" if sx>410 else "backward" if sy>235 else "forward"
-    if score<.72 or patch[:6].mean()<116:
+    return (Aim(sx,sy,key,float(score),center=center),float(margin),light,
+            float(light.mean()-patch[model<=88].mean()),float(patch[:6].mean()))
+
+
+def emerging(frame):
+    """普通本战后书本正在淡入。只提供第一帧候选，不能据此定位移动，更不能授权领取。"""
+    if len(page_pairs(frame))>1 or not (peak:=_outline_peak(frame)):
+        return None
+    aim,margin,_,contrast,_=peak
+    # 证人的裁决日落时，树影会透过淡入中的书页。与亮场定位共用峰值差和书脊反差，
+    # 不再拿首帧的白平衡筛掉轮廓。仍需下一张完整白标同位，不能据此走路。
+    return aim if margin>=.12 and contrast>=22 else None
+
+
+@_same_frame
+def _bright(frame):
+    """明亮背景下的补充判定。要求完整暗边、唯一峰值、白色书页和明亮邻域。"""
+    peak=_outline_peak(frame)
+    if not peak:
+        return None
+    aim,margin,light,contrast,backdrop=peak
+    if margin<.12 or min(light)<153 or np.ptp(light)>30 or contrast<22:
+        return None
+    sx,sy,key,score,center=aim.x,aim.y,aim.key,aim.score,aim.center
+    if score<.72 or backdrop<116:
         # 12 米实测在砖墙与光柱的交界，暗边约 0.67，白页均值 220，背景 120。
         # 带米数时没有外箭头，必须由正下方两个独立裁切读到同一近距，并有明显的唯一暗边。
         if (margin>=.17 and min(light)>=186 and np.ptp(light)<=17
@@ -761,6 +782,17 @@ class _Reposition(RuntimeError):
 
 def _motion(ctx,error,*,sent_count,interaction=False):
     """只能使用引发撤销的复核帧。正常刹车、焦点等待或无图事件不补拍旧图。"""
+    if not interaction or not sent_count:
+        from modules.recovery import failure_scene
+        note=failure_scene.recorded(error)
+        history=getattr(ctx,"run_record",None)
+        # 同一异常已经保留原图时，未按下的 F 和转镜一样只更新进度。已发出的 F 仍单独核对。
+        if isinstance(error,RewardInView) or failure_scene.pending_frame(history,error,"motion") or (
+                note and note.code=="motion"
+                and note.run is getattr(history,"_scene_run",None)
+                and note.number==getattr(history,"_scene_seq",None)):
+            record_reward(ctx,"rw_focus" if isinstance(error,SeekRefocus) else "rw_recheck")
+            return
     frame=getattr(error,"frame",None)
     if frame is None and error.__cause__ is not None:
         frame=getattr(error.__cause__,"frame",None)
@@ -774,8 +806,10 @@ def _motion(ctx,error,*,sent_count,interaction=False):
 
 def _press_open(ctx,frame,repeated):
     """按 F 只打开选择页。临按撤销未送达可重新定位，已送达必须先读后继。"""
-    if frame is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch or ctx._watch.held.active:
-        raise _Reposition("领取提示在交互前已失效，未按 F")
+    # 首次识读若跨过看护重新同步，直接用已有的就地重定位，不先拿失效图试按一次。
+    if not ctx.can_reuse(frame) or ctx._watch.held.active:
+        record_reward(ctx,"rw_recheck")
+        raise _Reposition("领取提示需重新定位，未按 F")
     ctx._seek_marker=None
     ctx._seek_prompt=frame
     sent=ctx.delivered
@@ -849,6 +883,37 @@ def _finish(ctx,frame,label,steps,open_options,*,budget=None):
     raise PromptExhausted("补按 F 仍在原奖励点，转交副本重进")
 
 
+@_same_frame
+def restoring(frame):
+    """战后回血横幅会盖住书本。仅当白标丢失时读顶部，不能据此认定胜利或交互。"""
+    labels=vision.measured_labels(frame,(728,127,1192,200))
+    wording="".join(row.text for row in labels if vision.PAGE_SCORE<row.confidence<=1)
+    return sum(word in wording for word in ("所有角色","生命值","恢复"))>=2
+
+
+def _reward_transition(ctx,budget):
+    """共用同一段过渡等待。只决定是否立即取新图，不能按旧坐标行动或延长寻奖总时限。"""
+    start=time.monotonic()
+    # 狼王停步四秒后仍在显示回血横幅。只有确实看到横幅才继续等，F 或白标一出现就返回。
+    until=min(start+5.2,budget.deadline(ctx))
+    recheck=start+.75
+
+    def covered(image):
+        nonlocal recheck
+        now=time.monotonic()
+        if not budget.steps or now>=until or not vision.exploration(image):
+            return False
+        if now<recheck:
+            return True
+        # 同一条提示持续显示时只间歇补读标题，每帧仍先找交互和白标。
+        if restoring(image):
+            recheck=now+.8
+            return True
+        return False
+
+    return covered,until
+
+
 # 原标在等待 F 的过程中已重新出现，只能回主循环重新定位，不代表到达或领取。
 def _late_prompt(ctx,budget,open_options):
     """已确认交互返回结果文字，白标重现返回 False，超时仍无依据返回 None。"""
@@ -870,7 +935,9 @@ def _late_prompt(ctx,budget,open_options):
                 return frame,None
         return None
 
-    found=reading.confirmed(ctx,probe,deadline=budget.deadline(ctx),code="dungeon_return")
+    covered,until=_reward_transition(ctx,budget)
+    found=reading.confirmed(ctx,probe,deadline=budget.deadline(ctx),code="dungeon_return",
+                            waiting=covered,transition_until=until)
     if found:
         if found[1] is None:
             record_reward(ctx,"rw_recheck")
@@ -999,7 +1066,7 @@ def seek(ctx, *, open_options=True, budget=None):
             raise
     raise Unreachable("原场寻奖临按多次变化，交给副本纠错")
 
-def _target(ctx,budget,*,initial=None):
+def _target(ctx,budget,*,initial=None,after_motion=False):
     """只在松键后找同一白标的相邻双帧，遇到清楚的领取提示立即交给交互核验。"""
     previous=None
     reason="rw_scene"
@@ -1040,22 +1107,20 @@ def _target(ctx,budget,*,initial=None):
         return True
 
     # 走到宝箱面前，图标会先消失，随后才显示 F。松键就地等提示，不以猜测代按。
-    began=time.monotonic()
+    covered,until=_reward_transition(ctx,budget)
     def clearing(image):
-        """战后回血横幅短暂遮住宝箱。只等新图，绝不以提示文字或旧方向发出行走。"""
-        if reason!="rw_missing" or not budget.steps:
+        return reason=="rw_missing" and covered(image)
+    # 转镜或松开前进键后，人物仍可能向前滑动。两张都找到唯一白标才保留后者，
+    # 连同一张新图判断是否停稳。此处只移交观察起点，不能据此走路或按 F。
+    def coasting(first,last):
+        if first[2] is None or last[2] is None:
             return False
-        age=(ctx.last_frame if image is ctx._frame and ctx.last_frame else time.monotonic())-began
-        if age<.72:
-            return True
-        if age>3.2:
-            return False
-        # 顶部中央，沿用本轮全局容差。先有遮挡实据才使用余下的过渡时间。
-        labels=vision.measured_labels(image,(728,127,1192,200))
-        wording="".join(row.text for row in labels if vision.PAGE_SCORE<row.confidence<=1)
-        return "生命值" in wording and ("恢复" in wording or "所有角色" in wording)
+        ctx.log("奖励寻路 · 松开后标记仍在移动，沿用新位置等停稳")
+        return True
+
     found=reading.confirmed(ctx,probe,initial=initial,deadline=budget.deadline(ctx),same=same,pause=.05,
-                            ready=lambda item:item[1] is not None,code="dungeon_return",waiting=clearing)
+                            ready=lambda item:item[1] is not None,code="dungeon_return",waiting=clearing,
+                            transition_until=until,handoff=coasting if after_motion else None)
     if found:
         if isinstance(found[1],PromptDrift):
             found[1].frame=found[0]
@@ -1083,9 +1148,11 @@ def _approach(ctx,*,open_options,budget,initial=None):
     # 只保留这一站的坐标。回到相近位置就减小步幅，不以边缘箭头替代光圈或距离。
     sweep=[]
     ring_wait=0
+    after_motion=False
     while True:
         budget.check(ctx)
-        frame,label,aim,previous=_target(ctx,budget,initial=initial)
+        frame,label,aim,previous=_target(ctx,budget,initial=initial,after_motion=after_motion)
+        after_motion=False
         initial=None
         # _target 内的公共补读本身也可经历同窗平移。只沿用总时限和已走步数。
         if ctx.focus_epoch!=epoch:
@@ -1132,6 +1199,13 @@ def _approach(ctx,*,open_options,budget,initial=None):
             view=(aim.x,"近距衔接")
         aligned=view and abs(view[0]-356)<=(54 if aim.meters else 46)
         if not aligned:
+            # 实测最后半步松开时白标会提到画面上沿，随后才出现 F。仅在近身准备转镜时
+            # 给交互一次出现的机会。先清除上一小步的定位，避免沿用旧朝向或反复等同一帧。
+            if (anchor is not None and last and (near or last[1][1]=="光圈")
+                    and not aim.meters and aim.y<95+position.RADIUS*.375):
+                anchor=last=None
+                ctx.wait(.17)
+                continue
             if budget.turns>=MAX_TURNS:
                 incidents.signal(ctx,"dungeon_return")
                 record_reward(ctx,"rw_turn_limit")
@@ -1145,7 +1219,11 @@ def _approach(ctx,*,open_options,budget,initial=None):
                 # 720 宽坐标系。相近的历史方位只用于缩短下一步转镜，不否决新定位。
                 # 先给足三次大幅转镜，若连续八次无入画证据或回到已看过的方向，改作短扫。
                 seen=len(sweep)>=3 and any(abs(x-aim.x)<=22 and abs(y-aim.y)<=22 for x,y in sweep[:-1])
-                if seen or len(sweep)>=8:
+                # 燃烧实验最后一步曾在正前方短暂看不到光柱，整段转向后又反转三次。
+                # 已靠近且白标仍在正前上方，只微调，重新看到光圈或距离后才继续走。
+                overhead=(budget.steps and not aim.meters and aim.y<=95+position.RADIUS*.375
+                          and abs(aim.x-356)<=100)
+                if seen or len(sweep)>=8 or overhead:
                     # 贴近正前方时只转一个小段。大步交替小步，避免总在相同角度采样。
                     limit=720 if abs(aim.x-356)<=100 else (1350 if len(sweep)%2 else 1980)
                     delta=side*min(abs(delta),limit)
@@ -1168,12 +1246,14 @@ def _approach(ctx,*,open_options,budget,initial=None):
                 sweep.clear()
             except SeekChanged as error:
                 _motion(ctx,error,sent_count=ctx.camera_segments-before)
-                if ctx.camera_segments==before:
+                # 朝向已经合适或交互已出现是正常进展。不消耗公共故障重试，在原循环取新图。
+                if ctx.camera_segments==before and not isinstance(error,RewardInView):
                     raise _Reposition("转镜前目标已变，重认原标") from error
             finally:
                 ctx._seek_marker=None
                 if ctx.camera_segments>before:
                     budget.turns+=1
+                    after_motion=not refocused
                     if not refocused and not view:
                         sweep.append((aim.x,aim.y))
             if ctx.camera_segments>before and (budget.turns<=3 or budget.turns%4==0):
@@ -1252,6 +1332,10 @@ def _approach(ctx,*,open_options,budget,initial=None):
         except SeekChanged as error:
             _motion(ctx,error,sent_count=ctx.delivered-prior_keys)
             if ctx.delivered==prior_keys:
+                if isinstance(error,RewardInView):
+                    anchor=last=None
+                    ctx.wait(.09)
+                    continue
                 raise _Reposition("临按方向已撤销，重新定位") from error
             # 已迈出的一步只能按实计数。条带异常或发送状态不明不能当作未发。
             raise
@@ -1260,6 +1344,7 @@ def _approach(ctx,*,open_options,budget,initial=None):
             if ctx.delivered>prior_keys:
                 budget.steps+=1
         record_reward(ctx,"rw_moved")
+        after_motion=ctx.delivered>prior_keys and ctx.focus_epoch==epoch
         anchor,last=frame,(aim,view)
         ctx.wait(.13)
 

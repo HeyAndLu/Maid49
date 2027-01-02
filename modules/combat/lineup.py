@@ -97,7 +97,9 @@ def open_menu(ctx, initial=None):
             # 主菜单两行及中央确认区，搭档页的职业框和三个页内标志由 inspect 独立读取。
             regions=(position.expand((370,270,1455,858)),)
             # 首次读到启用页的这一帧也参与名单核对，不能掠过它上面的手填冲突。
-            _,active=combat.click_result(ctx,"open",send,lambda:combat.read_transition(ctx,identify,.75,regions=regions))
+            # 搭档标题先于人物和四个名牌出现。名牌只决定何时开始识别，绝不用于确认编队。
+            _,active=combat.click_result(ctx,"open",send,lambda:combat.read_transition(
+                ctx,identify,.75,regions=regions,ready=frames))
             return active
         if not _party_menu(page):
             incidents.signal(ctx,"wrong_view",frame=frame)
@@ -845,5 +847,7 @@ def _prepare(ctx,options):
     finally:
         ctx._party_read=ctx._party_expected=None
         ctx.phase="party"
-    panels.wait_page(ctx,lambda p:p.main_menu() or p.world(),"搭档页返回",region="agenda")
+    from modules.session.preflight import arrival
+    first=retrying.after_fade(ctx,seconds=2.6,ready=lambda f:arrival.main_menu(f) or arrival.has_alt(f))
+    panels.wait_page(ctx,lambda p:p.main_menu() or p.world(),"搭档页返回",region="agenda",initial=first)
     return team

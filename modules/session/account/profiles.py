@@ -9,6 +9,12 @@ AUTO="自动识别"
 # 单号是玩家明确选用的本机记录方式，不对应任何 UID，也不会参与匿名映射或历史账号排序。
 SINGLE="本机单号"
 TRACKED=(AUTO,SINGLE)
+# 两个键仅用于编辑。没有角色时也能另存方案，不覆盖旧版所有账号共用的原稿。
+UNASSIGNED="未选角色的草稿"
+LEGACY_PLAN="升级前的常用计划"
+# 前台选择、分身还原和游戏预检共用。其他入口不隐式继承今日计划的换号设置。
+BOUND_READS=("energy_read","travel_read")
+BOUND_JOBS=("daily_plan",*BOUND_READS)
 MANUAL=("大号","小号","账号 3","账号 4","账号 5","账号 6")
 PROFILES=(*TRACKED,*MANUAL)
 # 自动记录只使用本机密钥生成的 128 位代号，界面显示开头八位。绝不存储 UID 原文或截图。
@@ -45,7 +51,7 @@ def book_path(profile):
 
 def _key(value,*,draft=False):
     """限定已知的三类记录键。读号失败时绝不自动降级到单号或上次账号。"""
-    if type(value) is not str or not (value in MANUAL or owner_mode(value) or draft and value==AUTO):
+    if type(value) is not str or not (value in MANUAL or owner_mode(value) or draft and value in (AUTO,UNASSIGNED,LEGACY_PLAN)):
         raise ValueError("请选择本机账号槽位或使用已核对的匿名编号")
     return value
 

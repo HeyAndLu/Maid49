@@ -38,17 +38,8 @@ RECHECKABLE=vision.NAVIGATION | {"refill_pick","refill_abort","refill_cancel","t
 
 
 def _navigation_clear(ctx):
-    """仅判断当前未发导航能否重读。前项已领取不等于本项有待核操作，整单的领取历史始终保留。"""
-    data=vars(ctx)
-    if any(data.get(k) is not None for k in ("_payment","_reward_quote","cost_token","_monthly",
-                                              "_reward_delivery","_reward_success","_reward_result","_again","_dungeon_entry")):
-        return False
-    if not ctx.claim_attempted and not data.get("_sent"):
-        return True
-    # 只在当前执行器能同时证明历史记录及本轮账本都没有在途操作时，恢复普通入口的重读资格。
-    history,ledger=data.get("run_record"),data.get("ledger")
-    return (history is not None and not history.pending and isinstance(ledger,receipts.Ledger)
-            and not ledger.pending() and not data.get("_reward_opened"))
+    """共用本轮在途状态，过去已结清的领取不影响导航。"""
+    return clicks.navigation_clear(ctx)
 
 
 def pending_transfer(ctx):
@@ -433,12 +424,11 @@ def classify(ctx,page,frame):
     if phase in PAID:
         _paid(ctx,page,frame)
         return "消费确认"
-    if phase in ("estate_claim","estate_assist","estate_dispatch","assist_close","estate_back"):
+    if phase in ("estate_claim","estate_assist","estate_dispatch","estate_back"):
         from modules.daily_rewards import estate
-        if phase in ("estate_dispatch","assist_close"):
-            # received 已按原行、标题、金额及实际关闭控件检查其余遮挡，派遣还须证明免费。
+        if phase=="estate_dispatch":
             _require(estate.current_report(ctx,page,frame))
-            return "协助报告" if phase=="estate_dispatch" else "关闭协助报告"
+            return "协助报告"
         if _overlay(page):
             raise vision.ResourcePrompt("地产操作被提示遮挡，未继续")
         if phase=="estate_back":
@@ -528,9 +518,7 @@ def classify(ctx,page,frame):
     if phase in ("stage_claim","stage_back"):
         from modules.daily_rewards import stages
         if phase=="stage_claim":
-            bound=vars(ctx).get("_stage_reward")
-            _require(bound and ctx.claim_attempted and bound[4].text=="领取"
-                     and stages.reward_target(ctx,page,frame))
+            _require(ctx.claim_attempted and stages.reward_target(ctx,page,frame))
         else:
             _require(stages.returnable(page,frame))
         return "阶段计划"
@@ -557,6 +545,9 @@ def classify(ctx,page,frame):
         quota=vars(ctx).get("_again")
         _require(isinstance(quota,Quota) and quota.tier and not quota.pending and ctx.paid
                  and 0<quota.completed<quota.planned and not vars(ctx).get("_payment"))
+    if phase=="dismiss" and getattr(vars(ctx).get("_daily_gift"),"showing_card",False):
+        # 仅在本票的卡面继续分支，实际落点由 _gift_page 带原票和实测提示核对。
+        return phase
     if phase in ("dismiss","book_exit","book_again"):
         _require(field.target(page,phase,frame))
         return phase
@@ -704,9 +695,8 @@ def account_move(ctx):
     marker=state.get("_account_move")
     return bool(marker and state.get("_account_pages") is True and marker[0] is ctx._frame
                 and marker[1]==ctx.phase and ctx.phase in ("menu","agenda","training","roam","daily_back","agenda_back","pass_back")
-                and ctx.task_id in ("daily_plan","energy_read","preflight") and not ctx.claim_attempted
-                and not state.get("_sent") and all(state.get(key) is None for key in
-                    ("_payment","cost_token","_monthly","_brewing","_combat")))
+                and ctx.task_id in ("daily_plan","energy_read","preflight") and clicks.navigation_clear(ctx)
+                and state.get("_brewing") is None and state.get("_combat") is None)
 
 
 # 只用于撤销临按。是否能重定位仍由公共未发证明及各自原票、原意图决定。
@@ -850,7 +840,7 @@ def needs_review_frame(ctx,kind):
         action=vars(ctx).get("hotel_action")
         # 静态页统一按操作类型判定，新增的免费重塑等不再依赖这里另列动作名前缀。
         if action and action.phase==ctx.phase and action.static_panel:
-            return True
+            return not _hotel_direct(ctx,action)
     return False
 
 
@@ -941,6 +931,13 @@ def _gift_page(ctx,frame,page,point):
     if (not scope or not chores._gift_source(ctx,scope)
             or close is not None and not (clicks.missed_retry(ctx,action) and action.retry_of is close)):
         raise RuntimeError("发奖层与本次已发的原领取不符，未关闭")
+    if getattr(scope,"showing_card",False):
+        from modules.daily_rewards import stages
+        _require(scope.ticket.name=="stages" and scope.issued.phase=="stage_claim" and not scope.card_continue)
+        prompt=stages.card_continue(page,frame)
+        if not prompt or not _on_label(frame,prompt,point,stages.CONTINUE_BOX):
+            raise NavChanged("阶段奖励卡面或继续位置已变化，重新读取")
+        return page
     if vars(ctx).get("_pass_receipt"):
         page=passbook.receipt_page(ctx,frame,page)
     else:
@@ -1055,7 +1052,6 @@ class _DailyProof(Proof):
     scope:object
     click:object
     origin:object
-    rows:object
     notice:object
     choice:object=None
 
@@ -1086,13 +1082,14 @@ class _DailyProof(Proof):
             return (self.notice is state.get("_pass_notice") and self.scope is state.get("_pass_scope")
                     and self.notice[4]==self.target and (not action.retries or clicks.missed_retry(ctx,action))
                     and passbook.notice_current(ctx))
-        if self.phase in ("estate_dispatch","assist_close"):
-            if (not self.origin or self.origin is not state.get("_assist_origin") or not self.origin.same_run(ctx)
-                    or self.rows is not state.get("_assist_rows") or not self.rows):
-                return False
         pending=ctx.ledger.pending() if ctx.ledger is not None else ()
         if self.phase=="assist_close":
-            return not pending and action.retries in (0,1)
+            close=state.get("_assist_close")
+            return (not pending and self.origin is state.get("_assist_origin") and self.origin is not None
+                    and close is not None and close[0] is self.frame and close[1]==self.target)
+        if self.phase=="estate_dispatch":
+            if not self.origin or self.origin is not state.get("_assist_origin") or not self.origin.same_run(ctx):
+                return False
         retry=clicks.missed_retry(ctx,action)
         if not ctx.claim_attempted or not action.restricted or (action.retries and not retry):
             return False
@@ -1119,7 +1116,7 @@ def _vacancy_proof(ctx,frame):
             or not _retained(button,click.point) or choice.frame is not frame):
         raise NavChanged("空位协助目标已移动，重新核实原项目")
     proof=_DailyProof(ctx.phase,frame,ctx.phase,click.point,button,scope=choice.scope,click=click,
-                      origin=None,rows=None,notice=None,choice=choice)
+                      origin=None,notice=None,choice=choice)
     if not proof.bound(ctx):
         raise RuntimeError("空位协助的原窗口、账号或本次操作已变化，未点击")
     _fresh(ctx,proof.kind)
@@ -1147,18 +1144,15 @@ def _notice_at(frame,point):
 
 
 def _estate_at(ctx,frame,point):
-    """按当前页重新实测对应按钮。报告必须保留原奖励行，免费派遣必须仍无金额或货币图标。"""
+    """只为实际领取或派遣复核相关按钮。关闭已经领完的报告不进入这里。"""
     from modules.daily_rewards import estate,locate
     page=vision.recognized(frame)
     phase=ctx.phase
-    if phase in ("estate_dispatch","assist_close"):
+    if phase=="estate_dispatch":
         item=estate.received(page,frame)
         _require(item)
-        if (item.rows!=vars(ctx).get("_assist_rows") or not estate._matches_input(ctx,item)
-                or phase=="estate_dispatch" and not item.free):
-            if clicks.missed_retry(ctx,ctx._watch.pending_click()) and item.rows==vars(ctx).get("_assist_rows"):
-                raise NavChanged("原报告不再有免费协助入口，撤销本次补点")
-            raise RuntimeError("协助报告奖励行或免费派遣状态已变化，未点击")
+        if not item.free or not estate._matches_input(ctx,item):
+            raise NavChanged("免费派遣入口变化，未发出，重新定位")
     else:
         if clicks.missed_retry(ctx,ctx._watch.pending_click()):
             # 原点击回执可能在移入按钮后才到。此时只撤销补点，不改变原票。
@@ -1181,11 +1175,7 @@ def _estate_at(ctx,frame,point):
     if phase=="estate_claim":
         button=item.claim_label if not frame.flags.writeable else estate.income_label(page,frame)
         return bool(button and _covers(button,actual) and _covers(button,point))
-    name,area={
-               "estate_dispatch":("一键协助",(1160,968,1275,1011)),
-               "assist_close":("关闭",(661,968,751,1011))}[phase]
-    button=locate.one(page,frame,(name,),area)
-    # 报告行和免费状态已核实。分区与整页字心可不同，但两点都必须落在唯一实测按钮内。
+    button=locate.one(page,frame,("一键协助",),(1160,968,1275,1011))
     return bool(button and _covers(button,actual) and _covers(button,point))
 
 
@@ -1196,7 +1186,11 @@ def _daily_proof(ctx,frame,kind,target):
     click=ctx._watch.pending_click()
     if not click or click.point is None:
         raise RuntimeError("日常控件没有对应的本次点击请求")
-    if ctx.phase=="pass_notice_close":
+    if ctx.phase=="assist_close":
+        scope=state.get("_assist_origin")
+        if not scope or target!=click.point:
+            raise NavChanged("关闭目标已移动，重新定位")
+    elif ctx.phase=="pass_notice_close":
         scope=state.get("_pass_scope")
         if click.point!=ctx._pass_notice[4] or not scope:
             raise NavChanged("本次行录回执已移开，未点确认")
@@ -1212,7 +1206,7 @@ def _daily_proof(ctx,frame,kind,target):
                                     else _estate_at(ctx,frame,click.point)):
         raise NavChanged("日常原点已移出实测目标，未点击")
     proof=_DailyProof(ctx.phase,frame,kind,click.point,scope=scope,click=click,
-                      origin=state.get("_assist_origin"),rows=state.get("_assist_rows"),notice=state.get("_pass_notice"))
+                      origin=state.get("_assist_origin"),notice=state.get("_pass_notice"))
     if not proof.bound(ctx):
         raise RuntimeError("日常原任务、账号、回执或本次点击已经变化，未操作")
     return proof
@@ -1323,6 +1317,12 @@ _HOTEL_LINEUP=frozenset({'join_lead_back'} | {f'join_lead_{kind}_{slot}'
                          for kind in ('drop','add','focus') for slot in (1,2,3,4)})
 _HOTEL_REVERSIBLE=frozenset(("city_item","city_tab","city_card","browse_open","theme","tier","wish_open","partners"))
 
+def _hotel_direct(ctx,action):
+    """普通页面已用当前帧定位，直接发送。补点走原页未变的恢复路径。"""
+    return (action.static_panel and action.name in _HOTEL_REVERSIBLE
+            and vars(ctx).get("hotel_retrying") is None)
+
+
 def hotel_preview(name):
     """只重选尚未选中的增益与遗物，确认或领取不属于预选。"""
     return (isinstance(name,str) and name.startswith(("pick_","bless_","relic_"))
@@ -1348,7 +1348,6 @@ class _HotelProof(Proof):
     action:object
     mode:str
     binding:tuple
-    owner:object
     game:object
     epoch:int
     delivered:int
@@ -1385,27 +1384,15 @@ class _HotelProof(Proof):
                     and not self.journal.deferred() and not self.journal.interposed)
 
     def bound(self,ctx):
-        """供临按与托管握手后共用。仅核对内存状态，不调用识别器或个人数据存储。"""
-        state=vars(ctx)
+        """核实本次动作与登记仍一致。已结清的日常用药、领取不属于旅馆动作。"""
         journal=self.journal
-        action=self.action
-        return (ctx.task_id=="hotel" and ctx.writable and self.frame is ctx._frame
-                and self.action is ctx.hotel_action and self.phase==ctx.phase==action.phase
-                and self.epoch==ctx.hotel_action_epoch and self.binding is state.get("hotel_bound")
-                and self.mode==state.get("hotel_mode")==state.get("hotel_permit") and state.get("hotel_used") is True
-                and not state.get("_menu_denied") and not state.get("_menu_preserved")
-                and action.kind==self.kind and action.point==self.target
-                and ctx.game is self.game and ctx.game==state.get("_guard_game")
-                and state.get("_menu_window")==(ctx.game.pid,ctx.game.hwnd)
-                and self.owner and self.owner==state.get("_menu_owner")==state.get("cycle_owner")
-                and self.epoch==ctx.frame_epoch==ctx.focus_epoch and not ctx.focus_pending.is_set()
-                and self.delivered==ctx.delivered and journal is state.get("journal") and not journal.broken
-                and self.serial==journal.seq and self.pending==journal.pending and self.receipt is journal.pending_send
-                and self.click_bound(ctx)
-                and not ctx.paid and not ctx.claim_attempted and not state.get("_sent")
-                and not state.get("auto_monthly") and not state.get("story_allowed")
-                and all(state.get(k) is None for k in ("_payment","cost_token","_monthly","_reward_quote",
-                        "_combat","_brewing","_peak_adjust","coffee_ticket","_reward_delivery")))
+        return (self.frame is ctx._frame and self.action is ctx.hotel_action and self.phase==ctx.phase
+                and self.game is ctx.game and self.epoch==ctx.focus_epoch==ctx.frame_epoch
+                and ctx.delivered==self.delivered and self.binding is ctx.hotel_bound
+                and self.mode==ctx.hotel_mode==ctx.hotel_permit and ctx.hotel_window_ok()
+                and journal is ctx.journal and self.serial==journal.seq and not journal.broken
+                and self.pending==journal.pending and self.receipt is journal.pending_send
+                and self.click_bound(ctx))
 
 
 def _hotel_proof(ctx,frame):
@@ -1418,29 +1405,35 @@ def _hotel_proof(ctx,frame):
     journal=state.get("journal")
     if (ctx.task_id!="hotel" or type(ctx) is not HotelController or type(ctx.game) is not desktop.Game
             or not isinstance(action,Action) or ctx.phase!=action.phase or journal is None
-            or action.kind not in ("旅馆导航","实战") or not state.get("_opening_menu")):
-        raise RuntimeError("旅馆专用控制器、核号或动作凭据不符，未操作")
+            or action.kind not in ("旅馆导航","实战") or not state.get("_opening_menu") or not state.get("hotel_used")):
+        raise RuntimeError("旅馆本步尚未登记，未操作")
+    # 入场时已交清上一模块的动作，普通定位不再检查上一关的历史回执。
+    if ctx.game!=state.get("_guard_game"):
+        raise RuntimeError("旅馆原窗口或任务已变化，未操作")
     click=ctx._watch.pending_click() if action.point is not None and action.code==desktop.wc.VK_LBUTTON else None
-    proof=_HotelProof(ctx.phase,frame,action.kind,action.point,action=action,owner=state.get("_menu_owner"),
+    proof=_HotelProof(ctx.phase,frame,action.kind,action.point,action=action,
                       mode=ctx.hotel_mode,binding=ctx.hotel_bound,
                       game=ctx.game,epoch=ctx.focus_epoch,delivered=ctx.delivered,journal=journal,
                       serial=journal.seq,pending=journal.pending,receipt=journal.pending_send,click=click,
                       retry_id=state.get("hotel_click_id") if state.get("hotel_retrying") is not None else None)
-    # bound 已包含原点、送达序号及公共补点凭据，实读前后分别确认一次。
+    # 日常交接已排除待核原单。已结清的历史发送标志不参与旅馆点击。
+    if not (click and action.static_panel and (hotel_reversible(action.name) or hotel_preview(action.name))):
+        if validate(ctx,frame) is not action:
+            raise NavChanged("旅馆当前目标已变化，重新定位")
     if not proof.bound(ctx):
-        raise RuntimeError("旅馆原动作、账号或窗口已变化，未操作")
-    if validate(ctx,frame) is not action or not proof.bound(ctx):
-        raise RuntimeError("旅馆原动作、账号或窗口已变化，未操作")
+        raise NavChanged("旅馆当前操作已变化，未发出，重新定位")
     _fresh(ctx,action.kind)
     return proof
 
 
 def _hotel_confirm(ctx,proof,point,moving,pixels):
-    """普通切页在按下前核新帧。相对转向和悬停不能转换为点击或战斗按键。"""
+    """普通导航复用已识别的目标。提交、战斗和补点保留各自的判据。"""
     from modules.hotel.hotel_actions import validate
     if not isinstance(proof,_HotelProof) or point!=proof.target or not proof.bound(ctx):
-        raise RuntimeError("原旅馆目标或本次画面已变化，未继续")
+        raise NavChanged("旅馆当前操作已变化，未发出，重新定位")
     action=proof.action
+    if proof.click is not None and _hotel_direct(ctx,action):
+        return
     if proof.kind=="实战":
         # 该帧已由 Encounter 选招，validate 只认这一帧的绑定。没有落点，不取第二张图。
         if (moving or point is not None or proof.frame.flags.writeable or proof.frame is not ctx.hotel_last_frame
@@ -1476,8 +1469,6 @@ def _hotel_confirm(ctx,proof,point,moving,pixels):
     else:
         if action.code==-1 and not moving and not proof.phase.startswith(("hotel_view_","hotel_shelf_")):
             raise NavChanged("旅馆悬停只允许移动指针")
-        if not ctx.hotel_window_ok():
-            raise RuntimeError("旅馆原窗口不符，未操作")
     # 可逆静态导航已经在原图定位过实测目标。移动时不再取一张中间图，
     # 移到以后仍以新图重新验证本次动作。战斗、悬停、滚轮、提交和领取均不进此分支。
     if (moving and proof.kind=="旅馆导航" and point is not None and proof.click is not None
@@ -1503,8 +1494,17 @@ def prove(ctx):
     # 已准备好的消费收据只能进入对应的确认分支。不得在尚未发送时改用导航或计时动作。
     if vars(ctx).get("_payment") is not None and not vars(ctx).get("_sent"):
         _require(ctx.phase in PAID and vars(ctx).get("_combat") is None and vars(ctx).get("_brewing") is None)
+    if ctx.phase=="account_switch":
+        from modules.session.account import switching
+        return switching.proof(ctx)
     if ctx.phase in clicks.ESTATE_CHOICES or vars(ctx).get("_estate_choice") is not None:
         return _vacancy_proof(ctx,frame)
+    if ctx.phase=="assist_close":
+        # 业务已经用这张报告定位了左侧关闭，不再识别奖励行或右侧派遣按钮。
+        control=vars(ctx).get("_assist_close")
+        if not control or control[0] is not frame:
+            raise NavChanged("关闭目标已变化，重新定位")
+        return _daily_proof(ctx,frame,"关闭协助报告",control[1])
     if ctx.phase.startswith("hotel_"):
         return _hotel_proof(ctx,frame)
     if ctx.phase=="battle" and vars(ctx).get("_precision_exit") is not None:
@@ -2072,7 +2072,7 @@ def prove(ctx):
                 room=vine_ui.ongoing_room(page,frame)
                 _require(room and room.start and room.progress)
                 control=room.start
-            if ctx.phase in ("estate_claim","estate_assist","estate_dispatch","assist_close"):
+            if ctx.phase in ("estate_claim","estate_assist","estate_dispatch"):
                 from modules.daily_rewards import estate
                 target=estate.action_point(frame,ctx.phase)
                 _require(target is not None)
@@ -2147,6 +2147,9 @@ def _local_destination(frame,phase,point):
     direct=panels.match(frame,phase)
     if phase=="back":
         return direct if point is None and direct and direct.text=="简化模式" else None
+    if phase in ("hero_list","gear_list","supplies") and direct:
+        from modules.dungeon.material_cards import category_button
+        direct=category_button(direct)
     return direct if _retained(direct,point) else None
 
 
@@ -2541,6 +2544,11 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
     except FrameUnclear as exc:
         # 已证明的控件与请求坐标矛盾。不能把坐标错误交给缺字重试重新授权。
         raise RuntimeError("落点与原控件不符，未发出输入") from exc
+    if ctx.phase=="account_switch":
+        from modules.session.account import switching
+        if point!=proof.target or switching.proof(ctx) is not proof:
+            raise NavChanged("登录控件已变化，重新定位")
+        return
     if isinstance(proof,CombatProof):
         # 仅 _play_pointer 本次回正可走移动校验，不签发按下许可。转向、工具及任意落点不复用它。
         if ((moving and (vars(ctx).get("_combat_recenter") is not proof or ctx.phase=="combat_tool"))
@@ -2634,6 +2642,8 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
     if isinstance(proof,_DailyProof):
         if not proof.bound(ctx) or point!=proof.target:
             raise RuntimeError("日常原页、同号原票或本次操作已变化，未点击")
+        if proof.phase=="assist_close":
+            return
         if not moving:
             fresh=pixels()
             if fresh is proof.frame or not proof.bound(ctx):
@@ -2728,7 +2738,7 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
         _require(point is not None and ctx.claim_attempted)
         if proof.phase=="stage_claim":
             bound=vars(ctx).get("_stage_reward")
-            if (not bound or point!=(bound[4].x,bound[4].y) or bound[4].text!="领取"
+            if (not bound or point!=(bound[4].x,bound[4].y)
                     or len(pending:=ctx.ledger.pending())!=1 or pending[0].name!="stages"):
                 raise RuntimeError("阶段奖励的原领取点或登记已变化，未按下")
         if moving:
@@ -2745,7 +2755,7 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
             page.safe()
             if _overlay(page):
                 raise vision.ResourcePrompt("阶段目标上出现其他提示，未按领取")
-            # 同列、同任务、同进度、同红点。字心有偏移时，reward_target 会在原落点双框重读“领取”。
+            # 阶段模块区分卡片「领取」和满进度时的页首「领取奖励」，并核对原落点。
             _require(bound is vars(ctx).get("_stage_reward") and stages.reward_target(ctx,page,fresh))
         else:
             from modules.daily_rewards import passbook
@@ -3108,14 +3118,12 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
     if proof.phase=="coffee_select":
         if not moving:
             from modules.coffee import barista,coffee_menu
-            levels,selected,wanted=ctx._coffee_row
+            levels,_,wanted=ctx._coffee_row
             fresh=pixels()
             vision.require_frame(fresh)
-            # 目标行的亮度可随鼠标悬停改变。按当前列表重算同一行及锁位、星数与高亮，不比插画。
-            _require(barista.menu_label(fresh) and barista.inspect_levels(fresh)==levels)
-            if barista.highlighted(fresh,levels)!=selected:
-                raise NavChanged("营业关卡高亮变化，重新读取原列表")
-            if not coffee_menu.row_covers(fresh,wanted,point):
+            # 移入时悬停亮框不代表已选中。按下并让开指针后才确认新关名、唯一高亮和实价。
+            _require(barista.menu_label(fresh))
+            if not coffee_menu.selectable_row(fresh,proof.frame,levels,wanted,point):
                 raise NavChanged("本次营业目标行已移出原点，未选关")
             _fresh(ctx,proof.kind)
         return
@@ -3413,9 +3421,9 @@ def _confirm_once(ctx,proof,point,*,moving,pixels):
             elif click is not None or vars(ctx).get("_material_target") is not None:
                 raise NavChanged("材料列表的点击与滚轮凭据冲突，未操作")
             else:
-                page=material_cards.list_page(fresh,material_cards.POTENTIAL[-1])
-                tab=material_cards.category(fresh,page,"潜质探索")
-                _require(not page.blocking_notice() and tab and material_cards._active(fresh,tab) is True)
+                cached=vars(ctx).get("_material_read")
+                page=cached[1] if cached and cached[0] is proof.frame else None
+                _require(material_cards.scroll_ready(proof.frame,page,fresh))
                 _fresh(ctx,proof.kind)
         return
     if proof.phase=="party" and proof.kind=="主菜单":

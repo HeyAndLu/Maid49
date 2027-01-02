@@ -148,11 +148,14 @@ def _list_body(ctx,frame,name,until,*,selected_page=None):
     # 周本实测依次绘制到最后一行。前五行能看到时，重案回顾仍可能没出现。
     # 此处只决定是否在已有的短观察窗内多取新图，实际点击仍由 category 搜索整个可见列表。
     if cards_only:
-        body=(left,307,right,840)
+        # 标题先于前往和价格绘制。卡面中部可能只有鼠标，不能据此把空底当成列表。
+        body=(left,307,right,365)
     elif name in cards.CASES:
         body=(287,794,449,846)
     else:
-        body=(287,418,415,830)
+        # 左侧分类逐行出现。只用对应标题一带判动画，找字仍搜全栏。
+        row={"日常筹备":426,"潜质探索":522,"手法积累":717}.get(cards.tab_for(name),522)
+        body=(287,row-12,415,row+18)
     l,t,r,b=position.expand(body)
     if cards_only and any(l<=v.x<r and t<=v.y<b for v in selected_page.labels):
         # 有卡面文字但缺关名或价格属于真实缺项，不能当空底跳过。
@@ -172,6 +175,25 @@ def _list_body(ctx,frame,name,until,*,selected_page=None):
                 or not empty(frame)):
             break
     return frame
+
+
+def _leaving_list(ctx,first):
+    """只观察卡片页有没有开始退出。始终不变时才把原按钮交回普通补点流程。"""
+    sent=getattr(vars(ctx).get("_last_click"),"sent_at",0.)
+    if not sent or first is None:
+        return None
+    # 燃烧实验实测松手 0.7 秒后仍是历练原卡，下一帧已切地图。分类区远离按钮悬停特效，
+    # 等它一变就查地图，免去正常跳转时整页重读一次旧卡。不凭图像变化判定到达。
+    steady=retrying.region_settled((258,299,515,821),first=first)
+    until=min(ctx.end,sent+1.35)
+    while time.monotonic()<until:
+        image=retrying.observe(ctx)
+        if image is not None and not steady(image):
+            heading=vision.sections(image,(position.expand((65,20,245,125)),))
+            if not cards._training(image,heading):
+                return image
+        ctx.wait(.09)
+    return None
 
 
 def _list(ctx,name,page,frame,preview):
@@ -299,6 +321,8 @@ def _list(ctx,name,page,frame,preview):
                 confirmed=clicks.confirm(ctx,frame=frame)
                 pending_tab=None
                 if confirmed:
+                    # 已从分类选择进入卡片定位，上一页识别用时不占用新页的补读时间。
+                    until=min(ctx.end,time.monotonic()+14)
                     fresh=_list_body(ctx,frame,name,until,selected_page=current)
                     if fresh is not frame:
                         # 只交接新图。旧分类框、选中态及点击许可都不跨帧。
@@ -315,6 +339,8 @@ def _list(ctx,name,page,frame,preview):
                 # 首屏第三行只有标题。确认这不是别的界面后，向下滚一次，再依实际文字核对价框和按钮。
                 ctx.check()
                 ctx.scroll_materials()
+                # 唯一一次下滚完成。必须看滚后的实际卡片，不能用翻页前的计时跳过结果。
+                until=min(ctx.end,time.monotonic()+14)
                 scrolled=True
                 changes=0
                 expanded=False
@@ -341,9 +367,11 @@ def _list(ctx,name,page,frame,preview):
                 finally:
                     ctx._material_target=None
                 with click_result.sending(ctx):
-                    _maybe_repeat(ctx,name,button,"open")
+                    transition=_leaving_list(ctx,frame)
+                    if transition is None:
+                        _maybe_repeat(ctx,name,button,"open")
                 ctx.log(f"{section} · {name} · 已点击前往")
-                return
+                return transition
         if changes==0:
             missing=("分类或历练页标题未读全" if not tab else "分类选中动画未稳定" if active is None
                      else "切栏已请求，原分类仍未选中" if not active else "分类已选中，缺少同卡关名、价格或前往")
@@ -362,18 +390,20 @@ def _list(ctx,name,page,frame,preview):
         clicks.failed(ctx,"wrong_view")
         raise RuntimeError("已切换材料页签，落点不明，未重放分类点击")
     else:
-        incidents.signal(ctx,"wrong_view")
+        incidents.signal(ctx,"wrong_view",frame=frame if frame is ctx._frame else None)
     if on_list:
         raise RuntimeError("仍在已识别的材料列表，未核实同名目标，没有返回主菜单或替换副本")
     raise menu_recovery.Unreadable("未读清"+section+"中的"+name+"，没有点击其他副本")
 
 
-def _arrival(ctx,name):
+def _arrival(ctx,name,*,landed=None):
     """刚发出快速移动后等待同名沙漏。只允许使用本次传送确定的地点，未到达前不移动。"""
     from modules.dungeon.repeat import dungeon_recovery
     start=time.monotonic()
     end=start+40
     frame=dungeon_recovery.landing_frame(ctx,name)
+    if frame is None and landed is ctx._frame and ctx.frame_epoch==ctx.focus_epoch:
+        frame=landed
     # 正常传送先等探索标记。世界已出现或进入最后的核实区间后，只能补读同一落点。
     while frame is None and time.monotonic()<end-11:
         ctx.check()
@@ -408,7 +438,7 @@ def _arrival(ctx,name):
         if vars(ctx).get("_replay_stage")==name:
             ctx.log(f"{name} · 已核实原关沙漏，准备靠近")
         else:
-            ctx.log(f"{name} · 传送落点耗时 {time.monotonic()-start:.1f} 秒")
+            ctx.log(f"{name} · 传送落点核对耗时 {time.monotonic()-start:.1f} 秒")
         return found[:2]
     incidents.signal(ctx,"wrong_view")
     raise menu_recovery.Unreadable("未核实"+name+"对应的沙漏落点，未自动移动")
@@ -560,12 +590,13 @@ def select_stage(ctx,name,*,tier=0,preview=False):
             if not can_move:
                 # 只读同名地图，卡片失败时不能让菜单层重新点击原操作。
                 with click_result.outcome(ctx) as outcome:
-                    _list(ctx,name,page,frame,preview)
+                    transition=_list(ctx,name,page,frame,preview)
                     ctx.phase="teleport"
                     def visible(target):
                         return (supplies.teleport(target,stage=name) or
                                 supplies.guidance_map(target,name,vars(ctx).get("_frame")))
-                    page,frame=panels.wait_page(ctx,visible,name+"地图",region="map",missing=RuntimeError)
+                    page,frame=panels.wait_page(ctx,visible,name+"地图",region="map",missing=RuntimeError,
+                                                initial=transition)
                     outcome.confirm(frame)
             with click_result.outcome(ctx) as outcome:
                 # 固定框只提示已经到地图。传送及未开通判定必须另取本帧实际标题与按钮。
@@ -582,12 +613,14 @@ def select_stage(ctx,name,*,tier=0,preview=False):
                     raise RuntimeError("未核实同一材料地图的真实控件，没有传送")
                 page,frame,guidance=ready
                 if guidance:
+                    # 地图已经由当前帧确认，此处没有发出传送。退回失败仍由公共纠错留证。
+                    outcome.confirm(frame)
                     panels.leave_map(ctx,name)
                     raise panels.TravelUnavailable(name+"地图仅可追踪，未传送或进本")
                 ctx.phase="teleport"
                 with reading.travel_result(ctx):
-                    panels.transfer(ctx,name,page,frame)
-                    page,frame=_arrival(ctx,name)
+                    landed=panels.transfer(ctx,name,page,frame)
+                    page,frame=_arrival(ctx,name,landed=landed)
                     outcome.confirm(frame)
                     page,frame=_entry(ctx,name,page,frame,just_arrived=True)
         else:

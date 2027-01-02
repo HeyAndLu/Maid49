@@ -242,7 +242,7 @@ def _locate_wallet(frame,cx,cy,labels,*,digits_only=False):
     return labels,offset
 
 
-def income_flash(frame):
+def income_flash(frame,*,fading=False):
     """商店出售后的正数浮字。只决定是否稍等新画面，绝不从颜色推算到账或改变线索。"""
     # 出售后一瞬间，票根右侧原白色余额会整栏换成金色的「+3」「+4」。
     # 跟随本帧红票根，不以旧金额的宽度或固定位置截取。普通白字和混合画面交回实际读数。
@@ -254,7 +254,11 @@ def income_flash(frame):
     blue,green,red=cv2.split(frame[t:b,l:r].astype(np.int16))
     gold=(red>140)&(green>110)&(red-blue>32)&(green-blue>16)
     white=(blue>140)&(green>140)&(red>140)&(np.abs(red-blue)<23)
-    return np.count_nonzero(gold)>max(7,2*np.count_nonzero(white))
+    if np.count_nonzero(gold)>max(7,2*np.count_nonzero(white)):
+        return True
+    # 出售时「+2」会先变暗，白色总额才淡入。只在刚见过本次浮字时等数字恢复，
+    # 不把浮字读成余额，也不为普通商店读数增加条件。
+    return fading and vision.light_number_bounds(frame,area) is None
 
 
 def wallet_offset(page,frame,*,center=(364,65),require_ticket=False):

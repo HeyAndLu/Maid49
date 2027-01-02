@@ -1,4 +1,4 @@
-"""城市地产空位协助。只选空岗和空闲角色，按新倒计时与实际席位增量确认派出。"""
+"""城市地产空位协助。只选空岗和空闲角色，按协助总览的席位增量确认派出。"""
 from dataclasses import dataclass, replace
 import re
 import time
@@ -74,7 +74,7 @@ def _ratio(frame):
     """协助上限可能拆成前缀与比例，只接受同栏唯一的完整读数。"""
     values=set()
     for item in vision.measured_labels(frame,LIMIT):
-        match=re.search(r"(?<!\d)(\d{1,2})[/／](\d{1,2})(?!\d)",item.text)
+        match=re.search(r"(?<!\d)(\d{1,2})[/／](\d{1,2})(?!\d)","".join(item.text.split()))
         if match and item.confidence>vision.PAGE_SCORE:
             values.add(tuple(map(int,match.groups())))
     if len(values)==1:
@@ -84,21 +84,8 @@ def _ratio(frame):
     return None
 
 
-@dataclass(frozen=True)
-class Row:
-    """总览中的实测按钮和同一行的工作状态。"""
-    x:int
-    y:int
-    active:bool
-    free:bool
-
-    def button(self):
-        # 在黑色按钮内靠左，避开下一次回读的「协助 / 召回」文字。
-        return vision.Label("协助",self.x-56,self.y,bounds=(self.x-96,self.y-19,self.x+97,self.y+20))
-
-
-def _rows(frame):
-    """在白色行卡上定位深色胶囊。计时条、在岗头像、召回字样任一出现即排除。"""
+def _free_job(frame):
+    """只找当前能点的空岗。先排除有计时条或头像的岗位，避免在已派出的行上读字。"""
     area=JOBS
     l,t,r,b=position.search_area(area,padding=(146,46,146,46))
     gray=cv2.cvtColor(frame[t:b,l:r],cv2.COLOR_BGR2GRAY)
@@ -117,43 +104,26 @@ def _rows(frame):
         blue,g,red=cv2.split(timer.astype(np.int16))
         clock=((red-blue>22)&(g-blue>12)&(red>77)).mean()>.22
         portraits=cv2.cvtColor(photos,cv2.COLOR_BGR2GRAY).std()>27
-        found.append((x,y,clock,portraits))
-    found.sort(key=lambda z:z[1])
+        if not clock and not portraits:
+            found.append((x,y))
     if not found:
-        return ()
-    txt=vision.words_at(frame,*[(x-42,y-18,x+42,y+18) for x,y,*_ in found],names=("协助","召回"))
-    rows=[]
-    for (x,y,clock,photos),(word,score) in zip(found,txt):
-        if not clock and not photos and (score<=vision.PAGE_SCORE or word not in ("协助","召回")):
+        return None
+    found.sort(key=lambda z:z[1])
+    txt=vision.words_at(frame,*[(x-42,y-18,x+42,y+18) for x,y in found],names=("协助","召回"))
+    for (x,y),(word,score) in zip(found,txt):
+        if score<=vision.PAGE_SCORE or word not in ("协助","召回"):
             label=_word(frame,(x-35,y-17,x+35,y+17),"协助")
             if label and abs(label.y-y)<32:
                 word,score=label.text,label.confidence
-        active=bool(clock and (photos or word=="召回"))
-        free=bool(not clock and not photos and word=="协助" and score>vision.PAGE_SCORE)
-        rows.append(Row(x,y,active,free))
-    return tuple(rows)
-
-
-@dataclass(frozen=True)
-class Board:
-    """总览。记录原画面所属行，选择页回到总览后只用同一行核对。"""
-    count:tuple
-    rows:tuple
-
-    def row_at(self,original):
-        near=[row for row in self.rows if abs(row.y-original.y)<88]
-        return near[0] if len(near)==1 else None
-
-
-def _board(frame):
-    """协助总览由自身标题、同栏容量及实际岗位共同限定。"""
-    if _word(frame,OVERVIEW,"协助总览",title=True):
-        count=_ratio(frame)
-        if count:
-            rows=_rows(frame)
-            if rows:
-                return Board(count,rows)
+        if word=="协助" and score>vision.PAGE_SCORE:
+            # 在黑色按钮内靠左，避免鼠标遮住下一帧的按钮文字。
+            return vision.Label("协助",x-56,y,bounds=(x-96,y-19,x+97,y+20))
     return None
+
+
+def _on_board(frame):
+    """总览页标题独立于下方岗位。派遣成功动画会遮挡列表并改变岗位顺序。"""
+    return _word(frame,OVERVIEW,"协助总览",title=True) is not None
 
 
 def _back(frame):
@@ -279,7 +249,6 @@ class Choice:
     frame:np.ndarray
     button:vision.Label
     count:tuple
-    row:Row|None=None
     selected:tuple=()
     card:int|None=None
     leave_list:bool=False
@@ -303,13 +272,8 @@ class Choice:
             if info.occupied==self.count:
                 return _home(frame,info)
         elif self.phase=="estate_choose" or self.phase=="estate_return" and not self.leave_list:
-            board=_board(frame)
-            if board and board.count==self.count:
-                if self.phase=="estate_return":
-                    return _back(frame)
-                row=board.row_at(self.row)
-                if row and row.free:
-                    return row.button()
+            if _on_board(frame) and _ratio(frame)==self.count:
+                return _back(frame) if self.phase=="estate_return" else _free_job(frame)
         else:
             roster=_roster(frame)
             if roster and roster.selected==self.selected:
@@ -341,18 +305,15 @@ def _response(ctx,choice,frame,roster):
             if roster.selected!=choice.selected:
                 choice.scope.claim_changed=True
         return None
-    board=_board(frame)
-    if board is None:
+    if not _on_board(frame):
         return None
+    # 已回到总览就不再补按“开始”。游戏会把刚派出的项目移到在岗区，
+    # 例如第三行滨河公园上移到第二行。只看本次派遣前后已用席位的变化。
     choice.scope.claim_changed=True
-    if phase=="estate_first_start":
-        used,total=choice.count
-        row=board.row_at(choice.row)
-        if row and row.active and board.count==(used+1,total):
-            return board
-    elif board.count==choice.count:
-        return board
-    return None
+    used,total=choice.count
+    expected=(used+1,total) if phase=="estate_first_start" else choice.count
+    count=_ratio(frame)
+    return count if count==expected else None
 
 
 def _send(ctx,choice,deadline):
@@ -471,12 +432,36 @@ def _return(ctx,count,*,roster=None,verified=True):
             state=_roster(image)
             valid=state and state.selected==selected
         else:
-            state=_board(image)
-            valid=state and state.count==count
+            valid=_on_board(image) and _ratio(image)==count
         if valid and (target:=_back(image)):
             return _step(ctx,"estate_return",target,count,selected=selected,leave_list=leaving)
     incidents.signal(ctx,"timeout",frame=ctx._frame)
     raise RuntimeError("协助右上返回控件尚未读清，未切换到其他页面")
+
+
+def _next_job(ctx,count):
+    """只在需要下一组时找空岗。先复用总览，动画遮挡按短间隔取新帧，持续缺项才延迟补读。"""
+    ctx.phase="estate_choose"
+    initial=ctx._frame
+    deadline=min(ctx.end,time.monotonic()+30.)
+    for fast in (True,False):
+        for image in retrying.samples(ctx,initial=initial if fast else None,pause=.19 if fast else None,
+                                      observe_only=True,static=False,notify_after=retrying.MAX_RETRIES+1,
+                                      deadline=deadline):
+            if image is None:
+                continue
+            try:
+                if image is not initial and (not _on_board(image) or _ratio(image)!=count):
+                    continue
+                if button:=_free_job(image):
+                    return button
+                if image is initial:
+                    ctx.log("地产协助 · 仍有空位，等候岗位显示")
+            except vision.TimedOverlay as error:
+                incidents.signal(ctx,"read",frame=image,error=error)
+        if fast:
+            locate.missing(ctx,ctx._frame,JOBS)
+    return None
 
 
 def fill(ctx,view):
@@ -495,49 +480,30 @@ def fill(ctx,view):
                     target=_home(frame,actual.info)
                     if target:
                         break
-    board=_step(ctx,"estate_overview",target,baseline)
+    count=_step(ctx,"estate_overview",target,baseline)
     sent=0
     reason=""
     for _ in range(baseline[1]-baseline[0]):
         ctx.check()
-        job=next((item for item in board.rows if item.free),None)
+        job=_next_job(ctx,count)
         if job is None:
-            # 已派行的倒计时可以结清上一笔，却不能证明下面的空行已经画完。
-            # 只有剩余容量明确且未见空岗才等新图。按同一总览和当前席位找下一行。
-            ctx.phase="estate_choose"
-            locate.missing(ctx,ctx._frame,JOBS)
-            ctx.log("地产协助 · 仍有空位，等候岗位显示")
-            deadline=min(ctx.end,time.monotonic()+30.)
-            for image in retrying.samples(ctx,observe_only=True,static=False,
-                                          notify_after=retrying.MAX_RETRIES+1,deadline=deadline):
-                if image is None:
-                    continue
-                fresh=_board(image)
-                if not fresh or fresh.count!=board.count:
-                    continue
-                board=fresh
-                job=next((item for item in board.rows if item.free),None)
-                if job is not None:
-                    break
-            if job is None:
-                reason="容量未满，复查后未见可用空岗"
-                break
-        ctx.log("地产协助 · 已跳过在岗人员，选择第 %d 行"%(1+board.rows.index(job)))
-        roster=_step(ctx,"estate_choose",job.button(),board.count,row=job)
+            reason="容量未满，复查后未见可用空岗"
+            break
+        roster=_step(ctx,"estate_choose",job,count)
         for _slot in range(2):
             if not roster.available:
                 break
             card,button=roster.available[0]
-            roster=_step(ctx,"estate_pick",button,board.count,row=job,selected=roster.selected,card=card)
+            roster=_step(ctx,"estate_pick",button,count,selected=roster.selected,card=card)
             ctx.log("地产协助 · 当前已选 %d/2 人"%roster.portraits)
         if roster.portraits!=2:
             reason="当前空闲角色不足两人"
-            board=_return(ctx,board.count,roster=roster)
+            count=_return(ctx,count,roster=roster)
             break
-        board=_step(ctx,"estate_first_start",roster.start,board.count,row=job,selected=roster.selected)
+        count=_step(ctx,"estate_first_start",roster.start,count,selected=roster.selected)
         sent+=1
-        ctx.log("地产协助 · 新倒计时已出现，已用 %d/%d"%board.count)
-    home=_return(ctx,board.count,verified=not reason)
+        ctx.log("地产协助 · 已用 %d/%d"%count)
+    home=_return(ctx,count,verified=not reason)
     desc="新派 %d 组，协助位 %d/%d"%(sent,*home.info.occupied)
     if reason:
         from modules.management.orchestration import run_history

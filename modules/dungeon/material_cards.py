@@ -129,6 +129,18 @@ def category(frame, page, section):
     return vision.Label(section,actual.x,actual.y,actual.confidence,bounds=actual.bounds)
 
 
+def category_button(title):
+    """左栏同名分类的可点击内区。保留实测中心，分类未稳定时也不把搜索容差加进点击区。"""
+    if (not locating.measured(title) or title.sample is not None or title.text not in _HINTS):
+        return title
+    # 1080p 的左栏每张卡约 264×78，行距约 97。标题中心距顶约 27，
+    # 副标题约在其下 27。仅使用两行所在的卡片内部，不碰上下分隔带或右边的「前往」。
+    left,top,right,bottom=title.bounds
+    bounds=(max(1,left-32),max(1,min(top,title.y-21)),
+            min(position.WIDTH-1,right+32),min(position.HEIGHT-1,max(bottom,title.y+44)))
+    return vision.Label(title.text,title.x,title.y,title.confidence,bounds=bounds)
+
+
 def _active(frame,title):
     """同一实测标题行左侧的选中色带。中心和外带不一致属于切换动画，不得当成未选中。"""
     if not locating.measured(title):
@@ -157,6 +169,21 @@ def _active(frame,title):
     return None
 
 
+def scroll_ready(base,page,fresh):
+    """第三行翻页只跟踪左栏和历练标题。滚动中的卡片不参与判断，也不授权点击。"""
+    if page is not None:
+        tab=category(base,page,"潜质探索")
+        heading=page.only(("历练",),(65,66,245,125))
+        if (tab and locating.measured(heading) and _active(base,tab) is True
+                and _active(fresh,tab) is True and vision.same_feature(base,fresh,tab.bounds)
+                and vision.same_feature(base,fresh,heading.bounds)):
+            return True
+    # 标题平移或动画改变时，按公共容差只找不随右栏滚动的部分。
+    left=vision.sections(fresh,(position.expand((66,17,260,125)),position.expand((255,300,492,856)))).safe()
+    tab=category(fresh,left,"潜质探索")
+    return bool(not left.blocking_notice() and tab and _active(fresh,tab) is True)
+
+
 def list_page(frame,name):
     """按三列或周本竖卡的总区域扩展，避免按列切断横滑文字。标题和前往须在同张卡上。"""
     zone=(531,292,1095,862) if name in CASES else (741,272,1715,825)
@@ -182,9 +209,9 @@ def retarget(frame,page,name,old):
 
 
 def original_target(frame,page,name,old):
-    """临按时必须是本帧同一控件且实际点仍在字框内，滚轮不传入本函数。"""
+    """原点仍在同一分类按钮内即可。单张关卡的前往仍按原列、关名和实际按钮判定。"""
     current=retarget(frame,page,name,old)
-    return bool(current and locating.contains(current,(old.x,old.y)))
+    return bool(current and locating.contains(category_button(current),(old.x,old.y)))
 
 
 def same_choice(frame,choice,point):

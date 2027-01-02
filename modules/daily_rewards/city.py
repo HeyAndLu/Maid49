@@ -434,7 +434,7 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
     from modules.combat import duel
     # 补点复用原步骤的时限。看见明确冷却就直接交还，不等第二次倒计时跳字。
     cooling=ctx.phase=="estate_claim" and accept is not None
-    pending=receipt or ctx.phase in ("estate_claim","estate_assist","estate_dispatch","assist_close")
+    pending=receipt or ctx.phase in ("estate_claim","estate_assist","estate_dispatch")
     timeout,limit,pause=30.,24,.055
     end=min(ctx.end,time.monotonic()+timeout)
     scans=0
@@ -487,6 +487,7 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
                 break
         elif i:
             ctx.wait(pause)
+        stage_transition=receipt and scope is not None and scope.ticket.name=="stages" and (not i or just_closed)
         just_closed=False
         unstable=False
         if time.monotonic()>=end:
@@ -494,7 +495,12 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
         if not i and initial is not None:
             page,frame=initial
         else:
-            frame=retrying.observe(ctx) if pending or i else duel.sample(ctx)
+            frame=None
+            if stage_transition:
+                from modules.daily_rewards import stages
+                frame=stages.result_frame(ctx,scope,closed,end)
+            if frame is None:
+                frame=retrying.observe(ctx) if pending or i else duel.sample(ctx)
             if frame is None:
                 incidents.signal(ctx,"read",pending=pending)
                 last=None
@@ -584,17 +590,21 @@ def stable(ctx,read,title,*,initial=None,receipt=False,accept=None,stable_slots=
                    attempt=retries,limit=retrying.MAX_RETRIES)
             last=None
             continue
-        # 普通收益的同帧金条已消失、明确转为冷却即可确认。报告行、协助位仍核实实际结果。
-        signature=info.occupied if stable_slots else info.signature()
         ctx.check()
         if (time.monotonic()>=end or epoch!=ctx.focus_epoch or ctx.frame_epoch!=epoch
                 or frame is not ctx._frame or ctx.focus_pending.is_set()):
             incidents.signal(ctx,"motion",frame=frame,pending=pending)
             last=None
             continue
-        if (cooling or not pending and accept is None and not stable_slots and scope is None
+        if (cooling or ctx.phase=="estate_assist" and scope is not None and heading and heading[0]=="协助报告"
+                or ctx.phase=="assist_close" and not pending and not stable_slots and scope is None
+                or not pending and accept is None and not stable_slots and scope is None
                 and (preview or title in ("阶段计划","城市地产"))):
             return View(page,frame,info)
+        # 阶段本票已有完整「已获得」、已关闭且回到阶段页。不要再用两帧下方列表核对这笔奖励。
+        if receipt and closed and scope is not None and scope.ticket.name=="stages" and scope.gift_close is not None:
+            return View(page,frame,info)
+        signature=info.occupied if stable_slots else info.signature()
         if last is None:
             last=signature
         elif signature==last:
@@ -638,8 +648,7 @@ def verify(ctx,view,label,read):
             # 该控件后查遮挡，其他业务仍在这里先执行通用拦截。
             from modules.daily_rewards import estate
             report=(isinstance(view.info,estate.Report) and read in (estate.received,estate.report)
-                    and ctx.phase in ("assist_close","estate_dispatch")
-                    and vars(ctx).get("_assist_rows")==view.info.rows)
+                    and ctx.phase=="estate_dispatch" and vars(ctx).get("_assist_origin") is not None)
             if page.obtained() or not report and page.blocking_notice():
                 incidents.signal(ctx,"daily",frame=frame)
                 break

@@ -156,7 +156,13 @@ def _open_training(ctx,*,sync=True):
             frame=start
             observed=page
         else:
-            frame=retrying.observe(ctx)
+            if opened and not attempt:
+                # 待办标题先到，漫游和历练页签仍在下滑。只在刚打开时观察这两格，
+                # 避免用滑动中的文字位置进入临按，已在页内时直接沿用原帧。
+                tabs=retrying.region_settled((287,192,785,279))
+                frame=retrying.after_fade(ctx,seconds=.65,ready=tabs)
+            else:
+                frame=retrying.observe(ctx)
             if frame is None:
                 misses+=1
                 last_origin=None

@@ -2,23 +2,29 @@
 
 ![49号女仆 · 女仆协会四十九号女仆阿芙为您服务](.github/maid49-header.svg?v=alf-7040501d)
 
-**《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　单账号
+**《白银之城》国服非官方桌面助手**　·　Windows x64　·　简体中文　·　多账号轮换
 
-[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/Maid49-v0.8.0-beta.13-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.13)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
+[**下载 Windows x64 便携版**](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/Maid49-v0.8.0-beta.14-Windows-x64.zip)　｜　[预发行说明](https://github.com/HeyAndLu/Maid49/releases/tag/v0.8.0-beta.14)　｜　[使用说明](使用说明.md)　｜　[更新记录](notices/变更.md)　｜　[反馈问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml)
 
 </div>
 
 本来只想让阿芙帮我收个房租。后来她学会了排日程、算体力，甚至坐上了红藤秘弈的牌桌。
 
-**v0.8.0-beta.13 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
+**v0.8.0-beta.14 预发行版**　·　免费开源，不卖激活码，不收进群费。反馈 QQ 群 **809778002**。
 
-**Beta 13** 普通副本战后更容易认出领奖提示。按 F 没有打开面板时会补按一次，寻奖失败时优先接回原场奖励，必要时按原关原阶重进一次。
+**Beta 14 支持多账号轮换。** 在左侧「账号管理」里勾选参与账号，为各个角色保存自己的今日计划。选前台或后台后，点「轮换运行」即可按名单依次执行。只想查看余额时，点「轮换读体力」，这一步不执行日常、不领奖、也不用药。
+
+- **沿用原计划**　升级前保存的常用计划仍可复制。副本、次数和保留体力按号保存，本次用药数量单独填写，默认为 0。
+- **先用已有登录记录**　助手按手机号选择游戏登录记录，进城后用 UID 确认角色。密码可不填。验证码、扫码、实名验证需要本人完成。
+- **中断后继续**　同一游戏日再次确认相同的轮换计划时，只列出未完成的安排。已结算的固定挑战不重复领取，跳过的副本会单独标明。
 
 **今日计划可以直接输入挑战次数。** 普通副本每次 30 体力，旅馆启示每次 60 体力，双倍领取计 2 次。要连续刷多管体力，加入目标后勾选「自动使用体力药」，选择「按需」或填写最多用几瓶。默认不用药。
 
-第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/Maid49-v0.8.0-beta.13-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
+第一次用只需下载 [Windows x64 便携包](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/Maid49-v0.8.0-beta.14-Windows-x64.zip)，解压到新文件夹，打开 `49号女仆.exe`。无需安装 Python。更新前先停掉旧版任务，保留旧目录和已有记录。
 
-[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/SHA256SUMS.txt)
+[多账号轮换](使用说明.md#多账号轮换)　·　[旅馆三种任务](使用说明.md#旅馆的三种任务)　·　[今日计划](使用说明.md#今日计划)　·　[后台模式](使用说明.md#后台模式)　·　[SHA-256 校验表](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/SHA256SUMS.txt)
+
+**实测范围**　开发期间用两个账号验证了前台切号读体力、分身自动换号和按号接续。两个角色都达成当日活跃目标并领完五档足迹。有一号缺少旅馆入口，修正后接回原进度。最后的菜单指针和咖啡选关调整还未完整回测。首次轮换请在场观察，建议先用[轮换读体力](使用说明.md#多账号轮换)核对账号顺序。
 
 **此前实测**　开发期间，海基主控已通关辉煌岁月 I 和 IV。窃语与秘辛 IV、摩登时代 IV 受游戏解锁条件限制，雾宁主控、从预览返回选人再换位、分身换位和连续补药仍待实测。四类普通历练均已分段实领，其中行装入口和领奖修正已在狼王的狩猎三阶验证。首次使用建议在场观察。
 
@@ -41,6 +47,7 @@
 
 | 想做的事 | 左侧入口 | 运行前先看 |
 | --- | --- | --- |
+| 自动切换账号，每号单独安排 | 账号管理 | 先添加账号、保存各号计划，再勾选参与名单。详见[多账号轮换](使用说明.md#多账号轮换) |
 | 收租、收邮件、安排副本 | 今日计划 | 核对免费领取、挑战次数、预计体力、用药选择和空闲行程 |
 | 看恢复时间及本周进度 | 体力与周常 | 空闲时依据已保存的读数计时 |
 | 刷材料、手法和行装 | 历练与战斗 | 先核对关卡、等阶和准备领取的份数 |
@@ -77,11 +84,11 @@
 
 遇到问题先查[已有反馈](https://github.com/HeyAndLu/Maid49/issues)，再选 [报告问题](https://github.com/HeyAndLu/Maid49/issues/new?template=bug.yml) 或 [提个建议](https://github.com/HeyAndLu/Maid49/issues/new?template=suggestion.yml)。写明版本、分辨率、当时的页面和预期结果就很有帮助。
 
-排查记录保存在本机，导出前可以选择是否附图。公开反馈请遮住 UID、昵称、私人路径和聊天信息。请勿提交密码、验证码、完整账本、原始日志或未经检查的反馈包。
+排查记录保存在本机，导出前可以选择是否附图。公开反馈请遮住登录账号、UID、备注、昵称、私人路径和聊天信息。请勿提交密码、验证码、账号绑定文件、完整账本、原始日志或未经检查的反馈包。
 
 ## 源码与构建
 
-[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.13)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/Maid49-v0.8.0-beta.13-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/SHA256SUMS.txt)
+[本版标签](https://github.com/HeyAndLu/Maid49/tree/v0.8.0-beta.14)　·　[对应源码 ZIP](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/Maid49-v0.8.0-beta.14-Source.zip)　·　[校验清单](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/SHA256SUMS.txt)
 
 正式入口为 `main.py` 和 `app.py`，功能代码在 `modules/`，界面在 `ui/`，桌面分身控制器在 `modules/background/native/`。旅馆的事件、启示识别索引和选择策略随源码提供。[索引来源与范围](notices/来源.md#旅馆资料与源码范围)说明了游戏资料和项目代码的区别。
 
@@ -93,7 +100,7 @@
 
 后台功能需要完整便携包和同版[原生分身控制器](modules/background/native/)。构建需要 .NET Framework 4.8、系统 x64 C# 编译器及符合依赖清单的独立基础解释器。
 
-从本版发行页下载 [afu-1004.ico](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.13/afu-1004.ico)，放在源码根目录的 `assets/afu-1004.ico`。它与同版便携包 `程序/assets/afu-1004.ico` 完全一致。构建时会核对原件摘要。
+从本版发行页下载 [afu-1004.ico](https://github.com/HeyAndLu/Maid49/releases/download/v0.8.0-beta.14/afu-1004.ico)，放在源码根目录的 `assets/afu-1004.ico`。它与同版便携包 `程序/assets/afu-1004.ico` 完全一致。构建时会核对原件摘要。
 
 将 `$modelFile` 设为核实过的 PP-OCRv6 small 文件绝对路径。已安装 Pillow 12.3.0 时将 `$pillowBundle` 设为 `$null`。如使用其他版本，可将它设为原版 Beta 7 公开 Windows x64 便携 ZIP 的绝对路径。构建器核对整个 ZIP 后只读取其中的 Pillow 12.3.0 及附带许可。
 

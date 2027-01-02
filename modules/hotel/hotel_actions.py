@@ -1385,6 +1385,9 @@ def repair_navigation(ctx,*,observed=None):
                 return None
             target=check(f)
             return target if isinstance(target,Control) and target.text==source[3].name else None
+        if name=='city_item':
+            # menu_card 本身已确定主菜单和待办入口，同一张图不再定位第二次。
+            return check(f)
         fresh=navigation_source(name,f)
         if name=='partners':
             from modules.hotel.hotel_party import same_face
@@ -1393,28 +1396,23 @@ def repair_navigation(ctx,*,observed=None):
         elif fresh!=source:
             return None
         return check(f)
-    point=None
-    for _ in range(1 if card or preview else 2):
-        f=observed if card or preview else ctx._fresh_frame(observe_only=True)
-        point=unchanged(f)
-        if point is None:
-            return False
-        ctx.check()
+    # 后继缺失时沿用本次业务回读图。公共补点许可仍绑定本次送达后、本窗实际采集的画面。
+    f=observed if observed is not None else ctx._fresh_frame(observe_only=True)
+    if f is not ctx._frame or unchanged(f) is None:
+        return False
+    ctx.check()
     ctx.hotel_navigation=None
     if not clicks.retry_once(ctx,f,kind='select' if preview else 'tab' if name=='city_tab' else 'open',
                              same_page=True,same_target=True,unchanged=True):
         return False
     ctx.hotel_sent=False
     try:
-        if card or preview:
-            # 公共首错留证可能耗时。用事后的新帧重定位，交看护按移动、临按两阶段独立复核。
-            point=unchanged(ctx._fresh_frame(observe_only=True))
-            if point is None:
-                raise screen_guard.NavChanged('旅馆原卡片或选中状态已变化，撤销补点')
+        # 留证后重新定位，原落点不沿用。移动和临按仍由公共看护核实本次实际控件。
+        point=unchanged(ctx._fresh_frame(observe_only=True))
+        if point is None:
+            raise screen_guard.NavChanged('旅馆原页或目标已变化，撤销补点')
         action=Action.located(name,unchanged,point)
         ctx.hotel_action=ctx.hotel_retrying=action
-        if not (card or preview):
-            validate(ctx,ctx._fresh_frame(observe_only=True))
         ctx.click(*action.point)
         insist(ctx.hotel_sent and ctx.delivered==sent+1 and not ctx._committing
                and not ctx._watch.held.active and not ctx._watch.held.channel_failed
@@ -1437,7 +1435,7 @@ def repair_navigation(ctx,*,observed=None):
         ctx.hotel_action=ctx.hotel_retrying=None
         ctx._watch.discard()
 
-def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,transition=False):
+def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,transition=False,for_click=False):
     """缺项、转场返回 None 才继续等待。False、0 等是有效读数，不当成缺字。
     多帧核同一业务身份，返回末帧实测结果。唯一同名控件允许平移，临按仍核真实落点。
     """
@@ -1456,7 +1454,7 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
     seeded=bool(first is not None and frames==2 and getattr(ctx,'hotel_dispatch_epoch',None)==epoch)
     count=1 if seeded else 0
     last=first if seeded else None
-    # 失焦可能让结算长时间暂停。看护已实际松键的暂停时间不耗费读数时限。
+    # 第六局结算在失焦中等待了 98 秒。看护已实际松键的暂停时间不耗费读数时限。
     # 保留控制器本次运行的绝对截止，切回后丢弃旧计数，只为新鲜帧恢复余量。
     waited=ctx.focus_waited
     # 当前分派的局部检查若超过约一秒仍没有目标，再认一次实际页面。切页不等旧动作的整段超时。
@@ -1481,7 +1479,7 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
         frame=None
         inspected=False
         try:
-            frame=ctx.diagnostic_frame()
+            frame=ctx.diagnostic_frame(for_click=True) if for_click else ctx.diagnostic_frame()
             now=read(frame)
             if (now is None and getattr(ctx,'hotel_dispatch',None) and time.monotonic()>=next_page
                     and ctx.focus_epoch==epoch):
@@ -1514,7 +1512,7 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
                     and (not j.pending or tick>=next_retry)):
                 # 明确的同页缺项或稳定入口漏读就在判定帧上报告。刚发出动作的正常载入不冒充故障。
                 same=not j.pending and reference and (actual_page if inspected else read_page(ctx,frame))==reference
-                # 以取帧时刻判转场。入房的第一帧读完耗时 2.57 秒，不能把它当成两秒后仍未进房。
+                # 以取帧时刻判转场。H149 入房的第一帧读完耗时 2.57 秒，不能把它当成两秒后仍未进房。
                 entry=not reference and not j.pending and seconds<30 and (not transition or tick>=next_retry)
                 # 等转场时先留正常动画时间。仍在原页或本次动作已过宽限才记缺项。
                 overdue=j.pending_send and tick>=next_retry and (seconds<30 or retryable_navigation(j.pending))
@@ -1526,9 +1524,9 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
                     if not j.pending and (seconds<=9 or same and not transition):
                         break
             if (getattr(ctx,'hotel_navigation',None) and tick>=next_retry
-                    and retryable_navigation(j.pending) and not j.deferred()):
+                    and frame is not None and retryable_navigation(j.pending) and not j.deferred()):
                 next_retry=time.monotonic()+NAV_RESPONSE
-                if repair_navigation(ctx):
+                if j.pending!='city_card' and repair_navigation(ctx,observed=frame):
                     count=0
                     last=None
                     continue
@@ -1559,7 +1557,8 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
                 picture=getattr(ctx,'hotel_judgment_frame',None)
                 clicks.failed(ctx,'read',frame=picture if picture is not None else desktop._NO_CAPTURE,pending=bool(pending and pending.pending))
             ctx.log('旅馆补证 · '+ctx.phase+' · 缺少 '+stage+' · '+('已发送，先查后继' if pending and pending.pending_send else '只补读'))
-        repair_navigation(ctx)
+        if pending and pending.pending!='city_card':
+            repair_navigation(ctx)
         while getattr(ctx,'hotel_read_try',0)<retrying.MAX_RETRIES:
             ctx.hotel_read_try=getattr(ctx,'hotel_read_try',0)+1
             if not retrying.wait_retry(ctx,ctx.hotel_read_try,deadline=ctx.end,report=False):
@@ -1569,7 +1568,7 @@ def stable(ctx,read,*,seconds=5,frames=2,first=None,identity=None,probe=False,tr
             for i in range(frames):
                 ctx.check()
                 try:
-                    fresh=ctx.diagnostic_frame()
+                    fresh=ctx.diagnostic_frame(for_click=True) if for_click else ctx.diagnostic_frame()
                     if epoch!=ctx.focus_epoch:
                         from modules.control import screen_guard
                         if not ctx.same_read_scope(original_game,epoch):
@@ -1748,17 +1747,19 @@ def retry_unsent(ctx,name,send,*,route=None):
             ctx.note('未发出，重新核对 '+name+' · '+type(exc).__name__+' · '+str(exc)[:95])
 
 def _click(ctx,name,check,caption,detail,*,point=None):
-    """使用双帧定位的唯一目标再用新帧核实。只提交一次，由业务代码另核后继。"""
+    """定位当前目标并发送一次，由业务后继决定是否补点。"""
     j=ctx.journal
     insist(j.pending is None,'已发步骤待核实，禁止重复提交')
     ctx.note(caption)
+    ordinary=retryable_navigation(name)
     if point is None:
         # 免费卡预选前已用整组三列选出唯一目标。本次定位只补一帧，随后看护仍逐次核对同一列。
         preselect=name.startswith(('pick_','bless_','relic_')) and not name.startswith('relic_accept_')
         # 已有完整卡面或整组事件选项时，单次缺字交还页面分派，不再困在五秒定位循环里。
         local=preselect or name=='settle' or name.startswith(('answer_','reshape_','evo_pick_'))
         seconds=30 if preselect or name.startswith(('accept_','equip_','relic_accept_')) else .85 if local else 5
-        point=stable(ctx,check,seconds=seconds,frames=1,transition=name in ('city_card','city_tab'))
+        point=stable(ctx,check,seconds=seconds,frames=1,transition=name in ('city_card','city_tab'),
+                     for_click=ordinary)
     insist(point is not None and ctx.hotel_window_ok(),'未找到原窗口目标')
     fill=name.startswith(('equip_','accept_','relic_accept_')) and '旁列待核' in detail
     if fill:
@@ -1770,18 +1771,24 @@ def _click(ctx,name,check,caption,detail,*,point=None):
     ctx.hotel_action=action
     try:
         # 同一件货、免费卡或登记末页刚完成定位时直接把原判定帧交给看护。
-        # 看护仍在移动与临按时看实际新图，不为同一次操作额外整页识别。
+        # 普通切页用上面已定位的按钮。只有后继没出现时才重新识别原页。
         current=getattr(ctx,'hotel_last_frame',None)
-        reuse=(name.startswith(('rematch_','pick_','equip_','bless_','accept_','relic_','goods_','buy_','till_','reshape_','join_'))
-               or name in ('start','settle','incentive_close','city_item','city_tab','city_card','team','tier','partners','browse_lock'))
-        if reuse and ctx.hotel_read_epoch==ctx.focus_epoch and ctx.can_reuse(current):
+        reuse=(ordinary or name.startswith(('rematch_','pick_','equip_','bless_','accept_','relic_','goods_','buy_','till_','reshape_','join_'))
+               or name in ('start','settle','incentive_close','team','browse_lock'))
+        if reuse and current is not None and ctx.hotel_read_epoch==ctx.focus_epoch and ctx.can_reuse(current):
             fresh=current
         else:
             fresh=ctx._fresh_frame()
             validate(ctx,fresh)
         if fill and '旁列待核' in detail:
             detail=refine_confirmation(ctx,name,detail,fresh)
-        source=navigation_source(name,fresh) if retryable_navigation(name) else None
+        # 打开待办和旅馆卡片时已读出唯一目标，等待后继失败才重新读原页。
+        if name=='city_item':
+            source='主菜单'
+        elif name=='city_card' and action.caption:
+            source=action.caption
+        else:
+            source=navigation_source(name,fresh) if ordinary else None
         with submission(ctx,name,detail):
             ctx.click(*action.point)
         ctx.hotel_click_id=(name,j.pending_send['n'],ctx.delivered)

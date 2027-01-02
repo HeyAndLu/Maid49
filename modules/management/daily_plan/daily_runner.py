@@ -27,15 +27,14 @@ def _hotel_visit(ctx,plan,row,limit,keep,*,resume):
     from modules.hotel import dispatch as hotel
     from modules.management.orchestration import tasks
     from modules.hotel.hotel_camera import HotelController
+    prior_phase=ctx.phase
+    ctx.phase="hotel"
     if (type(ctx) is not HotelController or ctx.task_id!="daily_plan" or not ctx._menu_owner
             or ctx._menu_owner!=ctx.cycle_owner or energy_clock.owner_mode(ctx._menu_owner)!=energy_clock.AUTO
             or ctx.energy_session.plan is not plan or not menu_recovery._ready(ctx)):
         raise RuntimeError("旅馆未接到本次日常的原号主菜单")
-    receipts.require_settled(ctx)
+    # _ready 已排除未结原票及未结束的旅馆步骤。这里仅检查游戏日。
     receipts.check_day(ctx)
-    j=vars(ctx).get("journal")
-    if j is not None and (j.active or j.pending or j.broken or j.deferred()):
-        raise RuntimeError("上个旅馆步骤未结，先检查原任务")
     session=ctx.energy_session
     weekly=row is None
     if weekly:
@@ -62,16 +61,16 @@ def _hotel_visit(ctx,plan,row,limit,keep,*,resume):
     for name in tuple(state):
         if name.startswith("hotel_"):
             state.pop(name)
-    old=ctx.task_id,ctx.phase,ctx.paid,ctx.auto_monthly,ctx.story_allowed,ctx._opening_menu,ctx.claim_attempted
+    old=ctx.task_id,ctx.paid,ctx.auto_monthly,ctx.story_allowed,ctx._opening_menu,ctx.claim_attempted
     previous_note=state.get("note")
     ctx._daily_hotel_row=row
     source=state.pop("_daily_hotel_training",None)
     ctx.hotel_from_training=row is not None and row is source
     ctx.hotel_confirmed=order.hotel_mode
     ctx.hotel_continue=order.hotel_continue
-    ctx.task_id,ctx.phase="hotel","hotel"
+    ctx.task_id="hotel"
     # 普通副本票据已结清。旅馆只使用本次行的预算和 Journal 实收，不取得普通副本领取资格。
-    # 已由 require_settled 核清前笔。只隔离普通领取的历史标志，原单、送达记录和已结金额原样保留。
+    # 仅隔离普通领取的历史标志，原单、送达记录和已结金额原样保留。
     ctx.paid=ctx.auto_monthly=ctx.story_allowed=ctx.claim_attempted=False
     ctx._opening_menu=True
     try:
@@ -86,7 +85,7 @@ def _hotel_visit(ctx,plan,row,limit,keep,*,resume):
             ctx._menu_preserved="旅馆已出现实收，未完成交接，保留原单不重刷"
         raise
     finally:
-        ctx.task_id,ctx.phase,ctx.paid,ctx.auto_monthly,ctx.story_allowed,ctx._opening_menu,ctx.claim_attempted=old
+        ctx.task_id,ctx.paid,ctx.auto_monthly,ctx.story_allowed,ctx._opening_menu,ctx.claim_attempted=old
         state.pop("_daily_hotel_row",None)
         if previous_note is None:
             state.pop("note",None)
@@ -96,6 +95,8 @@ def _hotel_visit(ctx,plan,row,limit,keep,*,resume):
     spent=session.credit_hotel(ctx,row,claims) if claims else 0
     if row is not None:
         ctx.log(result)
+    # 仅成功交回日常后才还原阶段。旅馆异常不能显示成前一关的精力核账。
+    ctx.phase=prior_phase
     return result,spent
 
 
@@ -142,6 +143,7 @@ def _weekly_hotel(ctx,plan,*,free_only=False):
     """由旅馆统一判断本周满分和领奖回执。未完固定任务优先于可选的周分附加领取。"""
     from modules.weekly import weekly_plan
     from modules.hotel import dispatch as hotel
+    from modules.hotel.hotel_city import NO_TAB
     session=ctx.energy_session
     if (vars(ctx).get("_daily_at_menu") and ctx._menu_owner==session.key==ctx.ledger.owner
             and hotel.weekly_settled(ctx,plan)):
@@ -160,7 +162,7 @@ def _weekly_hotel(ctx,plan,*,free_only=False):
         if (ctx.hotel_week==(weekly_plan.HOTEL_LIMIT,weekly_plan.HOTEL_LIMIT) or ctx.hotel_done_without_entry):
             return result
         if ctx.hotel_skipped:
-            if not limit:
+            if not limit or ctx.hotel_skipped==NO_TAB:
                 return result
             free_only=True
         elif not spent:

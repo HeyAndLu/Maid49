@@ -24,6 +24,7 @@ from ui.widgets import PageWidgets, label, button, set_text, CASE_CREDIT
 from modules.vine.catalog_page import CatalogView
 from modules.vine.page import VINE_STOP, VINE_MANUAL, VINE_AUTO, VINE_FOLLOW, VINE_FOCUS_MODES
 from modules.management.daily_plan.page import DailyPlanPage
+from ui.rotation_actions import RotationActions
 from modules.daily_rewards.page import DailyRewardsPage
 from modules.dungeon.page import DungeonPage
 from modules.dungeon.repeat.page import RepeatPage
@@ -38,6 +39,7 @@ from modules.background.page import BackgroundPage
 
 
 class Assistant(
+    RotationActions,
     PageWidgets,
     DailyPlanPage,
     DailyRewardsPage,
@@ -174,6 +176,7 @@ class Assistant(
             except (OSError,ValueError) as error:
                 self.ui_fault("月卡偏好",error,"月卡偏好无法核实，本次自动领取已关闭。请保留原文件并检查本机记录。")
         self._daily_editor()
+        self._rotation_panel()
         from ui.progress_ui import Meter
         from ui.safety_ui import Panel
         self.meter=Meter(self)
@@ -188,6 +191,7 @@ class Assistant(
             var.trace_add("write", self.refresh)
         self.select_page("today")
         self.editor.apply_mode(self.privacy.saved)
+        self.load_rotation_preference()
         self.log("阿芙到岗啦，随时出发！")
         if not self.offline and not getattr(self.privacy.saved,"approved",None):
             self.log("首次操作请到「安全与隐私」核对游戏版本。")
@@ -350,7 +354,7 @@ class Assistant(
 
         # 四组入口都在同一层。按实际剩余高度均分按钮行，避免展开菜单把尾部设置挤出小窗。
         groups=(
-            ("常用",(("today","今日计划"),("background","桌面分身"),("weekly","体力与周常"))),
+            ("常用",(("today","今日计划"),("accounts","账号管理"),("background","桌面分身"),("weekly","体力与周常"))),
             ("副本",(("battle","历练与战斗"),("repeat","连续刷本"),("cases","重案回顾"),("team","搭档与手法"))),
             ("独立玩法",(("coffee","咖啡工坊"),("games","红藤秘弈"),("hotel","希尔伯特旅馆"))),
             ("设置",(("tools","小工具与设置"),("safety","安全与隐私"))),
@@ -558,6 +562,8 @@ class Assistant(
         self.nav[key].focus_set()
         if key=="hotel":
             self._hotel_change()
+        if key=="accounts":
+            self.rotation_panel.show()
         # 切页不触发整套表单同步。若任务占用恰好变化，先执行全局锁定再让出 Tk。
         if self._controls_locked!=self._form_locked():
             self.refresh()
@@ -936,6 +942,9 @@ class Assistant(
     def log(self, text, problem=False, *, local_only=False, stamp=None, display_text=None):
         """按条追加，满 140 条只移走最早的一条。接回的记录保留原时刻，有专门回执的终态仅本地追加。"""
         stamp=stamp or time.strftime("%H:%M:%S")
+        if self.busy and self.active=="rotation" and text.startswith(("轮换 ","账号轮换 · ")):
+            self.rotation_progress=" · ".join(text.split(" · ")[:3])[:56]
+            self.editor.paint_rail()
         if not local_only and hasattr(self,"desk") and self.desk.executor:
             self.desk.executor.line(text,problem,stamp=stamp)
         self.output.configure(state="normal")
@@ -1079,6 +1088,8 @@ class Assistant(
             target=self.repeat_var.get()
             set_text(self.reward_hint," / ".join(tasks.gear.DROPS.get(target,("通关后自动领奖，体力足够时继续挑战。",))))
         self.editor.paint_rail()
+        if page=="accounts":
+            self.rotation_panel.refresh()
         # 分身和本机的真实进度优先。只有编辑器确实展示手动队列时才算任务名与费用。
         if self.run_button.winfo_manager():
             self._paint_queue()
@@ -1204,6 +1215,10 @@ class Assistant(
             self.select_page("safety")
             self.log("请先核对游戏版本，再回到今日计划刷新。")
             self.privacy.identify()
+            return
+        if self.current_page=="today" and self.editor.switch_account and key in ("energy_read","travel_read"):
+            from ui import accounts
+            accounts.read_selection(self.editor,key,self.editor.switch_account)
             return
         self.pending.append(key)
         self.begin()
@@ -1464,6 +1479,14 @@ class Assistant(
             return
         prior=self.waiting
         settings=settings or tasks.Settings(profile=self.editor.profile.get())
+        if task_id=="rotation" and (prior or self.pending or scheduled or long or finish_stuck or trial_rows is not None):
+            self.log("轮换单独执行，当前等待或排队任务保持原样。",True)
+            return
+        if (prior and not scheduled and task_id=="daily_plan"
+                and (settings.plan_owner or settings.required_profile) not in (None,prior.outcome.account)):
+            # 看护和原等待尚未交出。冲突只取消本次新提交。
+            self.log("这份计划和等待中的账号不同，已保留原等待。",True)
+            return
         try:
             # 独立任务同样绑定本次确认的国服游戏日。从准备、启动到临按都不能把昨日额度续到今天。
             today=tasks.energy_clock.day(int(time.time()))
@@ -1479,8 +1502,14 @@ class Assistant(
             prepared=plan
             if trial_rows is not None:
                 prepared,_=tasks.prepare_trial(plan,trial_rows,settings)
-            kinds=tasks.receipts.preflight_topics(task_id,prepared,settings.footprints,resume=settings.resume,
-                                        refill_keep=settings.refill_keep)
+            if task_id=="rotation":
+                from modules.management.daily_plan import rotation
+                rotation.validate(plan,settings)
+                kinds=rotation.topics(plan)
+                self.rotation_progress="正在接收本次轮换"
+            else:
+                kinds=tasks.receipts.preflight_topics(task_id,prepared,settings.footprints,resume=settings.resume,
+                                                     refill_keep=settings.refill_keep)
             if task_id=="daily_plan" and plan.cases:
                 kinds+=("case_run",)
             self.privacy.before_launch(bool(tasks.receipts.CHARGES.intersection(kinds)) or settings.hotel_claim_energy)
@@ -1498,7 +1527,7 @@ class Assistant(
             self.select_page("safety")
             return
         # 免领奖离场只在本局禁用断线重试。前后台共用这份设置，失焦恢复另按原选择。
-        recover=(self.recover.get() and task_id not in ("case_run","daily_plan","hotel") and task_id not in tasks.CHECKS
+        recover=(self.recover.get() and task_id not in ("case_run","daily_plan","hotel","rotation") and task_id not in tasks.CHECKS
                  and trial_rows is None and not (task_id in ("vine","vine_reward") and plan is not None)
                  and not (task_id=="vine" and settings.vine_finish_free))
         # 主端确认以后在此唯一分流，先于本桌面 F9、输入互斥与任务线程。失败不能回落到主桌面。
@@ -1614,7 +1643,10 @@ class Assistant(
                     routine_cycle._guard(stop,authorized_day)
                     fresh=desk_game.for_task(stop,send,notify,task_id,settings,locations,day=authorized_day)
                     routine_cycle._guard(stop,authorized_day)
-                if task_id=="daily_plan":
+                if task_id=="rotation":
+                    text,flags=rotation.run(plan,settings,style,stop,send,notify,authorized_day)
+                    notify("rotation_result",flags)
+                elif task_id=="daily_plan":
                     text,future=standby.daily(plan,settings,style,stop,send,notify,long=long,waiting=prior,
                                                scheduled=scheduled,authorized_day=authorized_day,
                                                finish_stuck=finish_stuck)
@@ -1838,6 +1870,16 @@ class Assistant(
             if kind=="version":
                 self.privacy.identified(text)
                 continue
+            if kind=="rotation_row":
+                if self.busy and self.active=="rotation":
+                    self.rotation_panel.member(*text)
+                continue
+            if kind=="rotation_result":
+                # 主控重连时照常使用分身已有的跳过、余项字段，不从摘要文字反推终态。
+                if self.busy and self.active=="rotation":
+                    self._had_skips|=text[0]
+                    self._has_remaining|=text[1]
+                continue
             if kind=="progress":
                 # 本机与分身共用运行记录的固定结果词。仅供状态栏汇总，不能据此补领、续跑或写账。
                 if self.busy:
@@ -1918,7 +1960,7 @@ class Assistant(
             self.busy = False
             try:
                 self.meter.finish()
-                if kind!="release_warning" and self.active=="daily_plan" and self._tucked and not self.closing:
+                if kind!="release_warning" and self.active in ("daily_plan","rotation") and self._tucked and not self.closing:
                     self._unfold_daily()
             except Exception as error:
                 self.ui_fault("进度收尾",error,"任务展示未完全恢复，继续处理原回执。")
@@ -1985,6 +2027,14 @@ class Assistant(
                 # 五档已领也可能还缺固定份数。保留活跃回执，不把本轮收尾写成全部完成。
                 state+=(" · 计划有余项" if self.active=="daily_plan" else " · 有余项")
                 color="#8b4b22"
+            if self.active=="rotation":
+                self.rotation_panel.live.clear()
+                if kind=="ok":
+                    incomplete=self._had_skips or self._has_remaining
+                    state="轮换有未完成项 · 查看记录" if incomplete else "轮换完成 · 详见运行记录"
+                    color="#8b4b22" if incomplete else TEAL
+                if not self.closing and self.current_page=="accounts":
+                    self.rotation_panel.show()
             if kind!="ok" and self.desk.background and self.desk.host.stop_source:
                 state="分身已停止 · "+self.desk.host.stop_source
             if self.desk.background and self.desk.host.draining:

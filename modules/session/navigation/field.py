@@ -591,12 +591,8 @@ def _wake_from_menu(page,frame,menu):
     # 局部发现的完整英文或新提示也是否决证据，不能在返回空值时丢掉。
     if start_visible(page) or any(title_blocked(p) or start_visible(p) for p in local):
         return None
-    # 可读残片不能当无字动画。无字时只允许已授权的首击唤醒，不从右栏外推可点击按钮。
-    if any(t.bounds and position.inside(t.x,t.y,(695,738,1220,788))
-           and (piece:=_english(t.text)) and piece.isascii() and piece.isalpha() and piece in "CLICKTOSTART"
-           for p in (page,*local) for t in p.labels):
-        return None
-    # 此处只有登录后无字唤醒这一项许可。菜单锚点限定本组唤醒位置，不给英文按钮或续击定位。
+    # 英文闪烁时无字和残字走同一条菜单定位。碎片不提供点击坐标，
+    # 原点上的其他文字仍阻止唤醒。仅用于已登录的首击，不参与断线重进或后续连点。
     x,y=960+menu.x-1858,763+menu.y-377
     sample=(x-72,y-18,x+73,y+19)
     if any(t.bounds and t.bounds[0]<=x<t.bounds[2] and t.bounds[1]<=y<t.bounds[3]
@@ -779,12 +775,10 @@ def step(ctx, action, *, quota=None):
             raise retrying.FrameChanged("开始页原帧已失效，未点击")
         point=(second.x,second.y)
         ctx._entry_target=(frame,point,ctx.game,ctx.focus_epoch,ctx.delivered)
-        ctx._entry_measured=second.bounds is not None
         try:
             ctx.click(*point)
         finally:
             ctx._entry_target=None
-            vars(ctx).pop("_entry_measured",None)
         return point
     verified=frame
     if action not in vision.NAVIGATION or action in ("disconnect","teleport","hero_travel"):

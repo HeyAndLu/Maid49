@@ -144,7 +144,7 @@ class EnergyEditorPage:
 
     def read_local(self,preferred=None,live=None):
         """按本轮实读的完整账号键 preferred 刷新；live 为同次体力读数。普通刷新不改变账号归属。"""
-        if preferred is None and live is None and self.live_key is None and not self.allow_cached:
+        if preferred is None and live is None and self.live_key is None and not self.allow_cached and not self.switch_account:
             # 未核号时没有可用的历史目标。切页只更新临时读数，不再读遍各账号后丢弃。
             self.update_time()
             if self.owner.current_page=="weekly":
@@ -163,13 +163,17 @@ class EnergyEditorPage:
             if self.profile.get() not in ec.TRACKED:
                 self.sync(None)
                 return
+            if self.switch_account and self.switch_account.owner!=preferred:
+                # 在其他功能实读了不同角色时撤下旧目标，避免把一个号的读数放到另一个号名下。
+                self.switch_account=None
+                if self.scope.get()=="指定账号":
+                    self.scope.set("当前账号")
+                self.account_line.pack_forget()
+                self.stabilizers.set("0")
             self.live_key=preferred
             if self.expected is not None and self.expected!=preferred:
                 # 换号只释放编辑中的旧余项，旧号存档原样保留，不能变成新号的普通付费方案。
-                self.expected=None
-                self.rows.clear()
-                self.draw()
-                self.alert("当前账号已变化，请重新核对今日安排。")
+                self.plans.leave_remainder()
         # 先结清旧日的界面状态，避免恰好 04:00 到达的第一条新回执被清掉。
         if self.local_day!=ec.day(int(time.time())):
             self.update_time()
@@ -178,7 +182,7 @@ class EnergyEditorPage:
     def _read_records(self,preferred,live,attempt):
         """同一份只读快照全部成功后才显示。定时重读不重放账号绑定、草稿处理或任务消息。"""
         profile=self.profile.get()
-        target=self.live_key
+        target=self.switch_account.owner if self.switch_account else self.live_key
         self.hotel_record=None
         recent,today,remainders,cases,travels=[],{},{},{},{}
         display=live
@@ -268,7 +272,7 @@ class EnergyEditorPage:
 
     def fill_accounts(self,preferred=None,live=None):
         """用任务实读 preferred、live 或唯一的本机记录刷新显示。缓存不代表本次已经核号。"""
-        key=preferred or self.live_key
+        key=preferred or (self.switch_account.owner if self.switch_account else self.live_key)
         if not key and self.allow_cached and len(self.recent)==1:
             key=self.recent[0][0]
         reading=next((r for owner,r,_ in self.recent if owner==key),None)
@@ -287,6 +291,7 @@ class EnergyEditorPage:
                          or reading is None and (live is not None or key is None)):
             reading=original
         self.show_energy(key,reading)
+        self.plans.follow()
 
     def sync(self,key,*,reading=None,meter=None,progress=None,day=None):
         """分身已核对的原日和账号一起生效。有归属时从同号账本取整组成绩，拒绝过期消息。"""
@@ -296,6 +301,8 @@ class EnergyEditorPage:
             self.sync(None)
             return
         if key:
+            if self.owner.current_page=="accounts" and self.owner.active=="rotation":
+                self.owner.rotation_panel.readings(key,reading,meter)
             self.read_local(key,reading)
             return
         # 读号失败后仅展示无归属实读，不能因切页或刷新把上个号的记录带回来。
@@ -304,6 +311,7 @@ class EnergyEditorPage:
         self.live_key=None
         self.hotel_record=None
         self.show_energy(None,reading)
+        self.plans.follow()
         if meter is not None:
             self.activity(meter,day=day)
         if progress is not None and (day is None or day==ec.day(int(time.time()))):
@@ -326,6 +334,8 @@ class EnergyEditorPage:
         # 读数来源和本轮登录状态分开显示。历史值只用来给玩家看倒计时。
         if key:
             source=self.profile.get()+(" · 本次记录" if key==self.live_key else " · 上次记录")
+            if self.switch_account and key==self.switch_account.owner and key!=self.live_key:
+                source="所选账号 · 本机记录" if reading else "所选账号 · 待读取"
         elif self.profile.get()==ec.SINGLE:
             source="本机单号 · 不读 UID"
         elif reading:
@@ -353,9 +363,8 @@ class EnergyEditorPage:
             self.clear_activity()
         if self.expected and self.source_day!=current_day and self.unlocked():
             # 只释放昨天载入的临时行。已保存的常用草稿、精力读数和领取凭据全部保留。
-            self.expected=None
-            self.rows.clear()
-            self.draw()
+            self.plans.leave_remainder()
+            self.plans.follow()
             self.alert("已换游戏日，昨天的余项已过期。")
         if self.local_day!=current_day:
             # 换日时保留精力时间基准，清空旧活跃、消耗与余项。周一同步清除上一周统计。

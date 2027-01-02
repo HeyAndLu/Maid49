@@ -136,6 +136,31 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
     bound_game 和 expected_account 用来锁定计划衔接时的窗口与账号，不替代界面实读。
     task_key 和 task_plan 指向用户确认的原任务及清单，预检不能扩大该任务的领取或导航范围。
     """
+    from modules.session.account import profiles as account_profiles, vault, switching
+    if settings.switch_id:
+        if task_key not in account_profiles.BOUND_JOBS:
+            raise ValueError("账号绑定只用于今日计划和主动切换。")
+        expected_account=vault.target(stop,settings,expected_account)
+    def prepare(window):
+        return _prepare_bound(stop,log,settings,wait,kinds=kinds,on_update=on_update,bound_game=window,
+                              expected_account=expected_account,task_key=task_key,task_plan=task_plan)
+    result=prepare(bound_game)
+    if isinstance(result,switching.ReturnToTitle):
+        if (result.owner==getattr(stop,"_maid49_rotation_first",None)
+                and result.owner in getattr(stop,"_maid49_rotation_candidates",())):
+            raise switching.PreferCurrent(result.game,result.owner)
+        opened=switching.return_to_title(result,stop,log,settings,on_update)
+        result=prepare(opened)
+        if isinstance(result,switching.ReturnToTitle):
+            raise RuntimeError("本轮已返回过标题页，不重复退出游戏。")
+    if hasattr(stop,"_maid49_rotation_first"):
+        stop._maid49_rotation_window=result
+    return result
+
+
+def _prepare_bound(stop,log,settings,wait,*,kinds,on_update,bound_game,expected_account,task_key,task_plan):
+    """预检只交接本次实读的角色。原角色需要返回标题时，先退出输入看护，再复用正常关窗。"""
+    from modules.session.account import switching
     # 仅按本次勾选判断是否涉及消费，不从历史领取记录推算新任务的权限。
     paid=bool(receipts.CHARGES.intersection(kinds))
     # 本人手动切回仅在首次交接前等候。收据核对和所有游戏输入仍在查看器确认只读后进行。
@@ -191,6 +216,7 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
         ctx.cycle_owner=expected_account
         ctx.auto_monthly=monthly.enabled(task_key,settings,task_plan)
         ctx.auto_focus=settings.focus_game
+        switching.bind(ctx,settings)
         # 输入看护从申请焦点开始工作。刚拉起的原窗口可能在取得前台的第一帧就发生平移，
         # 让看护从此刻起按原进程、原句柄、原尺寸复核，不能等第一次截屏之后才允许补读。
         ctx._loading=freshly_opened
@@ -223,6 +249,11 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
                 if getattr(getattr(watch,'clock',None),'peak_ms',None) is not None and not ctx.stop.is_set():
                     log(f'首屏取图 {round((sampled-initial_tick)*1000)} 毫秒 · 整页取字 {round((scanned-sampled)*1000)} 毫秒 · '
                         f'看护最大采样间隔 {watch.clock.peak_ms} 毫秒')
+            signed=switching.at_entry(ctx,first,page)
+            if signed is not None:
+                first=signed
+                page=vision.recognized(first)
+                before_read=ctx.delivered
             progress,waiting,already_in=_startup_view(first,page,opening=ctx._opening_menu)
             ctx.check()
             if first is not None and (first is not ctx._frame or ctx.frame_epoch!=ctx.focus_epoch
@@ -260,13 +291,20 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
             ctx._loading=False
         if ctx._opening_menu:
             # 自动核号由本轮偏好决定。部分免费任务没有概览档案，也应在换页前读原角标。
+            if already_in or dispatched:
+                # 城市界面已交接，定位和后续业务恢复使用普通的报错留图。
+                history._private_login=False
+            switching.prefer_current(ctx)
             initial_owner=None
             proof=None
             if energy_clock.mode(prefs)==energy_clock.AUTO:
                 proof=energy_clock._AccountRead()
                 initial_owner=energy_clock.identify(ctx,corner_only=True,evidence=proof)
-                if initial_owner and expected_account not in (None,initial_owner):
+                if (initial_owner and expected_account not in (None,initial_owner)
+                        and (not vars(ctx).get("_switch_choice") or vars(ctx).get("_login_done"))):
                     incidents.signal(ctx,"uid",text_only=True)
+                    if settings.switch_id:
+                        raise vision.ManualNotice("当前 UID 与所选角色不同，未执行日常。")
                     raise RuntimeError("启动原窗账号与计划归属不符")
                 if initial_owner:
                     # 后续若遇到换日卡，月卡专用核验也须对照已经实读的归属。
@@ -303,8 +341,11 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
             if vars(ctx).get("_uid_needs_agenda"):
                 initial_owner=energy_clock.identify(ctx,warmup=True,startup=True,evidence=proof)
                 if not initial_owner:
-                    raise RuntimeError("左下角和待办均未读清当前账号")
+                    raise energy_clock.AccountUnreadable("左下角和待办均未读清当前账号")
                 ctx.cycle_owner=initial_owner
+            moving=switching.handover(ctx,initial_owner)
+            if moving is not None:
+                return moving
             # 只留下同轮匿名归属。
             proof=None
             log("已核实原窗旅馆现场，交同号续玩检查" if local_choice else "已核实游戏主菜单，准备交给本次任务")
@@ -323,12 +364,17 @@ def prepare_game(stop,log,settings,wait,*,kinds,on_update=None,bound_game=None,e
                 owner=energy_clock.identify(ctx,warmup=True,startup=probe)
                 if owner is None and probe:
                     incidents.signal(ctx,"uid_blank")
-                    raise RuntimeError("多次核对仍未读清账号编号")
+                    raise energy_clock.AccountUnreadable("多次核对仍未读清账号编号")
                 if owner!=expected_account:
                     incidents.signal(ctx,"uid" if owner else "uid_blank")
+                    if settings.switch_id and owner:
+                        raise vision.ManualNotice("当前 UID 与所选角色不同，未执行日常。")
                     raise RuntimeError("重新进入后账号不符或无法核对，未领取或消费")
             finally:
                 ctx._travel_preflight=False
+            if settings.switch_id:
+                stop._maid49_switch_verified=settings.switch_id
+                history._private_login=False
             if ctx.auto_monthly:
                 ctx.guard_login_reward()
         # 核号及换日交接也可能使控制器更新原窗位置。只通知变化，不重走核号、领取或导航。

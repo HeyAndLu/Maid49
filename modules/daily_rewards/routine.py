@@ -26,12 +26,24 @@ def progress_title(page,frame=None):
     return locate.caption(page,("累计消耗150点精力",),USAGE_AREA,frame=frame)
 
 
-def energy_progress(page,frame=None):
+def progress_clipped(page,title):
+    """第四行只露出标题时，缺失的进度不在列表视口内。已有同一行进度时仍按实读优先。"""
+    if not title:
+        return False
+    top=page.only(("待办事项",),(65,20,245,65))
+    # 实机列表底边约在页眉中心下方 816，进度上沿至少低于标题 50。随本帧页眉一起平移。
+    return bool(top and title.y+50>top.y+816 and not any(
+        title.y+50<=item.y<=title.y+95 and position.inside(item.x,item.y,USAGE_AREA)
+        and ("进度" in item.text or "/" in item.text or "／" in item.text) for item in page.labels))
+
+
+def energy_progress(page,frame=None,*,title=None):
     """从漫游任务的同一行读取累计消耗，缺失或有歧义时返回空。此值不参与余额和扣费核账。"""
     if not page.daily() or not page.only(("待办事项",), (65, 20, 245, 65)):
         return None
     # 实测标题下约 74 像素为本行进度。位移后仍只核标题所属的这一行。
-    title=progress_title(page,frame)
+    if title is None:
+        title=progress_title(page,frame)
     if not title:
         return None
     def belongs(mark):

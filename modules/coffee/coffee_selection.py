@@ -206,19 +206,17 @@ def _listing(page, frame, mode, *, view_only=False, read_quote=True):
     return _Listing(DAILY,button,daily_quote(frame) if read_quote else None,levels,selected,name,measured)
 
 
-def _fresh(ctx, frame, button, shot, *, deadline=None, checks=None, opening=False, switching=False):
-    """临按重新取证。选关返回新帧，开局返回该帧已核对的完整列表和当前行程。"""
+def _fresh(ctx,shot):
+    """仅供开局。取已核对的完整列表和当前行程，普通切行不调用。"""
     window,epoch=ctx.game,ctx.focus_epoch
-    checks=checks or ReadChecks(ctx,deadline)
+    checks=ReadChecks(ctx)
     while True:
         checks.verify(ctx)
         if ctx.focus_epoch!=epoch or ctx.game is not window or ctx.focus_pending.is_set():
             if not ctx.same_read_scope(window,epoch):
                 raise RuntimeError("营业菜单已切窗，请重新核对关卡")
-            # 尚未取得新帧时只允许继续读取，下面在完整列表上再核同窗、同代次。
-            frame=None
         try:
-            fresh,complete=_fresh_once(ctx,frame,button,shot,switching=switching and not opening)
+            fresh,complete=_fresh_once(ctx,shot)
         except (ListingMoving,retrying.FrameChanged,vision.TimedOverlay) as exc:
             if not _read_again(ctx,checks,exc,peak=shot.tag==PEAK):
                 raise
@@ -227,16 +225,15 @@ def _fresh(ctx, frame, button, shot, *, deadline=None, checks=None, opening=Fals
         if ctx.focus_epoch!=epoch or ctx.game is not window:
             if ctx.same_window_after_shift(window,epoch):
                 window,epoch=ctx.game,ctx.focus_epoch
-                frame=None
                 continue
             raise RuntimeError("营业菜单复核期间已切窗，未点击")
         if ctx.frame_epoch!=epoch or fresh is not ctx._frame:
             raise RuntimeError("营业菜单复核画面已失效，未点击")
         # _fresh_once 已核同一关的完整报价。余额是否够用只在实际签票前判断。
-        return complete if opening else fresh
+        return complete
 
 
-def _fresh_once(ctx,frame,button,shot,*,switching=False):
+def _fresh_once(ctx,shot):
     """在一张新帧中核对原列表。缺字段可补读，已读到不同档位、星数或报价必须拒绝。"""
     ctx.check()
     fresh=retrying.observe(ctx)
@@ -245,8 +242,7 @@ def _fresh_once(ctx,frame,button,shot,*,switching=False):
     ctx.check()
     # 公共层只在本帧实读到成对确认控件或画面无效时拒绝。不能用中央小框漏读来豁免。
     vision.require_frame(fresh)
-    # 旧关名和鼠标附近的相似背景不能代替这一帧的两栏归属。切行也要核实原选中与真实关名。
-    switching=switching and ctx.phase=="coffee_select" and shot.tag==DAILY and button and button.text=="营业关卡"
+    # 这里将签发开局动作，需核对当前关名、实价及行程。
     if shot.tag == DAILY:
         levels=inspect_levels(fresh)
         selected=highlighted(fresh,levels) if levels else None
@@ -258,7 +254,7 @@ def _fresh_once(ctx,frame,button,shot,*,switching=False):
             raise RuntimeError("日常营业关卡或报价变化，未点击")
         if not levels or selected is None:
             raise ListingMoving("日常营业关名、星数或高亮尚未齐全，未点击")
-        if quote is None and not switching:
+        if quote is None:
             raise _QuoteMissing("日常营业列表已确认，缺本局完整报价")
     else:
         quote=peak_quote(fresh)
@@ -272,15 +268,14 @@ def _fresh_once(ctx,frame,button,shot,*,switching=False):
     if page.blocking_notice() or page.has(*_DIALOG,"确定","规则说明","挑战失败","点击空白"):
         incidents.signal(ctx,"blocked",frame=fresh,sent_count=0)
         raise vision.ResourcePrompt("营业列表出现额外提示，未继续选关或开局")
-    complete=_listing(page,fresh,"peak" if shot.tag==PEAK else "daily",view_only=bool(switching))
+    complete=_listing(page,fresh,"peak" if shot.tag==PEAK else "daily")
     if complete.tag==PEAK_LOCKED:
         raise RuntimeError("峰值营业已锁定，未开局")
     if not complete.button:
         raise ListingMoving("营业列表的开始按钮尚未核实，未开局")
-    if not complete.quote and not switching:
+    if not complete.quote:
         raise _QuoteMissing("已确认营业列表，缺本局完整报价")
-    if not (shot.same_selection(complete) if switching and (not shot.quote or not complete.quote)
-            else shot.agrees(complete)):
+    if not shot.agrees(complete):
         incidents.signal(ctx,"wrong_view",frame=fresh,expected="营业列表",target_valid=False,sent_count=0)
         raise RuntimeError("营业模式、关名或报价有变化，未开局")
     ctx.check()
@@ -370,21 +365,21 @@ def _select(ctx,mode,level):
         if point is None:
             raise ListingMoving("当前关卡行尚未定位，未点击")
         return vision.Label("营业关卡",*point)
-    mark=current_row(frame)
     ctx.phase="coffee_select"
     checks=ReadChecks(ctx)
-    latest=_fresh(ctx,frame,mark,shot,checks=checks,switching=True)
-    # 选关仅限原左侧行，不在这里提交开局。
+    # _current 已取得同窗列表。移动后看护会用新图确认目标行，切行前不再整页读一次旧关报价。
     before=ctx.delivered
     attempt=False
     while True:
         if attempt:
             again,frame=_current(ctx,mode,checks=checks,choosing=True,level=level)
-            if not (shot.agrees(again) if shot.quote and again.quote else shot.same_selection(again)):
-                raise RuntimeError("重新选关时原高亮、报价或星级已变，未开局")
-            latest=_fresh(ctx,frame,current_row(frame),shot if shot.quote else again,checks=checks,switching=True)
+            if level_index(again.levels,mode,level)!=target:
+                raise ListingMoving("重新定位后待选关卡已变化，未开局")
+            if again.selected==target:
+                return again
+            shot=again
         checks.verify(ctx)
-        mark=current_row(latest)
+        mark=current_row(frame)
         ctx._coffee_row=(shot.levels,shot.selected,target)
         prior=vars(ctx).get("_last_click")
         try:
@@ -511,7 +506,7 @@ def _moved_opening(ctx,original,verify):
         if index:
             ctx.wait(.055)
         verify()
-        frame,shot=_fresh_once(ctx,None,None,original)
+        frame,shot=_fresh_once(ctx,original)
         verify()
         if (ctx.game is not game or ctx.focus_epoch!=epoch or frame is not ctx._frame
                 or ctx.frame_epoch!=epoch or frame is first):
@@ -667,7 +662,7 @@ def _start(ctx, mode, level, cost, *, selected=None):
         # 选择阶段已经取得首份列表。签发前只再取一张完整新图，对照原关、原星级、单价和足额行程。
         # 退层重新选关也只沿用最初意图，不继承坐标或可用余额。输入看护仍须独立复核。
         ctx.phase = "coffee_start"
-        return _fresh(ctx,None,None,shot,opening=True)
+        return _fresh(ctx,shot)
     # 不能在重新核号或临按时重置补读计数。开票前沿用本次任务的原截止，开票后仍受看护短限。
     outer=vars(ctx).get("_read_budget")
     ctx._read_budget=outer if outer is not None else [0]

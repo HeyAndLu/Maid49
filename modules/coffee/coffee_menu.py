@@ -278,6 +278,18 @@ def row_covers(frame,index,point):
     return x+(168+12-230)<=point[0]<x+(300-230) and y-16<=point[1]<y+31
 
 
+def selectable_row(frame,source,levels,index,point):
+    """左栏切行只看行序和解锁状态。悬停时旧选中行和目标行可以同时发亮。"""
+    grid=_grid(source)
+    if not grid or grid[1]!=levels or not row_covers(source,index,point):
+        return False
+    # 先在上帧实测偏移处读新图的七行结构。列表有位移时重新定位，原点仍须在同一行内。
+    if len(_levels_at(frame,grid[0]))==len(levels):
+        return True
+    current=_grid(frame)
+    return bool(current and len(current[1])==len(levels) and row_covers(frame,index,point))
+
+
 def highlighted(frame,levels):
     grid=_grid(frame)
     if not grid or not levels or grid[1]!=levels:

@@ -406,7 +406,14 @@ def _recovery_clocks(frame,anchor,before):
     clocks=((839,681,925,710),(1066,681,1153,710))
     slots=tuple(position.shift(box,anchor.x-CANCEL[0],anchor.y-CANCEL[1]) for box in clocks)
     quick=vision.words_at(frame,*slots) if all(slots) else ()
-    pair=ec.recovery_pair(quick,before,energy.MAX_ENERGY,ec.TICK)
+    def match(rows):
+        pair=ec.recovery_pair(rows,before,energy.MAX_ENERGY,ec.TICK)
+        if pair:
+            return pair
+        # 加号按下到开窗之间可能刚好恢复一点。仅当两只钟都支持 +1 时，才补读同帧余额。
+        newer=ec.recovery_pair(rows,before+1,energy.MAX_ENERGY,ec.TICK)
+        return newer if newer and panel_balance(frame)==before+1 else None
+    pair=match(quick)
     if pair:
         return pair
     area=vision.text_area((clocks[0][0],clocks[0][1],clocks[1][2],clocks[1][3]))
@@ -429,7 +436,7 @@ def _recovery_clocks(frame,anchor,before):
             if (score>=.72 and pattern.fullmatch(word)
                     and word.replace("：",":")!=vision.decimal_text(item.text).replace("：",":")):
                 return None
-    return ec.recovery_pair([(t.text,t.confidence) for t in found],before,energy.MAX_ENERGY,ec.TICK)
+    return match([(t.text,t.confidence) for t in found])
 
 
 def read_clock(ctx,value):
@@ -465,14 +472,16 @@ def read_clock(ctx,value):
     epoch=ctx.focus_epoch
     next_at=None
     def clock_pair(frame):
-        stamp=int(time.time())
+        # 从采集时刻起算，识别按钮和时钟的时间不能推迟游戏下一点。
+        stamp=int(time.time()-(time.monotonic()-ctx.last_frame))
         label=control(frame)
         if not label:
             return None
         pair=_recovery_clocks(frame,label,before)
         return (stamp,pair[0]) if pair else None
 
-    result=reading.confirmed(ctx,clock_pair,initial=ctx._frame,same=lambda a,b:0<=a[1]-b[1]<=2,pause=.135)
+    # 两只时钟和余额已经按恢复周期交叉验证。只有缺项才补读，不让临界秒跨到第二组。
+    result=reading.confirmed(ctx,clock_pair,initial=ctx._frame)
     if result:
         next_at=result[0]+result[1]
     if not same_panel(ctx,before) or epoch!=ctx.focus_epoch:
@@ -489,7 +498,8 @@ def read_clock(ctx,value):
     now=int(time.time())
     if next_at and actual==before+1 and next_at<=now+1:
         next_at+=ec.TICK
-    if (next_at and actual<energy.MAX_ENERGY and 0<next_at-now<=ec.TICK and epoch==ctx.focus_epoch
+    # 返回页的整数可能仍是上一秒。保留实读，跨过的一点仅由显示层按原时刻估算。
+    if (next_at and actual<energy.MAX_ENERGY and -ec.TICK<next_at-now<=ec.TICK and epoch==ctx.focus_epoch
             and not ctx.focus_pending.is_set() and owner==session.key):
         return actual,(owner,epoch,next_at)
     ctx.log("体力已更新，下一点暂按上次记录估算")

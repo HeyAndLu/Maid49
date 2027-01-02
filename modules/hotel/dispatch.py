@@ -871,7 +871,11 @@ def _work(ctx,mode,continuing):
                 city.close_weekly_overlay(ctx)
             lobby.progress(ctx,arrived=True,frame=ctx.hotel_last_frame)
         else:
-            city.enter(ctx)
+            if city.enter(ctx)==city.NO_TAB:
+                from modules.management.orchestration import run_history
+                ctx.hotel_skipped=city.NO_TAB
+                run_history.mark_skipped(ctx)
+                return city.NO_TAB+' · 第三栏为作战范式，保留体力并继续日常',False
         if ctx.hotel_weekly:
             points=ctx.hotel_week_start=_read_week(ctx)
             if points==weekly_plan.HOTEL_LIMIT:
@@ -1083,7 +1087,9 @@ def run(ctx,settings,*,reward_observer=None,completion=None):
         if ctx.hotel_claims and (not ctx.hotel_prize_summary or ctx.hotel_prize_summary not in result
                                  or any(line<=ctx.journal.begin for _,_,line in ctx.hotel_claims)):
             result+=f" · 本次领取启示消耗 {sum(x[1] for x in ctx.hotel_claims)} 点体力"
-        _exit(ctx,completion=completion,result=None if failed else result)
+        # 没进大厅的日常由原来的待办页交回主菜单，不发离厅键，也不伪造离厅记录。
+        if ctx.hotel_skipped!=city.NO_TAB:
+            _exit(ctx,completion=completion,result=None if failed else result)
         ctx.check()
         if failed:
             # 已退出但战败、核验未达标或只核补位。仍按正式流程回主菜单，保持非成功终态。
@@ -1125,6 +1131,8 @@ def run(ctx,settings,*,reward_observer=None,completion=None):
             if not failed_here or isinstance(error,desktop.Stopped):
                 raise
         finally:
-            ctx.phase=phase
+            # 清理操作许可时保留本步首错位置，避免日志退回上一个模块。
+            if not failed_here:
+                ctx.phase=phase
             ctx.hotel_reward_observer=previous_observer
             ctx.hotel_last_frame=ctx.hotel_judgment_frame=None

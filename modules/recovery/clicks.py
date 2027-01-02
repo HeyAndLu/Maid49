@@ -238,6 +238,38 @@ def reported_unsent_motion(ctx,error):
                 and action.game is ctx.game and action.epoch==ctx.focus_epoch)
 
 
+# 所有模块在交接时只看尚未处理完的原单。_sent=True 表示某笔曾送达，
+# 它会留到整轮结束，不能单独拿来阻止之后的导航。
+_OPEN_ACTIONS=("_payment","cost_token","_reward_quote","coffee_ticket","_monthly",
+               "_reward_success","_reward_delivery")
+
+
+def unsettled(ctx):
+    """只核在途回执和送达不明的操作。成功页缓存不能被算成未结账。"""
+    state=vars(ctx)
+    ledger=state.get("ledger")
+    pending=getattr(state.get("run_record"),"pending",None)
+    if delivery_unknown(ctx) or pending_store(ctx) or pending or ledger is not None and ledger.pending():
+        return True
+    if (state.get("_sent") or state.get("claim_attempted")) and (ledger is None or pending is None):
+        return True
+    return (getattr(state.get("energy_session"),"_pending_ticket",None) is not None
+            or any(state.get(key) is not None for key in _OPEN_ACTIONS))
+
+
+def in_flight(ctx):
+    """交接前还要避开未结束的入场、再战或领奖界面，这些页面本身不是欠账。"""
+    state=vars(ctx)
+    return unsettled(ctx) or any(state.get(k) is not None for k in ("_reward_result","_again","_dungeon_entry"))
+
+
+def navigation_clear(ctx):
+    """普通导航只受本步尚未结清的操作影响；窗口、急停与实际目标由输入看护核实。"""
+    state=vars(ctx)
+    return not (state.get("_reward_opened") or getattr(state.get("vine_book"),"change_pending",False)
+                or in_flight(ctx))
+
+
 def daily_relocation(ctx):
     """仅供看护把未发的日常请求退回原业务。月卡提交前后分开，领后绝不重走领取。"""
     state=vars(ctx)
@@ -267,7 +299,7 @@ def daily_relocation(ctx):
     if ctx.phase=="dismiss":
         # 发奖层下面的领取已经发出。只撤销尚未按下的关闭，不撤销原领取，不借新图重新申请原票。
         scope=state.get("_daily_gift")
-        issued=getattr(scope,"issued",None)
+        issued=getattr(scope,"gift_source",None)
         ledger=state.get("ledger")
         pending=ledger.pending() if ledger else ()
         return bool(issued and issued.attempted and issued.sent_at and issued.restricted and not issued.uncertain
@@ -360,6 +392,7 @@ def _start(ctx,point):
                 simple_option=simple_option,navigation=navigation,
                 coffee_key=key,ticket=ticket,retry_of=old if retries and (retry is not None or choice or navigation
                     or vars(ctx).get("_menu_mark") is not None or ctx.phase=="lesson_card"
+                    or ctx.phase=="assist_close"
                     or ctx.phase=="menu_return" and vars(ctx).get("_menu_escape") and ctx._menu_escape[4]=="旅馆详情") else None,
                 panel_key=panel_key,store_order=ctx.task_id=="vine" and (
                     ctx.phase=="vine_shop" and vars(ctx).get("_vine_store") is not None and panel_key is None
@@ -480,7 +513,7 @@ def withdraw_menu(ctx,prior):
     """普通菜单的补点确认没按下时，归还首击的只读回执。不能以此确认已切页。"""
     from modules.session.navigation import activity_marks
     ctx.check()
-    if (ctx.phase not in activity_marks.FIXED or not prior or prior.navigation is not None
+    if (ctx.phase not in activity_marks.FIXED and ctx.phase!="assist_close" or not prior or prior.navigation is not None
             or vars(ctx).get("_missed_target") is not None):
         return False
     return _observe_first(ctx,prior,ctx.end)

@@ -269,13 +269,11 @@ def _repeat_reconnect(ctx,prior,frame,button,until):
     if phase=="enter":
         ctx._reentry_epoch=ctx.focus_epoch
         ctx._entry_target=(frame,point,ctx.game,ctx.focus_epoch,ctx.delivered)
-        ctx._entry_measured=True
     try:
         clicks.retry_missed(ctx,frame,point,prior=prior,verify=verify)
     finally:
         if phase=="enter":
             ctx._entry_target=None
-            vars(ctx).pop("_entry_measured",None)
             vars(ctx).pop("_reentry_epoch",None)
 
 
@@ -366,6 +364,13 @@ def return_to_city(ctx, *, dismiss,progress_seen=False,enter_task=None):
                 return
             continue
         page = vision.recognized(frame)
+        if startup and not entered:
+            from modules.session.account import switching
+            if switching.at_entry(ctx,frame,page) is not None:
+                # 交回原有进城流程，前一个角色的进城意图和位置均失效。
+                title_hits=consecutive=0
+                pending=first_seen=None
+                continue
         # 首次启动延用原有进度条件。局部补读只看唤醒前的客户区，不借用标题或已发送请求的许可。
         try:
             percent=hot_update.check(page,allow_progress=startup and not entered,

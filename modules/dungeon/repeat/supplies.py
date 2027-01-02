@@ -335,9 +335,11 @@ def option(ctx,page,frame):
 
 def wait_offer(ctx,*,original=None):
     """返回是否打开。只有展开期过后再次认出原场 F 行且没有报价，才报告按键未生效。"""
-    appearing=time.monotonic()+.84
+    started=time.monotonic()
+    # 约 0.90 秒时有的场次只画出了空框。无需等齐任何指定文字才能给淡入期，
+    # 读取完整就交接，原 F 行仍在时仍按原时机复核。总计时不随迟到的图像重置。
+    appearing=min(ctx.end,started+1.65)
     def opening(frame):
-        """弹框首图可只有领取奖励标题，按图像到达时间判断展开期，避免识字耗时触发误报。"""
         return bool(frame is ctx._frame and ctx.last_frame and ctx.last_frame<appearing)
     def no_offer(panel):
         return (original is not None and not panel.conflict and not panel.rows
@@ -359,14 +361,7 @@ def wait_offer(ctx,*,original=None):
 
     def probe(frame):
         panel=offer.read(frame)
-        # 燃烧实验实机中先显示两行价格，后显示领取按钮和选中圆点。展开时不报缺项，也不提交。
-        if (panel.selected is None and not panel.conflict and opening(frame)
-                and not panel.page.has("行程","补充","不足","购买","兑换","道具","支付")):
-            tip=_instruction(panel.page)
-            visible=panel.page.without_controls(*tip) if tip else panel.page
-            if not visible.blocking_notice():
-                return None
-        if not opening(frame) and no_offer(panel):
+        if ctx.last_frame>=started+.84 and no_offer(panel):
             from modules.dungeon.repeat import beacon
             try:
                 current=beacon.interaction(frame)
@@ -374,7 +369,14 @@ def wait_offer(ctx,*,original=None):
                 return None
             if beacon.same_prompt(original,current) and same_row(panel.claim,current):
                 return False
-        _check_quote(ctx,panel.page,frame)
+        # 燃烧实验实机中先显示两行价格，后显示领取按钮和选中圆点。展开时不报缺项，也不提交。
+        if ((panel.selected is None or panel.balance is None) and not panel.conflict and opening(frame)
+                and not panel.page.has("行程","补充","不足","购买","兑换","道具","支付")):
+            tip=_instruction(panel.page)
+            visible=panel.page.without_controls(*tip) if tip else panel.page
+            if not visible.blocking_notice():
+                return None
+        _check_quote(ctx,panel,frame)
         if not panel.selected or panel.balance is None:
             return None
         # F 已送达也要辨别实际后继。报价尚在显现时只重读，不把遮挡下的双行认作成功打开。
@@ -384,7 +386,7 @@ def wait_offer(ctx,*,original=None):
         return frame,panel.page
 
     ctx.wait(.26)
-    panel=reading.confirmed(ctx,probe,waiting=opening)
+    panel=reading.confirmed(ctx,probe,waiting=opening,transition_until=appearing)
     if panel is False:
         return False
     if panel:
@@ -404,12 +406,11 @@ def wait_offer(ctx,*,original=None):
     raise RuntimeError("奖励面板状态未读清，没有重复按 F 或提交领取")
 
 
-def _check_quote(ctx,page,frame):
-    """完整的风险提示和明确的异价直接拒绝，残缺的价签留给只读补帧。"""
-    if page.safe().has("行程","补充","不足","购买","兑换","道具","支付"):
+def _check_quote(ctx,current,frame):
+    """复用调用方刚读出的同帧面板，残缺的价签留给只读补帧。"""
+    if current.page.safe().has("行程","补充","不足","购买","兑换","道具","支付"):
         incidents.signal(ctx,"wrong_view",frame=frame)
         raise RuntimeError("奖励页显示不足或其他付费操作，未领取")
-    current=offer.read(frame)
     if current.conflict:
         incidents.signal(ctx,"wrong_view",frame=frame,no_conflict=False,expected="领取")
         raise PriceConflict("奖励标价、倍数或余额读数冲突，未领取")
@@ -431,7 +432,7 @@ def _stable_offer(ctx,quota,minimum,*,switched=None,renew=False,deadline=None,se
     def probe(frame):
         current=offer.read(frame)
         page=current.page
-        _check_quote(ctx,page,frame)
+        _check_quote(ctx,current,frame)
         selected=current.selected
         if selected is None:
             return None
@@ -577,7 +578,7 @@ def _submit(ctx,token,quota,amount,balance):
         raise RuntimeError("未取得本次领取原票，未提交")
     def locate(frame):
         panel=offer.read(frame)
-        _check_quote(ctx,panel.page,frame)
+        _check_quote(ctx,panel,frame)
         if (token.before!=balance or token.cost!=amount or panel.selected is not None and panel.selected!=amount
                 or panel.balance is not None and panel.balance!=balance
                 or quota is not None and (not quota.matches(balance,amount) or vars(ctx).get("cost_token") is not token
@@ -708,7 +709,7 @@ def _prepare_claim(ctx,quota,minimum):
                         return False
                     panel=offer.read(image)
                     if panel.conflict:
-                        _check_quote(ctx,panel.page,image)
+                        _check_quote(ctx,panel,image)
                     if panel.selected==amount:
                         selected_frame=image
                         return True

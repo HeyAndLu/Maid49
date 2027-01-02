@@ -567,8 +567,8 @@ class Host:
             with self._displaying("unknown_write"):
                 self.app.log("本次请求是否完整写出待核，只查询原单，不重发。",True)
         elif (self.command and not self.sent and self.command["kind"]=="job"
-                and self.command["detail"]["key"]=="hotel"):
-            self._end(False,"连接已中断，旅馆请求未发送，请接回后重新确认。",False)
+                and self.command["detail"]["key"] in ("hotel","rotation")):
+            self._end(False,"连接已中断，本次独立任务未发送，请接回后重新确认。",False)
         if self.retry_at is None:
             # 只撤掉从未下发的草稿，已发送的一单保留原编号。真实终态和停止仍由执行端决定。
             if self.command and not (self.sent or self.write_unknown):
@@ -913,14 +913,14 @@ class Host:
             self.failure(exc)
             return False
 
-    def _hotel_busy(self):
+    def _plan_busy(self):
         """发起与实际发送之间可能接回等待中的日常计划。两次都要独立核对。"""
         return bool(self.waiting or self.scheduled or self.app.waiting or self.app.pending)
 
     def job(self,key,plan,settings,trial,style,recover,long,finish_stuck,authorized_day):
         """在公用确认入口之后调用。仅界面端持有草稿，传输的是当前确认的不可变快照。"""
-        if key=="hotel" and self._hotel_busy():
-            self.app.log("旅馆须单独确认，请先结束当前计划和队列。",True)
+        if key in ("hotel","rotation") and self._plan_busy():
+            self.app.log("请先结束当前计划和队列，再单独确认本次任务。",True)
             return
         try:
             data=order.freeze(self.app,key,plan,settings,trial,style,recover,long,finish_stuck,authorized_day)
@@ -995,8 +995,8 @@ class Host:
             return
         kind=self.command["kind"]
         # 启动或重接时，刚取得的分身快照可能带有主页此前看不到的等待计划。
-        if kind=="job" and self.command["detail"]["key"]=="hotel" and self._hotel_busy():
-            raise ValueError("分身已有计划或队列，未发送旅馆请求。")
+        if kind=="job" and self.command["detail"]["key"] in ("hotel","rotation") and self._plan_busy():
+            raise ValueError("分身已有计划或队列，未发送本次独立任务。")
         if kind=="approve" and (not self.approval or self.approval[0] is not bus
                                 or self.approval[1]!=self.command["detail"]):
             raise ValueError("本次版本确认的连接已变化，请重新核对")
@@ -1017,9 +1017,15 @@ class Host:
         # 再查游戏日与有效期，只有实际交付时才冻结发送副本。
         data=order.outgoing(self.command,bus.salt)
         # 序号仅表示点运行时已经看见的分身现场。分身先开单时，即使刚好同毫秒也不接受旧选择。
-        self.queued=bus.send("request",[self.serial,data])
-        if kind=="job" and data["detail"]["key"]=="hotel":
-            # 管道已持有本单序列化内容。此后仅凭编号核实结果，不保留能再次发送的续玩选择。
+        try:
+            # Pipe.send 会先编码完整信封并核对字节数，成功后才入队。整批不拆单，也不重复编码。
+            self.queued=bus.send("request",[self.serial,data])
+        except ValueError as exc:
+            if kind=="job" and data["detail"]["key"]=="rotation":
+                raise ValueError(f"轮换内容无法装入一条 {desk_bus.LIMIT//1024} KiB 的分身指令，整批未发送。请减少本批账号或计划条目后重新确认。") from exc
+            raise
+        if kind=="job" and data["detail"]["key"] in ("hotel","rotation"):
+            # 管道已持有本单序列化内容。此后仅凭编号核实结果，不保留能再次发送的选择。
             self.command=dict(self.command,detail=None)
         self.brief("等待发送","本次请求已在主页排队，尚未确认送达分身。")
 
@@ -1417,6 +1423,20 @@ class Host:
             else:
                 self.brief("窗口待核实","游戏进程仍在，窗口或权限已变化。请核对分身窗口。" if value is True
                            else "暂时无法核对游戏窗口，未确认退出。",bad=True)
+        elif topic=="rotation_row":
+            # 仅在已显示的账号列表中匹配，不再打开账本或解析日志，且不产生任何输入许可。
+            order.require(type(value) is list and len(value)==2)
+            tag,state=value
+            order.require(type(tag) is str and type(state) is str and state in
+                          ("执行中","读取体力","已读体力","排队中","待处理","已完成","足迹未齐",
+                           "有跳过","有余项","有余项和跳过","等待周本","未分配","日常待补","仅副本跳过"))
+            if app.busy and app.active=="rotation":
+                panel=app.rotation_panel
+                for item in panel.rows:
+                    owner=item.row.account.owner
+                    if order.slot_tag(owner,self.bus.salt)==tag:
+                        panel.member(owner,state)
+                        break
         elif topic=="dashboard":
             self.balance_retry=None
             try:
@@ -1586,7 +1606,7 @@ class Host:
             except Exception as exc:
                 # 仅隔离无操作权限的展示分支。身份、工具、等待及审批协议仍严格拒绝。
                 if topic not in ("line","history","item","sample","phase","progress","roster",
-                                 "activity_result","balance","dashboard"):
+                                 "activity_result","balance","dashboard","rotation_row"):
                     raise
                 if topic not in self.missing:
                     self.missing.add(topic)

@@ -271,6 +271,14 @@ def emergency_ready(stop):
         return bool(_owner is not None and _owner.stop is stop and not stop.is_set() and _owner._healthy())
 
 
+class HotkeyRegistrationError(RuntimeError):
+    """只保留系统返回的错误号，区分 F9 已被占用和其他注册失败。"""
+
+    def __init__(self,code):
+        self.code=code
+        super().__init__(f"无法注册 F9（Windows {code}）")
+
+
 def _register(user):
     """为调用线程建立消息队列，独占登记 F9。其他程序已占用时拒绝启动，不撤销他人的注册。"""
     user.PeekMessageW(ct.byref(wt.MSG()),None,0,0,0)
@@ -278,8 +286,9 @@ def _register(user):
         # 分身已由常驻的本地监听线程独占 F9。必须健康，不能重复注册或降级成普通轮询。
         desk.check()
         return
+    ct.set_last_error(0)
     if not user.RegisterHotKey(None,_F9_ID,_NO_REPEAT,_F9):
-        raise RuntimeError("无法注册 F9")
+        raise HotkeyRegistrationError(ct.get_last_error())
 
 
 def mark_f9(stop):
@@ -426,6 +435,8 @@ class Emergency:
                 # 上层可能只显示原有的错误提示，跨桌面的释放回执仍须独立锁存失败。
                 desk.unsafe=True
                 desk.cancel("分身急停线程退出未确认")
+            if isinstance(self._error,HotkeyRegistrationError):
+                raise self._error
             message="急停看护退出或 F9 注销未确认" if self._pulse else "无法注册 F9 或启动急停看护"
             raise RuntimeError(message) from self._error
 
